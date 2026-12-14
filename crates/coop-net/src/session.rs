@@ -186,6 +186,9 @@ struct Shared {
     /// The partner's recent one-off events (kind, id): each is sent three
     /// times.
     once_seen: VecDeque<(u8, u32)>,
+    /// "Port closed" answers (the other side is gone): traced one by one,
+    /// then only every hundredth.
+    closed_answers: u64,
 }
 
 /// Events kept for a game that stops looking: the oldest go first.
@@ -301,6 +304,7 @@ impl Session {
             offsets: VecDeque::new(),
             marks_seen: VecDeque::new(),
             once_seen: VecDeque::new(),
+            closed_answers: 0,
         };
         if hosting {
             let id = random_u64();
@@ -649,7 +653,12 @@ impl Link {
             // On Windows a UDP socket reports the other side's closed port
             // this way; there may be more behind it.
             Err(e) if e.kind() == ErrorKind::ConnectionReset => {
-                lock(&self.shared).trace("the other side's port answered 'closed' (ICMP port unreachable)".into());
+                let mut sh = lock(&self.shared);
+                sh.closed_answers += 1;
+                let n = sh.closed_answers;
+                if n <= TRACE_EACH || n.is_multiple_of(100) {
+                    sh.trace(format!("the other side's port answered 'closed' (ICMP port unreachable), {n} times so far"));
+                }
                 Recv::Got
             }
             Err(e) => {

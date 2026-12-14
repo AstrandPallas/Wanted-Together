@@ -15,7 +15,7 @@ A standalone native mod: no SixM server and no SixM DLLs needed. It is built fro
 - **Riding together:** walk up to the copy of their car and press **H** to get in beside them. If they get into the passenger seat of your car, their stand-in sits there in yours.
 - **Where they are:** a blue blip with their name on your map, a second blip on any waypoint they set, their name and distance over their head (VODKA only), and a corner panel with name, distance, direction, health and stars.
 - **Shared trouble** (the host's rules; see [Playing together](#playing-together)):
-  - **Revive:** nearly dead, you go down instead of dying, and your partner has 45 s to revive you.
+  - **Revive:** at 1 health, or when a hit would kill you, you go down instead of dying, and your partner has 45 s to revive you.
   - **Shared wanted level:** when one of you has the police on them, so does the other.
   - **Friendly fire:** optional.
   - **Shared money:** optional; it splits what you earn.
@@ -40,7 +40,7 @@ All of this builds and passes its tests. These features use natives nobody has c
 - the siren copy (`IS_VEHICLE_SIREN_ON` / `SET_VEHICLE_SIREN`);
 - the police being told about you (`REPORT_POLICE_SPOTTED_PLAYER`), and how many stars that gives;
 - reading and setting money (`GET_PED_MONEY` / `SET_PED_MONEY`). If taking half off doesn't work, the mod turns sharing off for the session and says so;
-- when to go down. It happens at half your health plus 10 (110 of 200), which assumes players die at half health as in earlier GTA games. The log records the health just before every death, so this can be tuned;
+- catching a death. Going down happens at 1 health, but one hit usually takes you straight past that. Then the mod brings you back where you fell (`NETWORK_RESURRECT_LOCAL_PLAYER`) and puts you down. That native works in free roam, but whether the game's own "wasted" screen or a mission failure still happens hasn't been tried. The log says each time (`a hit killed you: bringing you back`);
 - names over heads on screen, and blip labels.
 
 The log notes each of these as it happens. Please send it after trying them.
@@ -133,16 +133,16 @@ Settings are kept in `settings.txt` in the mod's data folder.
 
 | Rule | Default | What it does |
 |---|---|---|
-| Revive instead of dying | on | At 110 health of 200 you go down instead of dying: on your knees, unable to move, for up to 45 s. Your partner walks up to you and presses **H** to get you back up. If you bleed out, or nobody is left to help (your partner is down, dead or gone), the game's normal death goes ahead. You both fail only when both of you are down. |
+| Revive instead of dying | on | At 1 health, or when a hit would kill you, you go down instead of dying: on your knees, unable to move, for up to 45 s. If you're driving, the engine cuts out, the car brakes to a stop and you get out. As a passenger you stay in your seat. Your partner walks up to you and presses **H** to get you back up. The only ways to die are bleeding out, or having nobody left to help (your partner is down, dead or gone). Then the game's normal death goes ahead. |
 | Shared wanted level | on | When your partner has more stars than you, the police are told about you too. When they lose the police, the stars you got from them go as well. Stars from your own crimes stay. |
 | Friendly fire | off | Shooting or hitting your partner's stand-in hurts them in their game. |
 | Share money (untested) | off | Whatever you earn, $100 or more at a time, is split: half stays with you and half goes to your partner. |
 
 **H** is the interact key: revive your partner, or get into the copy of their car beside them. Change it with `interact_key` in `settings.txt`. To get out, use the game's own key.
 
-The menu shows your live health and the health you'd go down at. If going down happens too late (you just die) or too early, set it in `settings.txt`. No rebuild is needed; restart the game or press Insert.
+The menu shows your live health and the health you'd go down at. To go down earlier, set it in `settings.txt`. No rebuild is needed; restart the game or press Insert.
 
-- `down_health=130`: go down at 130 health. `0` (the default) means half your maximum plus 10.
+- `down_health=40`: go down at 40 health instead. `0` (the default) means at 1 health. Either way, a hit that would kill you puts you down instead.
 - `bleed_out=60`: how many seconds a downed player lasts (10 to 600, default 45).
 
 ## Before your first test

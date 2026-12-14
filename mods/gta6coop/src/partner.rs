@@ -62,6 +62,11 @@ const MAX_SHOTS: u8 = 6;
 /// Their car within this of yours, same model, them in a passenger seat:
 /// they are riding in yours (m).
 const RIDE_MATCH_M: f32 = 8.0;
+/// Once riding: how far behind (s) their reported place may run, and the
+/// most it may be off (m). At 40 m/s their place was seen 8 m and more
+/// behind the car.
+const RIDE_LAG_S: f32 = 0.75;
+const RIDE_KEEP_MAX_M: f32 = 45.0;
 /// How often a copy's doors, engine, body and siren are put right again.
 const LOOKS_EVERY: Duration = Duration::from_secs(3);
 /// While they are down, the stand-in kneels again this often.
@@ -170,9 +175,18 @@ fn worth_giving(last: Option<(Duration, Order)>, order: Order) -> bool {
 }
 
 /// Whether their car (`theirs`, they in seat `seat`) is the car this
-/// player drives (`mine`: its model and place): they ride with us.
-pub fn rides_with_me(theirs: &Vehicle, mine: Option<(u64, Vector3)>) -> bool {
-    theirs.seat != -1 && mine.is_some_and(|(model, at)| model == theirs.model && world::flat_distance(at, v3(theirs.pos)) < RIDE_MATCH_M)
+/// player drives (`mine`: its model and place): they ride with us. Their
+/// place lags a little behind, so `reach` (see [`ride_reach`]) grows with
+/// speed once they ride.
+pub fn rides_with_me(theirs: &Vehicle, mine: Option<(u64, Vector3)>, reach: f32) -> bool {
+    theirs.seat != -1 && mine.is_some_and(|(model, at)| model == theirs.model && world::flat_distance(at, v3(theirs.pos)) < reach)
+}
+
+/// How far their reported place may be from the car they ride in, at
+/// `speed` m/s: [`RIDE_MATCH_M`] to start, then their lag at that speed
+/// on top, up to [`RIDE_KEEP_MAX_M`].
+pub fn ride_reach(riding: bool, speed: f32) -> f32 {
+    if riding { (RIDE_MATCH_M + speed.max(0.0) * RIDE_LAG_S).min(RIDE_KEEP_MAX_M) } else { RIDE_MATCH_M }
 }
 
 /// The model to show for a player: theirs if this game has it, else the
@@ -274,6 +288,9 @@ pub struct Partner {
     looks: Option<(Looks, Instant)>,
     /// They sit in this player's own car.
     riding_mine: bool,
+    /// The car (this player's) they ride in: still theirs to sit in once
+    /// this player gets out, so no copy is made on top of it.
+    ride_car: Option<Guid>,
     pub counts: Counts,
 }
 
@@ -298,6 +315,7 @@ impl Default for Partner {
             hits: Vec::new(),
             looks: None,
             riding_mine: false,
+            ride_car: None,
             counts: Counts::default(),
         }
     }
@@ -787,27 +805,46 @@ impl Partner {
     fn drive(&mut self, m: &Mod, me: Option<Guid>, ped: Guid, v: &Vehicle) {
         let at = v3(v.pos);
         let my_car = me.and_then(|p| world::vehicle_of(m, p));
-        let mine = my_car.and_then(|c| Some((world::model_of(m, c)?, world::coords(m, c)?)));
-        if let Some(car) = my_car.filter(|_| rides_with_me(v, mine)) {
+        // The car they may ride in: the one this player is in, or the one
+        // they just got out of with the partner still sitting in it.
+        let left = self.ride_car.filter(|c| my_car.is_none() && world::exists(m, *c));
+        let ride = my_car.or(left);
+        let mine = ride.and_then(|c| Some((world::model_of(m, c)?, world::coords(m, c)?)));
+        let speed = ride.and_then(|c| world::velocity(m, c)).map_or(0.0, |s| (s.x * s.x + s.y * s.y).sqrt());
+        if let Some(car) = ride.filter(|_| rides_with_me(v, mine, ride_reach(self.riding_mine, speed))) {
             if !self.riding_mine {
                 self.riding_mine = true;
                 self.counts.rides += 1;
                 dlog!(Info, "partner", "they ride in your car (seat {}): the stand-in sits in it", v.seat);
                 m.log("partner: riding together");
             }
-            if let Slot::Have { guid, .. } = self.car {
-                dlog!(Info, "partner", "deleting the copy of their car {guid}: they are in yours");
-                world::delete(m, ped_out(m, ped, guid), true);
-                self.counts.deletes += 1;
-                self.car = Slot::Empty;
-                self.looks = None;
+            self.ride_car = Some(car);
+            match self.car {
+                Slot::Have { guid, .. } => {
+                    dlog!(Info, "partner", "deleting the copy of their car {guid}: they are in yours");
+                    world::delete(m, ped_out(m, ped, guid), true);
+                    self.counts.deletes += 1;
+                    self.car = Slot::Empty;
+                    self.looks = None;
+                }
+                Slot::Asked { made, .. } => {
+                    // A copy asked for a moment ago: not wanted after all.
+                    if let Some(g) = made {
+                        dlog!(Info, "partner", "deleting the copy of their car {g} that was on its way: they are in yours");
+                        world::delete(m, g, true);
+                        self.counts.deletes += 1;
+                    }
+                    self.car = Slot::Empty;
+                }
+                _ => {}
             }
             self.seat(m, ped, car, v.seat);
             return;
         }
         if self.riding_mine {
             self.riding_mine = false;
-            dlog!(Info, "partner", "they are no longer in your car");
+            self.ride_car = None;
+            dlog!(Info, "partner", "they are no longer in your car ({:.1} m apart at {speed:.0} m/s)", mine.map_or(-1.0, |(_, c)| world::flat_distance(c, at)));
         }
         match self.car {
             Slot::Have { model, guid } if model != v.model => {
@@ -969,6 +1006,7 @@ impl Partner {
 
     /// Off foot again: the stand-in out, the car copy gone.
     fn drop_car(&mut self, m: &Mod, me: Option<Guid>, ped: Guid) {
+        self.ride_car = None;
         if self.riding_mine {
             self.riding_mine = false;
             dlog!(Info, "partner", "they got out of your car");
@@ -1082,11 +1120,16 @@ mod tests {
     fn riding_along_needs_their_passenger_seat_beside_this_players_car() {
         let theirs = Vehicle { model: 7, seat: 0, pos: [1.0, 1.0, 0.0], ..Default::default() };
         let here = Vector3::new(0.0, 0.0, 0.0);
-        assert!(rides_with_me(&theirs, Some((7, here))));
-        assert!(!rides_with_me(&theirs, Some((8, here))), "another model");
-        assert!(!rides_with_me(&theirs, Some((7, Vector3::new(50.0, 0.0, 0.0)))), "too far");
-        assert!(!rides_with_me(&Vehicle { seat: -1, ..theirs.clone() }, Some((7, here))), "they drive");
-        assert!(!rides_with_me(&theirs, None), "this player is on foot");
+        assert!(rides_with_me(&theirs, Some((7, here)), RIDE_MATCH_M));
+        assert!(!rides_with_me(&theirs, Some((8, here)), RIDE_MATCH_M), "another model");
+        assert!(!rides_with_me(&theirs, Some((7, Vector3::new(50.0, 0.0, 0.0))), RIDE_MATCH_M), "too far");
+        assert!(!rides_with_me(&Vehicle { seat: -1, ..theirs.clone() }, Some((7, here)), RIDE_MATCH_M), "they drive");
+        assert!(!rides_with_me(&theirs, None, RIDE_MATCH_M), "this player is on foot");
+        // At speed their place lags: still riding 20 m off at 40 m/s.
+        let lagging = Vehicle { pos: [20.0, 0.0, 0.0], ..theirs.clone() };
+        assert!(!rides_with_me(&lagging, Some((7, here)), ride_reach(false, 40.0)), "not yet riding: 8 m");
+        assert!(rides_with_me(&lagging, Some((7, here)), ride_reach(true, 40.0)), "riding: the lag allowed for");
+        assert!(ride_reach(true, 500.0) <= RIDE_KEEP_MAX_M);
     }
 
     #[test]

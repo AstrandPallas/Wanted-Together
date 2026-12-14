@@ -213,7 +213,7 @@ struct Settings {
     interact_key: u32,
     /// Partner on the map, over their head and in the corner panel.
     hud: bool,
-    /// The health to go down at (0: half the most health plus 10), and
+    /// The health to go down at (0: at 1 health, or when a hit would kill), and
     /// how long a downed player lasts (s).
     down_health: i32,
     bleed_out_secs: u32,
@@ -350,7 +350,7 @@ impl Settings {
             key_name(self.mark_key),
             key_name(self.interact_key),
             on_off(self.hud),
-            if self.down_health > 0 { self.down_health.to_string() } else { "auto".into() },
+            if self.down_health > 0 { self.down_health.to_string() } else { "1 (auto)".into() },
             self.bleed_out_secs,
             describe_rules(self.rules())
         )

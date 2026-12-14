@@ -121,6 +121,12 @@ fn clock_gap(a: &WorldState, b: &WorldState) -> u32 {
     d.min(86_400 - d)
 }
 
+/// The two weathers of a (from, to, how far) transition, without how far:
+/// it moves every second.
+fn kinds(w: Option<(u32, u32, f32)>) -> Option<(u32, u32)> {
+    w.map(|(from, to, _)| (from, to))
+}
+
 impl WorldSync {
     /// On the host: sends the world and the rules once a second.
     pub fn host_tick(&mut self, m: &Mod, session: &Session, rules: Rules) {
@@ -131,7 +137,8 @@ impl WorldSync {
         match world::clock(m) {
             Some((hour, minute, second)) => {
                 let w = WorldState { hour, minute, second, weather: world::weather(m), rules };
-                if self.applied.is_none_or(|was| was.weather != w.weather) {
+                // Only a change of weather, not each step of a transition between two.
+                if self.applied.is_none_or(|was| kinds(was.weather) != kinds(w.weather)) {
                     dlog!(Info, "world", "host weather now {:?} at {hour:02}:{minute:02}:{second:02}", w.weather);
                 }
                 dlog!(Trace, "world", "sending {w:?}");
@@ -170,7 +177,7 @@ impl WorldSync {
                     dlog!(Info, "world", "this game's clock had drifted {gap} s from the host's (the story set it?): {mine:?} -> {w:?}");
                 }
             }
-            if self.applied.is_some_and(|was| was.weather != w.weather) {
+            if self.applied.is_some_and(|was| kinds(was.weather) != kinds(w.weather)) {
                 dlog!(Info, "world", "host weather changed to {:?}", w.weather);
             }
         }

@@ -3,10 +3,13 @@
 //! - **Wanted**: when your partner has more stars than you, the police are
 //!   told about you too; when they shake theirs, the stars you got from
 //!   them go as well.
-//! - **Revive**: nearly dead, you go down instead of dying (on your knees,
-//!   unable to move) and your partner has 45 s to reach you and press the
-//!   interact key. Down with nobody to help (they are down, dead or gone),
-//!   or bled out: the game's own death goes ahead.
+//! - **Revive**: at 1 health, or killed outright by one hit, you go down
+//!   instead of dying (on your knees, unable to move; a driver's car rolls
+//!   to a stop and they get out) and your partner has 45 s to reach you
+//!   and press the interact key. A death is caught by bringing the player
+//!   back where they fell (`NETWORK_RESURRECT_LOCAL_PLAYER`). Down with
+//!   nobody to help (they are down, dead or gone), or bled out: the game's
+//!   own death goes ahead.
 //! - **Friendly fire**: what you do to their stand-in reaches them (see
 //!   `partner.rs`); what they do to yours reaches you here.
 //! - **Money**: what you earn is split, half to each.
@@ -41,16 +44,25 @@ const KNEEL_EVERY: Duration = Duration::from_millis(1400);
 const MONEY_EVERY: Duration = Duration::from_secs(1);
 const MIN_SPLIT: i64 = 100;
 
-/// Health at which a player goes down: just above where the game kills
-/// (players die at half their most health in the GTA games so far).
-pub fn down_at(max_health: i32) -> i32 {
-    max_health / 2 + 10
-}
+/// Health at which a player goes down by default: the last there is (this
+/// game kills at 0; players were seen alive at 10). A hit that goes
+/// straight past it is caught as a death instead.
+pub const LAST_HEALTH: i32 = 1;
+/// After bleeding out, a death is let through for this long.
+const LET_DIE_FOR: Duration = Duration::from_secs(15);
+/// A downed driver: the car is braked to a stop, and they get out when it
+/// is this slow (m/s), or after [`GET_OUT_AFTER`] anyway.
+const STOPPED_MS: f32 = 1.5;
+const GET_OUT_AFTER: Duration = Duration::from_secs(5);
+/// Asked to get out and still in: asked again after this.
+const LEAVE_AGAIN: Duration = Duration::from_secs(3);
+/// Frames a death is tried for before the game's own goes ahead.
+const CATCH_TRIES: u8 = 3;
 
 /// The health to go down at: `setting` (from `settings.txt`) when it is
-/// set, else [`down_at`]; always below the most health there is.
+/// set, else [`LAST_HEALTH`]; always below the most health there is.
 pub fn threshold(max_health: i32, setting: i32) -> i32 {
-    let t = if setting > 0 { setting } else { down_at(max_health) };
+    let t = if setting > 0 { setting } else { LAST_HEALTH };
     t.min(max_health - 1).max(1)
 }
 
@@ -107,6 +119,7 @@ pub struct Counts {
     pub payouts_sent: u64,
     pub payouts_received: u64,
     pub boards: u64,
+    pub deaths_caught: u64,
 }
 
 /// One frame's view of things.
@@ -138,6 +151,13 @@ pub struct Team {
     /// Health a moment ago, for the log when a death comes.
     last_health: Option<i32>,
     was_dead: bool,
+    /// Tries at bringing back this death (a few frames); at [`CATCH_TRIES`]
+    /// the game's own death goes ahead.
+    catch_tries: u8,
+    /// Bled out: deaths are let through until then.
+    let_die_until: Option<Instant>,
+    /// Down at the wheel: the car being stopped, since when.
+    stopping: Option<(Guid, Instant, Option<Instant>)>,
     /// From `settings.txt`: the health to go down at (0: automatic) and
     /// how long a downed player lasts.
     down_health: i32,
@@ -160,6 +180,9 @@ impl Default for Team {
             boarding: None,
             last_health: None,
             was_dead: false,
+            catch_tries: 0,
+            let_die_until: None,
+            stopping: None,
             down_health: 0,
             bleed_out: BLEED_OUT,
             counts: Counts::default(),
@@ -196,6 +219,9 @@ impl Team {
         let was_down = self.downed();
         self.life = Life::Up;
         self.boarding = None;
+        if let Some((car, ..)) = self.stopping.take() {
+            world::allow_engine_start(m, car);
+        }
         world::freeze(m, me, false);
         world::set_invincible(m, me, false);
         world::stop(m, me);
@@ -286,11 +312,15 @@ impl Team {
         *self = Team { counts, down_health: self.down_health, bleed_out: self.bleed_out, ..Team::default() };
     }
 
-    /// Logs the health seen just before a death, to tune [`down_at`].
+    /// Logs the health seen just before a death; back alive, a new death may
+    /// be caught again.
     fn watch_death(&mut self, m: &Mod, me: Guid) {
         let dead = world::is_dead(m, me);
         if dead && !self.was_dead {
             dlog!(Info, "team", "you died; health a moment before: {:?} (max {:?}, down at {:?})", self.last_health, world::max_health(m, me), world::max_health(m, me).map(|max| self.threshold(max)));
+        }
+        if !dead && self.was_dead {
+            self.catch_tries = 0;
         }
         self.was_dead = dead;
         if !dead {
@@ -362,21 +392,38 @@ impl Team {
                 if !c.rules.revive {
                     return None;
                 }
+                let caught = world::is_dead(m, me);
+                if caught && !self.catch_death(m, me, partner_can_help) {
+                    return None;
+                }
                 let (Some(h), Some(max)) = (world::health(m, me), world::max_health(m, me)) else { return None };
                 let hold = self.threshold(max);
-                if !should_go_down(h, hold, max, world::is_dead(m, me), partner_can_help) {
+                if !caught && !should_go_down(h, hold, max, false, partner_can_help) {
                     return None;
                 }
                 self.life = Life::Down { since: Instant::now(), hold };
                 self.counts.downs += 1;
                 world::set_invincible(m, me, true);
                 world::set_health(m, me, hold);
-                if world::vehicle_of(m, me).is_none() {
-                    world::freeze(m, me, true);
+                match world::vehicle_of(m, me) {
+                    Some(car) if world::seat_of(m, me, car) == Some(-1) => {
+                        // At the wheel: no more driving. Brake to a stop,
+                        // then out (see `stop_the_car`).
+                        world::set_engine(m, car, false);
+                        world::halt(m, car, 8.0, 5);
+                        self.stopping = Some((car, Instant::now(), None));
+                        dlog!(Info, "team", "down at the wheel: engine off, stopping the car");
+                    }
+                    // A passenger stays in their seat: the driver can take them along.
+                    Some(_) => {}
+                    None => {
+                        world::freeze(m, me, true);
+                        world::duck(m, me, 2000);
+                    }
                 }
-                world::duck(m, me, 2000);
                 self.last_kneel = Some(Instant::now());
-                dlog!(Info, "team", "you are down (health {h} of {max}, held at {hold}); {} has {} s to revive you", c.name, self.bleed_out.as_secs());
+                let how = if caught { "a hit that would have killed you".to_string() } else { format!("health {h} of {max}") };
+                dlog!(Info, "team", "you are down ({how}, held at {hold}); {} has {} s to revive you", c.name, self.bleed_out.as_secs());
                 m.notify(&format!("co-op: you are down! {} can revive you", c.name), 6000);
                 None
             }
@@ -395,17 +442,19 @@ impl Team {
                     self.counts.bled_out += 1;
                     dlog!(Info, "team", "down for {:.1} s: {why}", since.elapsed().as_secs_f32());
                     self.get_up(m, me, None);
+                    self.let_die_until = Some(Instant::now() + LET_DIE_FOR);
                     world::set_health(m, me, 0);
                     m.notify(&format!("co-op: {why}"), 5000);
                     return None;
                 }
+                self.stop_the_car(m, me);
                 if self.last_hold.is_none_or(|t| t.elapsed() >= HOLD_EVERY) {
                     self.last_hold = Some(Instant::now());
                     if world::health(m, me).is_some_and(|h| h != hold) {
                         world::set_health(m, me, hold);
                     }
                 }
-                if self.last_kneel.is_none_or(|t| t.elapsed() >= KNEEL_EVERY) {
+                if self.stopping.is_none() && world::vehicle_of(m, me).is_none() && self.last_kneel.is_none_or(|t| t.elapsed() >= KNEEL_EVERY) {
                     self.last_kneel = Some(Instant::now());
                     world::duck(m, me, 2000);
                 }
@@ -418,11 +467,57 @@ impl Team {
     /// (`None`) let go to die.
     fn get_up(&mut self, m: &Mod, me: Guid, held: Option<i32>) {
         self.life = Life::Up;
+        if let Some((car, ..)) = self.stopping.take() {
+            world::allow_engine_start(m, car);
+        }
         world::freeze(m, me, false);
         world::set_invincible(m, me, false);
         world::stop(m, me);
         if let (Some(hold), Some(max)) = (held, world::max_health(m, me)) {
             world::set_health(m, me, hold + (max - hold).max(0) / 2);
+        }
+    }
+
+    /// Just killed: brought back where they fell, to go down instead.
+    /// False when the death goes ahead: nobody to help, bled out, or the
+    /// game would not bring them back (tried for a few frames).
+    fn catch_death(&mut self, m: &Mod, me: Guid, partner_can_help: bool) -> bool {
+        if !partner_can_help || self.let_die_until.is_some_and(|t| Instant::now() < t) || self.catch_tries >= CATCH_TRIES {
+            return false;
+        }
+        self.catch_tries += 1;
+        let Some(at) = world::coords(m, me) else { return false };
+        let heading = world::heading(m, me).unwrap_or(0.0);
+        let called = world::resurrect(m, at, heading);
+        let back = !world::is_dead(m, me);
+        dlog!(Info, "team", "a hit killed you: bringing you back where you fell, {} (try {}): called {called}, alive {back}", crate::debug::v(at), self.catch_tries);
+        if back {
+            self.counts.deaths_caught += 1;
+        } else if self.catch_tries >= CATCH_TRIES {
+            dlog!(Warn, "team", "the game would not bring you back after {CATCH_TRIES} tries: its own death goes ahead");
+        }
+        back
+    }
+
+    /// Down at the wheel: once the car has (nearly) stopped, out of it, and
+    /// on the knees like anyone down.
+    fn stop_the_car(&mut self, m: &Mod, me: Guid) {
+        let Some((car, since, asked)) = self.stopping else { return };
+        if world::vehicle_of(m, me).is_none() {
+            self.stopping = None;
+            world::allow_engine_start(m, car);
+            world::freeze(m, me, true);
+            world::duck(m, me, 2000);
+            self.last_kneel = Some(Instant::now());
+            dlog!(Info, "team", "down: out of the car after {:.1} s", since.elapsed().as_secs_f32());
+            return;
+        }
+        let speed = world::velocity(m, car).map_or(0.0, |v| (v.x * v.x + v.y * v.y + v.z * v.z).sqrt());
+        let due = speed <= STOPPED_MS || since.elapsed() >= GET_OUT_AFTER;
+        if due && asked.is_none_or(|t| t.elapsed() >= LEAVE_AGAIN) {
+            dlog!(Debug, "team", "down: getting out of the car ({speed:.1} m/s, after {:.1} s)", since.elapsed().as_secs_f32());
+            world::leave_vehicle(m, me, car);
+            self.stopping = Some((car, since, Some(Instant::now())));
         }
     }
 
@@ -493,7 +588,7 @@ mod tests {
 
     #[test]
     fn down_only_with_someone_to_help() {
-        assert_eq!(down_at(200), 110);
+        assert_eq!(LAST_HEALTH, 1);
         assert!(should_go_down(105, 110, 200, false, true));
         assert!(!should_go_down(150, 110, 200, false, true), "not hurt enough");
         assert!(!should_go_down(105, 110, 200, false, false), "nobody to help: the run fails as usual");
@@ -503,10 +598,10 @@ mod tests {
 
     #[test]
     fn the_threshold_can_be_set() {
-        assert_eq!(threshold(200, 0), 110, "automatic");
+        assert_eq!(threshold(130, 0), 1, "automatic: the last health there is");
         assert_eq!(threshold(200, 130), 130);
         assert_eq!(threshold(200, 500), 199, "never at full health");
-        assert_eq!(threshold(100, 0), 60);
+        assert_eq!(threshold(1, 0), 1, "never below 1");
     }
 
     #[test]

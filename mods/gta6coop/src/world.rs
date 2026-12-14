@@ -115,6 +115,8 @@ pub const NATIVES: &[(&str, u64)] = &[
     ("SET_VEHICLE_DOOR_SHUT", n::SET_VEHICLE_DOOR_SHUT),
     ("_GET_IS_VEHICLE_ENGINE_RUNNING", n::_GET_IS_VEHICLE_ENGINE_RUNNING),
     ("SET_VEHICLE_ENGINE_ON", n::SET_VEHICLE_ENGINE_ON),
+    ("BRING_VEHICLE_TO_HALT", n::BRING_VEHICLE_TO_HALT),
+    ("NETWORK_RESURRECT_LOCAL_PLAYER", n::NETWORK_RESURRECT_LOCAL_PLAYER),
     ("GET_VEHICLE_BODY_HEALTH", n::GET_VEHICLE_BODY_HEALTH),
     ("SET_VEHICLE_BODY_HEALTH", n::SET_VEHICLE_BODY_HEALTH),
     ("IS_VEHICLE_SIREN_ON", n::IS_VEHICLE_SIREN_ON),
@@ -693,6 +695,24 @@ pub fn engine_running(m: &Mod, vehicle: Guid) -> bool {
 /// The last argument stops a seated driver starting it again.
 pub fn set_engine(m: &Mod, vehicle: Guid, on: bool) {
     nat!(m, SET_VEHICLE_ENGINE_ON, &Args::new().guid(vehicle).bool(on).bool(true).bool(!on));
+}
+
+/// The engine off, as [`set_engine`] leaves it, but free to be started
+/// again by whoever sits at the wheel.
+pub fn allow_engine_start(m: &Mod, vehicle: Guid) {
+    nat!(m, SET_VEHICLE_ENGINE_ON, &Args::new().guid(vehicle).bool(false).bool(true).bool(false));
+}
+
+/// `BRING_VEHICLE_TO_HALT(vehicle, stopping distance m, seconds, false, false)`.
+pub fn halt(m: &Mod, vehicle: Guid, distance: f32, secs: i32) {
+    nat!(m, BRING_VEHICLE_TO_HALT, &Args::new().guid(vehicle).float(distance).int(secs).bool(false).bool(false));
+}
+
+/// Brings the dead local player back at `at` (`NETWORK_RESURRECT_LOCAL_PLAYER`;
+/// works without a network session, heading in radians: see TESTED.md).
+pub fn resurrect(m: &Mod, at: Vector3, heading_degrees: f32) -> bool {
+    let args = Args::new().vector(at).float(heading_degrees.to_radians()).int(0).int(0).vector(Vector3::new(0.0, 0.0, 0.0)).bool(false);
+    nat!(m, NETWORK_RESURRECT_LOCAL_PLAYER, &args).is_some()
 }
 
 /// 0 to 1, as the game reads it back (0.2 + 0.8 of what was set).
