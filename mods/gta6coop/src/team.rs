@@ -47,9 +47,16 @@ pub fn down_at(max_health: i32) -> i32 {
     max_health / 2 + 10
 }
 
+/// The health to go down at: `setting` (from `settings.txt`) when it is
+/// set, else [`down_at`]; always below the most health there is.
+pub fn threshold(max_health: i32, setting: i32) -> i32 {
+    let t = if setting > 0 { setting } else { down_at(max_health) };
+    t.min(max_health - 1).max(1)
+}
+
 /// Whether to go down now: low enough, alive, and someone to come for you.
-pub fn should_go_down(health: i32, max_health: i32, dead: bool, partner_can_help: bool) -> bool {
-    max_health > 0 && !dead && partner_can_help && health <= down_at(max_health)
+pub fn should_go_down(health: i32, threshold: i32, max_health: i32, dead: bool, partner_can_help: bool) -> bool {
+    max_health > 0 && !dead && partner_can_help && health <= threshold
 }
 
 /// What the shared wanted level asks of this game.
@@ -131,6 +138,10 @@ pub struct Team {
     /// Health a moment ago, for the log when a death comes.
     last_health: Option<i32>,
     was_dead: bool,
+    /// From `settings.txt`: the health to go down at (0: automatic) and
+    /// how long a downed player lasts.
+    down_health: i32,
+    bleed_out: Duration,
     pub counts: Counts,
 }
 
@@ -149,6 +160,8 @@ impl Default for Team {
             boarding: None,
             last_health: None,
             was_dead: false,
+            down_health: 0,
+            bleed_out: BLEED_OUT,
             counts: Counts::default(),
         }
     }
@@ -162,6 +175,37 @@ impl Team {
     /// Whether this player is down (sent in their state).
     pub fn downed(&self) -> bool {
         matches!(self.life, Life::Down { .. })
+    }
+
+    /// The settings: health to go down at (0: automatic), bleed-out time.
+    pub fn configure(&mut self, down_health: i32, bleed_out: Duration) {
+        self.down_health = down_health;
+        self.bleed_out = bleed_out;
+    }
+
+    /// The health this player goes down at, with `max_health`.
+    pub fn threshold(&self, max_health: i32) -> i32 {
+        threshold(max_health, self.down_health)
+    }
+
+    /// Gets this player out of anything the mod did to them: unfrozen,
+    /// hurtable again, health full, not down. For when something sticks
+    /// (a hot reload while down leaves the player frozen and invincible,
+    /// since nothing can be undone while the plugin unloads).
+    pub fn reset_player(&mut self, m: &Mod, me: Guid) -> String {
+        let was_down = self.downed();
+        self.life = Life::Up;
+        self.boarding = None;
+        world::freeze(m, me, false);
+        world::set_invincible(m, me, false);
+        world::stop(m, me);
+        let before = world::health(m, me);
+        if let Some(max) = world::max_health(m, me) {
+            world::set_health(m, me, max);
+        }
+        let line = format!("you are reset: unfrozen, hurtable, health {before:?} -> {:?}{}", world::health(m, me), if was_down { " (you were down)" } else { "" });
+        dlog!(Info, "team", "{line}");
+        line
     }
 
     /// One frame. Gives back a line for the HUD, and whether it is urgent.
@@ -183,14 +227,14 @@ impl Team {
 
     /// The partner revived this player.
     pub fn on_revived(&mut self, m: &Mod, me: Option<Guid>, name: &str) {
-        let Life::Down { since, .. } = self.life else {
+        let Life::Down { since, hold } = self.life else {
             dlog!(Info, "team", "{name} sent a revive, but you are not down");
             return;
         };
         let Some(me) = me else { return };
         self.counts.revived += 1;
         dlog!(Info, "team", "{name} revived you after {:.1} s down", since.elapsed().as_secs_f32());
-        self.get_up(m, me, true);
+        self.get_up(m, me, Some(hold));
         m.notify(&format!("co-op: {name} got you back up"), 4000);
     }
 
@@ -234,19 +278,19 @@ impl Team {
 
     /// Everything back as it was (the session ended).
     pub fn reset(&mut self, m: &Mod, me: Option<Guid>) {
-        if let (Life::Down { .. }, Some(me)) = (self.life, me) {
+        if let (Life::Down { hold, .. }, Some(me)) = (self.life, me) {
             dlog!(Info, "team", "the session ended while you were down: back up");
-            self.get_up(m, me, true);
+            self.get_up(m, me, Some(hold));
         }
         let counts = std::mem::take(&mut self.counts);
-        *self = Team { counts, ..Team::default() };
+        *self = Team { counts, down_health: self.down_health, bleed_out: self.bleed_out, ..Team::default() };
     }
 
     /// Logs the health seen just before a death, to tune [`down_at`].
     fn watch_death(&mut self, m: &Mod, me: Guid) {
         let dead = world::is_dead(m, me);
         if dead && !self.was_dead {
-            dlog!(Info, "team", "you died; health a moment before: {:?} (max {:?}, down at {:?})", self.last_health, world::max_health(m, me), world::max_health(m, me).map(down_at));
+            dlog!(Info, "team", "you died; health a moment before: {:?} (max {:?}, down at {:?})", self.last_health, world::max_health(m, me), world::max_health(m, me).map(|max| self.threshold(max)));
         }
         self.was_dead = dead;
         if !dead {
@@ -319,10 +363,10 @@ impl Team {
                     return None;
                 }
                 let (Some(h), Some(max)) = (world::health(m, me), world::max_health(m, me)) else { return None };
-                if !should_go_down(h, max, world::is_dead(m, me), partner_can_help) {
+                let hold = self.threshold(max);
+                if !should_go_down(h, hold, max, world::is_dead(m, me), partner_can_help) {
                     return None;
                 }
-                let hold = down_at(max);
                 self.life = Life::Down { since: Instant::now(), hold };
                 self.counts.downs += 1;
                 world::set_invincible(m, me, true);
@@ -332,12 +376,12 @@ impl Team {
                 }
                 world::duck(m, me, 2000);
                 self.last_kneel = Some(Instant::now());
-                dlog!(Info, "team", "you are down (health {h} of {max}, held at {hold}); {} has {} s to revive you", c.name, BLEED_OUT.as_secs());
+                dlog!(Info, "team", "you are down (health {h} of {max}, held at {hold}); {} has {} s to revive you", c.name, self.bleed_out.as_secs());
                 m.notify(&format!("co-op: you are down! {} can revive you", c.name), 6000);
                 None
             }
             Life::Down { since, hold } => {
-                let left = BLEED_OUT.saturating_sub(since.elapsed());
+                let left = self.bleed_out.saturating_sub(since.elapsed());
                 let why = if left.is_zero() {
                     Some("you bled out")
                 } else if !c.rules.revive {
@@ -350,7 +394,7 @@ impl Team {
                 if let Some(why) = why {
                     self.counts.bled_out += 1;
                     dlog!(Info, "team", "down for {:.1} s: {why}", since.elapsed().as_secs_f32());
-                    self.get_up(m, me, false);
+                    self.get_up(m, me, None);
                     world::set_health(m, me, 0);
                     m.notify(&format!("co-op: {why}"), 5000);
                     return None;
@@ -370,15 +414,15 @@ impl Team {
         }
     }
 
-    /// Up again: revived (`healed`), or let go to die.
-    fn get_up(&mut self, m: &Mod, me: Guid, healed: bool) {
+    /// Up again: revived from `held` health (back with a little more), or
+    /// (`None`) let go to die.
+    fn get_up(&mut self, m: &Mod, me: Guid, held: Option<i32>) {
         self.life = Life::Up;
         world::freeze(m, me, false);
         world::set_invincible(m, me, false);
         world::stop(m, me);
-        if healed && let Some(max) = world::max_health(m, me) {
-            // Back up with a little more than when going down.
-            world::set_health(m, me, down_at(max) + (max - down_at(max)) / 2);
+        if let (Some(hold), Some(max)) = (held, world::max_health(m, me)) {
+            world::set_health(m, me, hold + (max - hold).max(0) / 2);
         }
     }
 
@@ -450,11 +494,19 @@ mod tests {
     #[test]
     fn down_only_with_someone_to_help() {
         assert_eq!(down_at(200), 110);
-        assert!(should_go_down(105, 200, false, true));
-        assert!(!should_go_down(150, 200, false, true), "not hurt enough");
-        assert!(!should_go_down(105, 200, false, false), "nobody to help: the run fails as usual");
-        assert!(!should_go_down(105, 200, true, true), "already dead");
-        assert!(!should_go_down(0, 0, false, true), "health unknown");
+        assert!(should_go_down(105, 110, 200, false, true));
+        assert!(!should_go_down(150, 110, 200, false, true), "not hurt enough");
+        assert!(!should_go_down(105, 110, 200, false, false), "nobody to help: the run fails as usual");
+        assert!(!should_go_down(105, 110, 200, true, true), "already dead");
+        assert!(!should_go_down(0, 1, 0, false, true), "health unknown");
+    }
+
+    #[test]
+    fn the_threshold_can_be_set() {
+        assert_eq!(threshold(200, 0), 110, "automatic");
+        assert_eq!(threshold(200, 130), 130);
+        assert_eq!(threshold(200, 500), 199, "never at full health");
+        assert_eq!(threshold(100, 0), 60);
     }
 
     #[test]

@@ -113,6 +113,8 @@ In the game, press **F7** for the menu (**F1** on VODKA), or use the F9 console 
 | `mod coop sync on\|off` | As a guest, whether you follow the host's time and weather. |
 | `mod coop rule ff\|wanted\|revive\|money on\|off` | The rules you host with: friendly fire, shared wanted level, revive, shared money. |
 | `mod coop hud on\|off` | Your partner's blip, name tag and corner panel. |
+| `mod coop reset` | **Reset my player**: unfreezes you, makes you hurtable again and fills your health. Use it if you're ever stuck kneeling, frozen or unkillable, for example after a hot reload (Insert) while you were down. |
+| `mod coop selftest` | **Run the native self-test** (see [Before your first test](#before-your-first-test)). |
 | `mod coop tp` | Takes you to your partner. |
 | `mod coop mark [note]` | Marks this moment in both players' logs (same as **F8**). |
 | `mod coop dump` | Writes everything the mod knows right now into the log. |
@@ -137,6 +139,24 @@ Settings are kept in `settings.txt` in the mod's data folder.
 | Share money (untested) | off | Whatever you earn, $100 or more at a time, is split: half stays with you and half goes to your partner. |
 
 **H** is the interact key: revive your partner, or get into the copy of their car beside them. Change it with `interact_key` in `settings.txt`. To get out, use the game's own key.
+
+The menu shows your live health and the health you'd go down at. If going down happens too late (you just die) or too early, set it in `settings.txt`. No rebuild is needed; restart the game or press Insert.
+
+- `down_health=130`: go down at 130 health. `0` (the default) means half your maximum plus 10.
+- `bleed_out=60`: how many seconds a downed player lasts (10 to 600, default 45).
+
+## Before your first test
+
+1. **Run the native self-test.** In the menu, choose **Run the native self-test**, ideally sitting in a police car so the siren is tested too. In about 8 seconds it tries everything nobody has confirmed in this game build yet:
+   - health;
+   - money (it adds $1, then takes it back);
+   - a police report (the stars are cleared again if you had none);
+   - a named blip;
+   - the screen position for name tags;
+   - the siren.
+
+   Each result shows top right as **ok** or **NO**, and goes in the log. A **NO** tells you which feature won't work before you go looking for it. Don't run it in the middle of a mission: it really does call the police on you for a moment.
+2. **If you ever get stuck** (frozen, kneeling or unkillable), choose **Reset my player**.
 
 ## Testing and logs
 
@@ -220,6 +240,7 @@ While it runs, type commands into its window (`help` lists them):
 | `revive` | The bot revives you while you are down. |
 | `money 500` | The bot shares $500 with you (only with shared money on). |
 | `rule ff on` | When the bot hosts: its rules. |
+| `tour` | **Everything in turn**, about 3 minutes: walking, running, jumping, aiming, shooting, health, wanted, waypoint, down (revive it), riding. Each step says in the bot's window what you should see and puts a mark in both logs. Press **Home** when something looks wrong. `tour off` stops it. |
 | `status`, `rejoin`, `quit` | `quit` says goodbye; closing the window makes the game time out instead. |
 
 The bot writes a log in the mod's own format, so `tools\merge_logs.py` merges it with the game's log as if it came from a second player.
@@ -235,7 +256,7 @@ It can't stand in for a second copy of the game, so the bot alone doesn't test t
 | Path | What |
 |---|---|
 | `crates/coop-net` | The two-player link: protocol, handshake, keep-alive, time-outs. No game code, tested on its own (`cargo test -p coop-net`). |
-| `mods/gta6coop` | The mod: commands and menu (`lib.rs`), the partner's stand-in (`partner.rs`), what is sent and the host's world on the guest (`sync.rs`), the shared rules (`team.rs`), blips, name tags and the corner panel (`hud.rs`), game natives (`world.rs`, ported from SixM), the log (`debug.rs`), and running as a ViceHook plugin (`vicehook.rs`). |
+| `mods/gta6coop` | The mod: commands and menu (`lib.rs`), the partner's stand-in (`partner.rs`), what is sent and the host's world on the guest (`sync.rs`), the shared rules (`team.rs`), the native self-test (`selftest.rs`), blips, name tags and the corner panel (`hud.rs`), game natives (`world.rs`, ported from SixM), the log (`debug.rs`), and running as a ViceHook plugin (`vicehook.rs`). |
 | `crates/coop-bot` | A fake second player for testing alone (see Testing alone). |
 | `tools/merge_logs.py` | Merges the two players' logs into one timeline. |
 | `vendor/larp-mod-api` | Larp's mod API, copied unchanged from SixM. `TESTED.md` lists the natives known to work. |

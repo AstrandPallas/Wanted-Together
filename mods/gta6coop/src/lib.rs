@@ -17,6 +17,7 @@
 mod debug;
 mod hud;
 mod partner;
+mod selftest;
 mod sync;
 mod team;
 mod vicehook;
@@ -212,6 +213,10 @@ struct Settings {
     interact_key: u32,
     /// Partner on the map, over their head and in the corner panel.
     hud: bool,
+    /// The health to go down at (0: half the most health plus 10), and
+    /// how long a downed player lasts (s).
+    down_health: i32,
+    bleed_out_secs: u32,
 }
 
 /// One of the host's rules, by name.
@@ -288,6 +293,8 @@ impl Settings {
             share_money: s.get_parsed("share_money").unwrap_or(Rules::default().share_money),
             interact_key: s.get("interact_key").and_then(key_by_name).unwrap_or(vk::key('h')),
             hud: s.get_parsed("hud").unwrap_or(true),
+            down_health: s.get_parsed::<i32>("down_health").unwrap_or(0).clamp(0, 10_000),
+            bleed_out_secs: s.get_parsed::<u32>("bleed_out").unwrap_or(team::BLEED_OUT.as_secs() as u32).clamp(10, 600),
         }
     }
 
@@ -321,6 +328,8 @@ impl Settings {
         s.set("share_money", self.share_money);
         s.set("interact_key", key_name(self.interact_key));
         s.set("hud", self.hud);
+        s.set("down_health", self.down_health);
+        s.set("bleed_out", self.bleed_out_secs);
         if let Err(e) = s.save() {
             dlog!(Warn, "mod", "settings not saved: {e}");
         }
@@ -329,7 +338,7 @@ impl Settings {
     /// For the log. The session code itself is left out.
     fn describe(&self) -> String {
         format!(
-            "name {:?}, role {}, session code {}, port {}, last join {:?}, follow host world {}, log level {}, menu key {}, mark key {}, interact key {}, hud {}; rules when hosting: {}",
+            "name {:?}, role {}, session code {}, port {}, last join {:?}, follow host world {}, log level {}, menu key {}, mark key {}, interact key {}, hud {}, down at {} health, bleed out {} s; rules when hosting: {}",
             self.name,
             role_word(self.role),
             if self.code.is_empty() { "none" } else { "set" },
@@ -341,6 +350,8 @@ impl Settings {
             key_name(self.mark_key),
             key_name(self.interact_key),
             on_off(self.hud),
+            if self.down_health > 0 { self.down_health.to_string() } else { "auto".into() },
+            self.bleed_out_secs,
             describe_rules(self.rules())
         )
     }
@@ -455,6 +466,7 @@ struct Coop {
     hud: hud::Hud,
     /// The rules last seen in play, to log when they change.
     rules_seen: Option<Rules>,
+    selftest: Option<selftest::SelfTest>,
     last_send: Option<Instant>,
     last_role_check: Option<Instant>,
     /// The role this game plays now (chosen, or from its model).
@@ -497,6 +509,8 @@ enum Action {
     WorldSync(bool),
     Rule(Rule, bool),
     Hud(bool),
+    ResetMe,
+    SelfTest,
     GoToPartner,
     Status,
     LogInfo,
@@ -521,6 +535,7 @@ fn main(m: Mod) {
         team: team::Team::default(),
         hud: hud::Hud::default(),
         rules_seen: None,
+        selftest: None,
         last_send: None,
         last_role_check: None,
         role: None,
@@ -595,7 +610,7 @@ fn header(m: &Mod, c: &Coop) {
     dlog!(Info, "mod", "log level {}; {} opens the menu, {} marks a moment in both players' logs", debug::level().name(), key_name(c.settings.menu_key), key_name(c.settings.mark_key));
 }
 
-const USAGE: &str = "mod coop [status | host [port] [code] | join <address[:port]> [code] | leave | role jason|lucia|auto | name <name> | code <code>|none | sync on|off | rule ff|wanted|revive|money on|off | hud on|off | tp | mark [note] | dump | log [level <error|warn|info|debug|trace> | tail [lines] | new]]";
+const USAGE: &str = "mod coop [status | host [port] [code] | join <address[:port]> [code] | leave | role jason|lucia|auto | name <name> | code <code>|none | sync on|off | rule ff|wanted|revive|money on|off | hud on|off | reset | selftest | tp | mark [note] | dump | log [level <error|warn|info|debug|trace> | tail [lines] | new]]";
 
 fn parse_command(args: &str) -> Result<Action, String> {
     let words: Vec<&str> = args.split_whitespace().collect();
@@ -618,6 +633,8 @@ fn parse_command(args: &str) -> Result<Action, String> {
         ["sync", "off"] => Action::WorldSync(false),
         ["rule", which, on @ ("on" | "off")] => Action::Rule(Rule::parse(which).ok_or_else(|| "rule ff, wanted, revive or money".to_owned())?, *on == "on"),
         ["hud", on @ ("on" | "off")] => Action::Hud(*on == "on"),
+        ["reset" | "unstick"] => Action::ResetMe,
+        ["selftest" | "self-test" | "test"] => Action::SelfTest,
         ["tp"] => Action::GoToPartner,
         ["mark", rest @ ..] => Action::Mark(rest.join(" ")),
         ["dump"] => Action::Dump,
@@ -763,6 +780,20 @@ fn run(m: &Mod, action: Action) -> Result<String, String> {
                 c.hud.clear(m);
             }
             Ok(format!("partner on the map and screen: {}", on_off(on)))
+        }
+        Action::ResetMe => {
+            let me = game::player_ped(m).ok_or("you are not in the world yet")?;
+            Ok(c.team.reset_player(m, me))
+        }
+        Action::SelfTest => {
+            if c.selftest.is_some() {
+                return Err("the self-test is already running".into());
+            }
+            // Its results take the corner panel for a while.
+            c.hud.clear(m);
+            c.selftest = Some(selftest::SelfTest::default());
+            dlog!(Info, "selftest", "asked for");
+            Ok("self-test running: results top right in a few seconds".into())
         }
         Action::GoToPartner => {
             let r = go_to_partner(m, c);
@@ -1062,6 +1093,13 @@ fn frame(m: &Mod, c: &mut Coop) {
         }
     }
 
+    c.team.configure(c.settings.down_health, Duration::from_secs(u64::from(c.settings.bleed_out_secs)));
+    if let Some(t) = &mut c.selftest
+        && !t.step(m, me, c.settings.down_health)
+    {
+        c.selftest = None;
+    }
+
     // This player's state, for sending and for the log. Shots and the aim
     // point are caught every frame.
     if let Some(p) = me {
@@ -1214,8 +1252,11 @@ fn frame(m: &Mod, c: &mut Coop) {
         key: &key,
     };
     let prompt = c.team.step(m, session, &ctx);
-    let info = partner.map(|_| hud::Info { name: &partner_name, them, me: c.me_state.as_ref(), stand_in: c.partner.ped(), prompt });
-    c.hud.step(m, c.settings.hud, info);
+    // The self-test's results have the corner panel while they show.
+    if c.selftest.is_none() {
+        let info = partner.map(|_| hud::Info { name: &partner_name, them, me: c.me_state.as_ref(), stand_in: c.partner.ped(), prompt });
+        c.hud.step(m, c.settings.hud, info);
+    }
 
     // The clock offset, always: tools/merge_logs.py lines the logs up by it.
     let stats = session.stats();
@@ -1354,6 +1395,17 @@ fn build_menu(ui: &mut larp_mod_api::menu::Ui, c: &mut Coop, actions: &mut Vec<A
         }
     }
     ui.info("Revive / ride key", key_name(c.settings.interact_key));
+    if let Some(s) = c.me_state.as_ref().filter(|s| s.max_health > 0) {
+        let at = c.team.threshold(s.max_health);
+        ui.info("Your health", format!("{} of {} (down at {at})", s.health, s.max_health));
+    }
+    ui.separator();
+    if ui.button("Reset my player (unfreeze, heal)") {
+        actions.push(Action::ResetMe);
+    }
+    if ui.button("Run the native self-test") {
+        actions.push(Action::SelfTest);
+    }
     ui.separator();
     if ui.button_with("Mark a bug moment", key_name(c.settings.mark_key)) {
         actions.push(Action::Mark(String::new()));
@@ -1404,6 +1456,8 @@ mod tests {
         assert!(parse_command("rule speed on").is_err());
         assert!(parse_command("rule revive maybe").is_err());
         assert_eq!(parse_command("hud off"), Ok(Action::Hud(false)));
+        assert_eq!(parse_command("reset"), Ok(Action::ResetMe));
+        assert_eq!(parse_command("selftest"), Ok(Action::SelfTest));
         assert!(parse_command("dance").is_err());
     }
 

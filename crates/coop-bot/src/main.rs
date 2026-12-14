@@ -48,6 +48,32 @@ const JUMP_FOR: Duration = Duration::from_millis(700);
 /// A pistol, for `weapon` without a hash.
 const PISTOL: u32 = 0x362c_337e;
 
+/// One step of the `tour`: the commands it runs, how long it lasts, and
+/// what the player should see.
+struct Step {
+    name: &'static str,
+    cmds: &'static [&'static str],
+    secs: u64,
+    see: &'static str,
+}
+
+/// Every co-op feature in turn, for a player testing alone: they watch,
+/// and press the mark key when something looks wrong.
+const TOUR: &[Step] = &[
+    Step { name: "walking", cmds: &["calm", "dead off", "down off", "health 200", "aim off", "wanted 0", "waypoint off", "follow"], secs: 12, see: "it walks up behind you. Walk, then run: it keeps up at your pace" },
+    Step { name: "running", cmds: &["circle"], secs: 12, see: "it runs circles round you" },
+    Step { name: "jumping", cmds: &["still", "jump"], secs: 6, see: "it jumps once" },
+    Step { name: "aiming", cmds: &["aim on"], secs: 10, see: "it raises a pistol, aimed ahead of it" },
+    Step { name: "shooting", cmds: &["shoot 5"], secs: 8, see: "five shots: flash, tracers, sound. Nobody is hurt" },
+    Step { name: "hurt", cmds: &["aim off", "health 90"], secs: 8, see: "the health bar in the corner panel drops below half" },
+    Step { name: "wanted", cmds: &["health 200", "wanted 2"], secs: 15, see: "two stars on it; you get police stars within a few seconds (shared wanted on)" },
+    Step { name: "wanted gone", cmds: &["wanted 0"], secs: 12, see: "its stars go, and yours with them" },
+    Step { name: "waypoint", cmds: &["waypoint"], secs: 10, see: "a waypoint blip 60 m north of you, with its name" },
+    Step { name: "down", cmds: &["waypoint off", "down on"], secs: 30, see: "it kneels, DOWN over its head; walk up and press H to revive it" },
+    Step { name: "riding", cmds: &["down off", "ride"], secs: 30, see: "get in a car and drive: it sits beside you in it" },
+    Step { name: "done", cmds: &["follow"], secs: 1, see: "back to following. Send both logs" },
+];
+
 fn model_of(role: Role) -> u64 {
     match role {
         Role::Jason => JASON,
@@ -164,6 +190,7 @@ enum Cmd {
     Revive,
     Money(i32),
     Rule(String, bool),
+    Tour(bool),
     Rejoin,
     Quit,
 }
@@ -180,6 +207,7 @@ commands:
   revive                                     revive YOU when you are down
   money N                                    send you $N (shared money)
   rule ff|wanted|revive|money on|off         the rules, when the bot hosts
+  tour [off]                                 every co-op feature in turn (about 3 minutes), marked in both logs
   lag MS / jitter MS / loss PCT              slow, uneven or lost position updates
   calm                                       lag, jitter and loss back to 0
   freeze SECS                                the bot's PC hangs: nothing sent or answered
@@ -273,6 +301,7 @@ fn parse_cmd(line: &str) -> Result<Cmd, String> {
             }
             Cmd::Rule(which, parse_switch(on.trim())?.ok_or("rule ... on or off")?)
         }
+        "tour" | "demo" => Cmd::Tour(parse_switch(arg)?.unwrap_or(true)),
         "rejoin" | "reconnect" => Cmd::Rejoin,
         "quit" | "exit" | "bye" | "q" => Cmd::Quit,
         _ => return Err(format!("unknown command \"{word}\" (help lists them)")),
@@ -392,6 +421,8 @@ struct Bot {
     down: bool,
     health: i32,
     rules: Rules,
+    /// The tour: the next step, and when it is due.
+    tour: Option<(usize, Instant)>,
 
     lag_ms: u32,
     jitter_ms: u32,
@@ -457,6 +488,7 @@ impl Bot {
             down: false,
             health: MAX_HEALTH,
             rules: Rules::default(),
+            tour: None,
             lag_ms: 0,
             jitter_ms: 0,
             loss_pct: 0,
@@ -731,6 +763,15 @@ impl Bot {
                 let note = if self.set.host_port.is_some() { "" } else { " (the bot joined: the game's rules count; this only changes how the bot acts)" };
                 self.log.say("bot", &format!("rules now {:?}{note}", self.rules));
             }
+            Cmd::Tour(on) => {
+                if on {
+                    let total: u64 = TOUR.iter().map(|s| s.secs).sum();
+                    self.tour = Some((0, now));
+                    self.log.say("tour", &format!("starting: {} steps, about {} s. Watch the bot; press the mark key (Home on VODKA) when something looks wrong", TOUR.len(), total));
+                } else if self.tour.take().is_some() {
+                    self.log.say("tour", "stopped");
+                }
+            }
             Cmd::Rejoin => {
                 self.close();
                 self.log.say("net", "starting the link again");
@@ -774,6 +815,7 @@ impl Bot {
             self.frozen_until = None;
             self.log.say("bot", "unfrozen");
         }
+        self.tour_tick(now);
         let Some(s) = self.session.take() else { return };
         s.poll();
         self.drain(&s);
@@ -876,6 +918,31 @@ impl Bot {
             self.last_status = now;
             self.status();
         }
+    }
+
+    /// The tour's next step, when it is due: its commands, a mark in both
+    /// logs, and what to look for.
+    fn tour_tick(&mut self, now: Instant) {
+        let Some((i, due)) = self.tour else { return };
+        if now < due {
+            return;
+        }
+        let Some(step) = TOUR.get(i) else {
+            self.tour = None;
+            self.log.say("tour", "over");
+            return;
+        };
+        for line in step.cmds {
+            match parse_cmd(line) {
+                Ok(cmd) => {
+                    self.command(cmd, now);
+                }
+                Err(e) => self.log.warn("tour", &format!("step {:?}: {e}", step.name)),
+            }
+        }
+        self.command(Cmd::Mark(format!("tour {}/{}: {}", i + 1, TOUR.len(), step.name)), now);
+        self.log.say("tour", &format!("{}/{} {} ({} s): {}", i + 1, TOUR.len(), step.name.to_uppercase(), step.secs, step.see));
+        self.tour = Some((i + 1, now + Duration::from_secs(step.secs)));
     }
 
     /// Queues a state to send, after any lag; or drops it on purpose.
@@ -1238,6 +1305,37 @@ mod tests {
         assert_eq!(parse_cmd("rule ff on"), Ok(Cmd::Rule("ff".into(), true)));
         assert!(parse_cmd("rule speed on").is_err());
         assert!(parse_cmd("rule ff").is_err());
+        assert_eq!(parse_cmd("tour"), Ok(Cmd::Tour(true)));
+        assert_eq!(parse_cmd("tour off"), Ok(Cmd::Tour(false)));
+    }
+
+    #[test]
+    fn every_tour_step_is_a_command_the_bot_knows() {
+        for step in TOUR {
+            for line in step.cmds {
+                assert!(parse_cmd(line).is_ok(), "step {:?}: {line:?}", step.name);
+            }
+        }
+    }
+
+    #[test]
+    fn the_tour_runs_its_steps_in_order() {
+        let mut bot = Bot::new_offline(settings("tour"));
+        let now = Instant::now();
+        bot.command(Cmd::Tour(true), now);
+        bot.tour_tick(now);
+        assert_eq!(bot.mode, Mode::Follow);
+        assert_eq!(bot.tour.map(|(i, _)| i), Some(1));
+        bot.tour_tick(now);
+        assert_eq!(bot.tour.map(|(i, _)| i), Some(1), "not due yet");
+        let mut t = now;
+        for _ in 1..TOUR.len() {
+            t += Duration::from_secs(60);
+            bot.tour_tick(t);
+        }
+        assert_eq!(bot.mode, Mode::Follow, "the last step follows again");
+        bot.tour_tick(t + Duration::from_secs(60));
+        assert!(bot.tour.is_none(), "over");
     }
 
     #[test]
