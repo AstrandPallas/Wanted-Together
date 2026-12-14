@@ -1,0 +1,988 @@
+//! One end of the link: a UDP socket and a thread that reads it.
+//!
+//! The game thread never waits on the network. It sends with
+//! [`Session::send_state`] / [`Session::send_world`] (a UDP send does not
+//! block), and once a frame takes a [`View`] of what has arrived and the
+//! [`Event`]s since the last look. The reading thread answers the handshake,
+//! keeps the link alive with pings, and notices when the other side goes.
+//!
+//! For finding bugs it also counts what goes over the link ([`NetStats`]),
+//! measures the round trip and how far apart the two PCs' clocks are, and
+//! keeps a line of text for everything notable it does ([`Session::trace`]).
+
+use std::collections::VecDeque;
+use std::hash::{BuildHasher, Hasher};
+use std::io::ErrorKind;
+use std::net::{SocketAddr, UdpSocket};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+
+use crate::{MAX_PACKET, Msg, PROTOCOL, PlayerState, Role, WorldState, clean_code, clean_name, clean_note, decode, encode, newer, wall_ms};
+
+/// Who this end is.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Me {
+    pub name: String,
+    pub role: Option<Role>,
+    /// A host lets in only a guest with the same code. Empty: no code.
+    pub code: String,
+}
+
+/// How long things may take. The defaults suit the game; tests shorten them.
+#[derive(Clone, Copy, Debug)]
+pub struct Timing {
+    /// Silence after which the other side counts as gone.
+    pub peer_timeout: Duration,
+    /// How long a guest keeps asking a host that does not answer.
+    pub give_up: Duration,
+    /// How often a joining guest says hello again.
+    pub hello_every: Duration,
+    /// How often each side pings while connected.
+    pub ping_every: Duration,
+    /// How long a guest must have been silent before a hello from another
+    /// address takes its place.
+    pub rejoin_after: Duration,
+}
+
+impl Default for Timing {
+    fn default() -> Self {
+        Timing {
+            peer_timeout: Duration::from_secs(12),
+            give_up: Duration::from_secs(30),
+            hello_every: Duration::from_secs(1),
+            ping_every: Duration::from_secs(1),
+            rejoin_after: Duration::from_secs(3),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Status {
+    /// Hosting, nobody joined yet (or the guest left).
+    Waiting,
+    /// Joining: hello sent, no answer yet.
+    Connecting,
+    Connected,
+    /// Over, and why. The session does nothing more.
+    Closed(String),
+}
+
+/// Something that happened, reported once.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Event {
+    Joined { name: String, role: Option<Role> },
+    Left { name: String, reason: String },
+    /// The other player now plays someone else.
+    RoleChanged { name: String, role: Option<Role> },
+    /// The other player marked a moment (see [`Session::send_mark`]).
+    Mark { name: String, id: u32, note: String },
+    /// The other player hurt this one's stand-in (friendly fire).
+    Hit { amount: i32, weapon: u32 },
+    /// The other player helped this one up.
+    Revived,
+    /// The other player gives this one money.
+    Payout { amount: i32 },
+    /// The session ended without ever connecting, or was refused.
+    Failed(String),
+}
+
+/// The other player, as last heard.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PartnerView {
+    pub name: String,
+    pub role: Option<Role>,
+    pub addr: SocketAddr,
+    pub state: Option<PlayerState>,
+    /// The sequence number of `state`.
+    pub state_seq: Option<u32>,
+    /// How old `state` is.
+    pub state_age: Option<Duration>,
+    /// Only on a guest: the host's clock and weather.
+    pub world: Option<WorldState>,
+    /// How long since anything was heard from them.
+    pub heard_ago: Duration,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct View {
+    pub status: Status,
+    pub hosting: bool,
+    pub port: u16,
+    pub partner: Option<PartnerView>,
+}
+
+/// Who reads the socket.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Drive {
+    /// A thread of the session's own, which answers even while the game is
+    /// on a loading screen. Not for a plugin host that unloads DLLs without
+    /// letting their threads finish (ViceHook's hot reload).
+    Thread,
+    /// The game: [`Session::poll`] once a frame reads what arrived and keeps
+    /// the link up. No thread.
+    Polled,
+}
+
+/// What has gone over the link since the session started.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct NetStats {
+    /// Names the session in both players' logs (the host makes it up).
+    pub session_id: Option<u64>,
+    pub sent: u64,
+    pub sent_bytes: u64,
+    pub received: u64,
+    pub received_bytes: u64,
+    /// Datagrams that were not a message.
+    pub bad: u64,
+    /// Messages from an address that is not the partner's.
+    pub foreign: u64,
+    /// Hellos the host turned away.
+    pub refused: u64,
+    /// The partner's states taken.
+    pub states: u64,
+    /// States that arrived after a newer one (dropped).
+    pub states_late: u64,
+    /// States with impossible numbers (dropped).
+    pub states_insane: u64,
+    /// Gaps in the partner's sequence numbers: states lost on the way.
+    pub states_missed: u64,
+    pub pings: u64,
+    pub pongs: u64,
+    /// Round trip: the latest, a smoothed average, and the worst.
+    pub rtt_last_ms: Option<f32>,
+    pub rtt_avg_ms: Option<f32>,
+    pub rtt_max_ms: f32,
+    /// The partner's clock minus ours (ms), from the quickest recent round
+    /// trip, and that round trip.
+    pub clock_offset_ms: Option<i64>,
+    pub clock_offset_rtt_ms: Option<f32>,
+}
+
+struct Partner {
+    addr: SocketAddr,
+    name: String,
+    role: Option<Role>,
+    last_heard: Instant,
+    state: Option<(u32, PlayerState, Instant)>,
+    world: Option<WorldState>,
+}
+
+struct Shared {
+    me: Me,
+    status: Status,
+    partner: Option<Partner>,
+    events: VecDeque<Event>,
+    trace: VecDeque<String>,
+    trace_dropped: u64,
+    stats: NetStats,
+    /// Pings on their way: id, when, our clock then.
+    pings: VecDeque<(u32, Instant, u64)>,
+    /// Recent (round trip, clock offset) samples.
+    offsets: VecDeque<(f32, i64)>,
+    /// The partner's recent mark ids: each is sent twice.
+    marks_seen: VecDeque<u32>,
+    /// The partner's recent one-off events (kind, id): each is sent three
+    /// times.
+    once_seen: VecDeque<(u8, u32)>,
+}
+
+/// Events kept for a game that stops looking: the oldest go first.
+const MAX_EVENTS: usize = 64;
+/// Trace lines kept for a game that stops looking.
+const MAX_TRACE: usize = 2000;
+/// Bad and foreign datagrams traced one by one before only being counted.
+const TRACE_EACH: u64 = 10;
+/// Pings remembered while waiting for their pongs.
+const MAX_PINGS: usize = 16;
+/// Round trips the clock offset is chosen from.
+const OFFSET_SAMPLES: usize = 15;
+
+impl Shared {
+    fn event(&mut self, e: Event) {
+        if self.events.len() >= MAX_EVENTS {
+            self.events.pop_front();
+        }
+        self.events.push_back(e);
+    }
+
+    fn trace(&mut self, line: String) {
+        if self.trace.len() >= MAX_TRACE {
+            self.trace.pop_front();
+            self.trace_dropped += 1;
+        }
+        self.trace.push_back(line);
+    }
+}
+
+fn lock(shared: &Mutex<Shared>) -> MutexGuard<'_, Shared> {
+    shared.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Send counters, shared by the game thread and the reading thread.
+#[derive(Default)]
+struct Sent {
+    packets: AtomicU64,
+    bytes: AtomicU64,
+    errors: AtomicU64,
+}
+
+pub struct Session {
+    socket: UdpSocket,
+    shared: Arc<Mutex<Shared>>,
+    sent: Arc<Sent>,
+    stop: Arc<AtomicBool>,
+    thread: Option<JoinHandle<()>>,
+    /// With [`Drive::Polled`]: the reading end, run by [`Session::poll`].
+    polled: Option<Mutex<Link>>,
+    hosting: bool,
+    port: u16,
+    seq: AtomicU32,
+    /// The host's address, on a guest.
+    target: Option<SocketAddr>,
+}
+
+/// A random number for the session id.
+fn random_u64() -> u64 {
+    let mut h = std::collections::hash_map::RandomState::new().build_hasher();
+    h.write_u64(wall_ms());
+    h.finish()
+}
+
+impl Session {
+    /// Listens on `port` (0: any free one) for a guest.
+    pub fn host(port: u16, me: Me) -> std::io::Result<Session> {
+        Session::host_with(port, me, Timing::default())
+    }
+
+    pub fn host_with(port: u16, me: Me, timing: Timing) -> std::io::Result<Session> {
+        Session::host_on(port, me, timing, Drive::Thread)
+    }
+
+    pub fn host_on(port: u16, me: Me, timing: Timing, drive: Drive) -> std::io::Result<Session> {
+        let socket = UdpSocket::bind(("0.0.0.0", port))?;
+        Session::start(socket, me, None, timing, drive)
+    }
+
+    /// Joins the host at `host`.
+    pub fn join(host: SocketAddr, me: Me) -> std::io::Result<Session> {
+        Session::join_with(host, me, Timing::default())
+    }
+
+    pub fn join_with(host: SocketAddr, me: Me, timing: Timing) -> std::io::Result<Session> {
+        Session::join_on(host, me, timing, Drive::Thread)
+    }
+
+    pub fn join_on(host: SocketAddr, me: Me, timing: Timing, drive: Drive) -> std::io::Result<Session> {
+        let any: SocketAddr = if host.is_ipv6() { "[::]:0".parse() } else { "0.0.0.0:0".parse() }.expect("a literal address");
+        let socket = UdpSocket::bind(any)?;
+        Session::start(socket, me, Some(host), timing, drive)
+    }
+
+    fn start(socket: UdpSocket, me: Me, target: Option<SocketAddr>, timing: Timing, drive: Drive) -> std::io::Result<Session> {
+        let me = Me { name: clean_name(&me.name), role: me.role, code: clean_code(&me.code) };
+        match drive {
+            Drive::Thread => socket.set_read_timeout(Some(Duration::from_millis(50)))?,
+            Drive::Polled => socket.set_nonblocking(true)?,
+        }
+        let local = socket.local_addr()?;
+        let port = local.port();
+        let hosting = target.is_none();
+        let mut shared = Shared {
+            me,
+            status: if hosting { Status::Waiting } else { Status::Connecting },
+            partner: None,
+            events: VecDeque::new(),
+            trace: VecDeque::new(),
+            trace_dropped: 0,
+            stats: NetStats::default(),
+            pings: VecDeque::new(),
+            offsets: VecDeque::new(),
+            marks_seen: VecDeque::new(),
+            once_seen: VecDeque::new(),
+        };
+        if hosting {
+            let id = random_u64();
+            shared.stats.session_id = Some(id);
+            shared.trace(format!("hosting on {local}, session {id:016x}, protocol {PROTOCOL}, {drive:?}"));
+        } else if let Some(t) = target {
+            shared.trace(format!("joining {t} from {local}, protocol {PROTOCOL}, {drive:?}"));
+        }
+        let shared = Arc::new(Mutex::new(shared));
+        let sent = Arc::new(Sent::default());
+        let stop = Arc::new(AtomicBool::new(false));
+        let link = Link { socket: socket.try_clone()?, shared: shared.clone(), sent: sent.clone(), stop: stop.clone(), target, timing, st: LinkState::new() };
+        let (thread, polled) = match drive {
+            Drive::Thread => (Some(std::thread::Builder::new().name("gta6coop-link".into()).spawn(move || link.run())?), None),
+            Drive::Polled => (None, Some(Mutex::new(link))),
+        };
+        Ok(Session { socket, shared, sent, stop, thread, polled, hosting, port, seq: AtomicU32::new(0), target })
+    }
+
+    /// With [`Drive::Polled`]: reads everything that arrived and keeps the
+    /// link up (hellos, pings, time-outs). Call it once a frame. Does
+    /// nothing with [`Drive::Thread`].
+    pub fn poll(&self) {
+        if let Some(link) = &self.polled {
+            link.lock().unwrap_or_else(PoisonError::into_inner).poll();
+        }
+    }
+
+    /// The UDP port this end uses.
+    pub fn port(&self) -> u16 {
+        self.port
+    }
+
+    pub fn hosting(&self) -> bool {
+        self.hosting
+    }
+
+    /// Sends this player's state, if connected. Gives the sequence number it
+    /// went with.
+    pub fn send_state(&self, state: &PlayerState) -> Option<u32> {
+        let (to, role) = {
+            let s = lock(&self.shared);
+            match (&s.status, &s.partner) {
+                (Status::Connected, Some(p)) => (p.addr, s.me.role),
+                _ => return None,
+            }
+        };
+        let seq = self.seq.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
+        send(&self.socket, &self.sent, to, &Msg::State { seq, role, state: state.clone() });
+        Some(seq)
+    }
+
+    /// Sends the host's clock and weather; a guest's are not sent.
+    pub fn send_world(&self, world: &WorldState) {
+        if !self.hosting {
+            return;
+        }
+        let to = {
+            let s = lock(&self.shared);
+            match (&s.status, &s.partner) {
+                (Status::Connected, Some(p)) => p.addr,
+                _ => return,
+            }
+        };
+        send(&self.socket, &self.sent, to, &Msg::World { world: *world });
+    }
+
+    /// Tells the other player about a marked moment, so it goes in their
+    /// log too. False when there is nobody to tell.
+    pub fn send_mark(&self, id: u32, note: &str) -> bool {
+        let to = {
+            let s = lock(&self.shared);
+            match (&s.status, &s.partner) {
+                (Status::Connected, Some(p)) => p.addr,
+                _ => return false,
+            }
+        };
+        let msg = Msg::Mark { id, note: clean_note(note) };
+        // Twice: a mark is rare and worth not losing.
+        send(&self.socket, &self.sent, to, &msg);
+        send(&self.socket, &self.sent, to, &msg);
+        true
+    }
+
+    /// Sends a one-off message three times (UDP may lose one); the other
+    /// side takes it once. False when there is nobody to tell.
+    fn send_once(&self, msg: &Msg) -> bool {
+        let to = {
+            let s = lock(&self.shared);
+            match (&s.status, &s.partner) {
+                (Status::Connected, Some(p)) => p.addr,
+                _ => return false,
+            }
+        };
+        for _ in 0..3 {
+            send(&self.socket, &self.sent, to, msg);
+        }
+        true
+    }
+
+    fn next_id(&self) -> u32 {
+        self.seq.fetch_add(1, Ordering::Relaxed).wrapping_add(1)
+    }
+
+    /// Friendly fire: this player took `amount` health off the partner's
+    /// stand-in with `weapon`.
+    pub fn send_hit(&self, amount: i32, weapon: u32) -> bool {
+        let amount = amount.clamp(1, crate::MAX_HIT);
+        self.send_once(&Msg::Hit { id: self.next_id(), amount, weapon })
+    }
+
+    /// This player helped the partner up.
+    pub fn send_revive(&self) -> bool {
+        self.send_once(&Msg::Revive { id: self.next_id() })
+    }
+
+    /// Gives the partner `amount` of money.
+    pub fn send_payout(&self, amount: i32) -> bool {
+        if !(1..=crate::MAX_PAYOUT).contains(&amount) {
+            return false;
+        }
+        self.send_once(&Msg::Payout { id: self.next_id(), amount })
+    }
+
+    /// From now on this player is `role`; the other side hears it with the
+    /// next state.
+    pub fn set_role(&self, role: Option<Role>) {
+        lock(&self.shared).me.role = role;
+    }
+
+    pub fn me(&self) -> Me {
+        lock(&self.shared).me.clone()
+    }
+
+    pub fn view(&self) -> View {
+        let s = lock(&self.shared);
+        View {
+            status: s.status.clone(),
+            hosting: self.hosting,
+            port: self.port,
+            partner: s.partner.as_ref().map(|p| PartnerView {
+                name: p.name.clone(),
+                role: p.role,
+                addr: p.addr,
+                state: p.state.as_ref().map(|(_, st, _)| st.clone()),
+                state_seq: p.state.as_ref().map(|(seq, _, _)| *seq),
+                state_age: p.state.as_ref().map(|(_, _, at)| at.elapsed()),
+                world: p.world,
+                heard_ago: p.last_heard.elapsed(),
+            }),
+        }
+    }
+
+    /// What happened since the last call.
+    pub fn events(&self) -> Vec<Event> {
+        lock(&self.shared).events.drain(..).collect()
+    }
+
+    /// What the link did since the last call, a line each; oldest first.
+    pub fn trace(&self) -> Vec<String> {
+        let mut s = lock(&self.shared);
+        let mut lines: Vec<String> = Vec::with_capacity(s.trace.len() + 1);
+        if s.trace_dropped > 0 {
+            lines.push(format!("({} older trace lines were dropped: nobody read them in time)", s.trace_dropped));
+            s.trace_dropped = 0;
+        }
+        lines.extend(s.trace.drain(..));
+        lines
+    }
+
+    pub fn stats(&self) -> NetStats {
+        let mut st = lock(&self.shared).stats.clone();
+        st.sent = self.sent.packets.load(Ordering::Relaxed);
+        st.sent_bytes = self.sent.bytes.load(Ordering::Relaxed);
+        st
+    }
+
+    /// Sends that the operating system refused.
+    pub fn send_errors(&self) -> u64 {
+        self.sent.errors.load(Ordering::Relaxed)
+    }
+
+    /// Says goodbye (if connected) and stops.
+    pub fn close(&mut self) {
+        let to = {
+            let mut s = lock(&self.shared);
+            let to = match (&s.status, &s.partner) {
+                (Status::Connected, Some(p)) => Some(p.addr),
+                // The host may already count a guest whose welcome is still
+                // on its way: tell it too.
+                (Status::Connecting, _) => self.target,
+                _ => None,
+            };
+            if !matches!(s.status, Status::Closed(_)) {
+                s.status = Status::Closed("you ended the session".into());
+            }
+            to
+        };
+        if let Some(to) = to {
+            // Twice: one lost datagram should not leave the other side
+            // waiting out the time-out.
+            send(&self.socket, &self.sent, to, &Msg::Bye);
+            send(&self.socket, &self.sent, to, &Msg::Bye);
+        }
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+    }
+}
+
+impl Drop for Session {
+    fn drop(&mut self) {
+        self.close();
+    }
+}
+
+fn send(socket: &UdpSocket, sent: &Sent, to: SocketAddr, msg: &Msg) {
+    let bytes = encode(msg);
+    if !bytes.is_empty() && bytes.len() <= MAX_PACKET {
+        // A lost or refused datagram is not an error worth stopping for: the
+        // next state or ping replaces it. It is counted.
+        match socket.send_to(&bytes, to) {
+            Ok(n) => {
+                sent.packets.fetch_add(1, Ordering::Relaxed);
+                sent.bytes.fetch_add(n as u64, Ordering::Relaxed);
+            }
+            Err(_) => {
+                sent.errors.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    } else {
+        sent.errors.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+/// The name of a message, for the trace.
+fn kind(msg: &Msg) -> &'static str {
+    match msg {
+        Msg::Hello { .. } => "hello",
+        Msg::Welcome { .. } => "welcome",
+        Msg::Reject { .. } => "reject",
+        Msg::State { .. } => "state",
+        Msg::World { .. } => "world",
+        Msg::Ping { .. } => "ping",
+        Msg::Pong { .. } => "pong",
+        Msg::Mark { .. } => "mark",
+        Msg::Hit { .. } => "hit",
+        Msg::Revive { .. } => "revive",
+        Msg::Payout { .. } => "payout",
+        Msg::Bye => "bye",
+    }
+}
+
+/// The reading thread.
+struct Link {
+    socket: UdpSocket,
+    shared: Arc<Mutex<Shared>>,
+    sent: Arc<Sent>,
+    stop: Arc<AtomicBool>,
+    /// The host's address, on a guest.
+    target: Option<SocketAddr>,
+    timing: Timing,
+    st: LinkState,
+}
+
+/// The reading end's own clocks and counters.
+struct LinkState {
+    since_connecting: Instant,
+    last_hello: Option<Instant>,
+    last_ping: Instant,
+    hellos: u64,
+    next_ping: u32,
+}
+
+impl LinkState {
+    fn new() -> LinkState {
+        LinkState { since_connecting: Instant::now(), last_hello: None, last_ping: Instant::now(), hellos: 0, next_ping: 0 }
+    }
+}
+
+/// What one read of the socket found.
+enum Recv {
+    Got,
+    Idle,
+    Over,
+}
+
+impl Link {
+    fn send(&self, to: SocketAddr, msg: &Msg) {
+        send(&self.socket, &self.sent, to, msg);
+    }
+
+    fn run(mut self) {
+        let mut buf = [0u8; MAX_PACKET + 1];
+        while !self.stop.load(Ordering::Relaxed) {
+            if matches!(self.recv_one(&mut buf), Recv::Over) || !self.keep_up() {
+                return;
+            }
+        }
+        lock(&self.shared).trace("link thread stopped".into());
+    }
+
+    /// Everything that arrived, then the link's upkeep.
+    fn poll(&mut self) {
+        let mut buf = [0u8; MAX_PACKET + 1];
+        // A bound, so a flood cannot hold the frame.
+        for _ in 0..512 {
+            match self.recv_one(&mut buf) {
+                Recv::Got => {}
+                Recv::Idle => break,
+                Recv::Over => return,
+            }
+        }
+        self.keep_up();
+    }
+
+    fn recv_one(&mut self, buf: &mut [u8]) -> Recv {
+        match self.socket.recv_from(buf) {
+            Ok((len, from)) => {
+                let decoded = decode(&buf[..len]);
+                let mut s = lock(&self.shared);
+                if matches!(s.status, Status::Closed(_)) {
+                    return Recv::Over;
+                }
+                s.stats.received += 1;
+                s.stats.received_bytes += len as u64;
+                match decoded {
+                    Some(msg) => {
+                        drop(s);
+                        self.handle(msg, from);
+                    }
+                    None => {
+                        s.stats.bad += 1;
+                        let n = s.stats.bad;
+                        if n <= TRACE_EACH {
+                            let head = String::from_utf8_lossy(&buf[..len.min(60)]).into_owned();
+                            s.trace(format!("bad datagram #{n} from {from}: {len} bytes, starts {head:?}"));
+                        }
+                    }
+                }
+                Recv::Got
+            }
+            // Nothing arrived (in time).
+            Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut | ErrorKind::Interrupted) => Recv::Idle,
+            // On Windows a UDP socket reports the other side's closed port
+            // this way; there may be more behind it.
+            Err(e) if e.kind() == ErrorKind::ConnectionReset => {
+                lock(&self.shared).trace("the other side's port answered 'closed' (ICMP port unreachable)".into());
+                Recv::Got
+            }
+            Err(e) => {
+                let mut s = lock(&self.shared);
+                s.trace(format!("socket error, stopping: {e} ({:?})", e.kind()));
+                s.status = Status::Closed(format!("network error: {e}"));
+                s.event(Event::Failed(format!("network error: {e}")));
+                Recv::Over
+            }
+        }
+    }
+
+    /// Hellos, pings and time-outs. False: the session is over.
+    fn keep_up(&mut self) -> bool {
+        let LinkState { since_connecting, last_hello, last_ping, hellos, next_ping } = &mut self.st;
+        let now = Instant::now();
+        let mut s = lock(&self.shared);
+        match s.status.clone() {
+            Status::Closed(why) => {
+                s.trace(format!("closed: {why}"));
+                return false;
+            }
+            Status::Connecting => {
+                let Some(host) = self.target else { return true };
+                if now.duration_since(*since_connecting) >= self.timing.give_up {
+                    let why = format!("no answer from {host}: is the host's game running and its UDP port open?");
+                    s.trace(format!("giving up after {hellos} hellos in {:.1} s", self.timing.give_up.as_secs_f32()));
+                    s.status = Status::Closed(why.clone());
+                    s.event(Event::Failed(why));
+                    return false;
+                }
+                if last_hello.is_none_or(|at| now.duration_since(at) >= self.timing.hello_every) {
+                    *last_hello = Some(now);
+                    *hellos += 1;
+                    if *hellos == 1 || hellos.is_multiple_of(5) {
+                        s.trace(format!("hello #{hellos} to {host}"));
+                    }
+                    let hello = Msg::Hello { protocol: PROTOCOL, name: s.me.name.clone(), role: s.me.role, code: s.me.code.clone() };
+                    drop(s);
+                    self.send(host, &hello);
+                }
+            }
+            Status::Connected => {
+                let Some(p) = &s.partner else { return true };
+                let silent = now.duration_since(p.last_heard);
+                if silent >= self.timing.peer_timeout {
+                    let name = p.name.clone();
+                    s.trace(format!("nothing from {name} for {:.1} s: connection lost", silent.as_secs_f32()));
+                    s.partner = None;
+                    s.event(Event::Left { name, reason: "connection lost".into() });
+                    if self.target.is_some() {
+                        // A guest tries the host again for a while.
+                        s.status = Status::Connecting;
+                        *since_connecting = now;
+                        *last_hello = None;
+                        *hellos = 0;
+                    } else {
+                        s.status = Status::Waiting;
+                    }
+                } else if now.duration_since(*last_ping) >= self.timing.ping_every {
+                    *last_ping = now;
+                    let to = p.addr;
+                    *next_ping = next_ping.wrapping_add(1);
+                    let (id, wall) = (*next_ping, wall_ms());
+                    if s.pings.len() >= MAX_PINGS {
+                        s.pings.pop_front();
+                    }
+                    s.pings.push_back((id, now, wall));
+                    s.stats.pings += 1;
+                    drop(s);
+                    self.send(to, &Msg::Ping { id, wall });
+                }
+            }
+            Status::Waiting => {}
+        }
+        true
+    }
+
+    fn handle(&self, msg: Msg, from: SocketAddr) {
+        if self.target.is_some() {
+            self.as_guest(msg, from);
+        } else {
+            self.as_host(msg, from);
+        }
+    }
+
+    fn foreign(s: &mut Shared, msg: &Msg, from: SocketAddr) {
+        s.stats.foreign += 1;
+        let n = s.stats.foreign;
+        if n <= TRACE_EACH {
+            s.trace(format!("ignored a {} from {from}: not the partner's address (#{n})", kind(msg)));
+        }
+    }
+
+    fn as_host(&self, msg: Msg, from: SocketAddr) {
+        let mut s = lock(&self.shared);
+        if let Msg::Hello { protocol, name, role, code } = msg {
+            let returning = s.partner.as_ref().is_some_and(|p| p.addr == from);
+            if !returning {
+                s.trace(format!("hello from {from}: {name:?} as {role:?}, protocol {protocol}, code {}", if code.is_empty() { "none" } else { "given" }));
+            }
+            let refuse = if protocol != PROTOCOL {
+                Some(format!("the host runs gta6coop protocol {PROTOCOL}, you run {protocol}: use the same version"))
+            } else if clean_code(&code) != s.me.code {
+                Some("wrong session code".to_owned())
+            } else if s.partner.as_ref().is_some_and(|p| p.addr != from && p.last_heard.elapsed() < self.timing.rejoin_after) {
+                Some("this session already has two players".to_owned())
+            } else {
+                None
+            };
+            if let Some(reason) = refuse {
+                s.stats.refused += 1;
+                s.trace(format!("refused {from}: {reason}"));
+                drop(s);
+                self.send(from, &Msg::Reject { reason });
+                return;
+            }
+            let name = clean_name(&name);
+            // A guest at a new address while the old one has gone quiet: the
+            // guest's game restarted before the old link timed out. (A game
+            // on a loading screen still pings, so quiet means gone.)
+            if let Some(old) = s.partner.take_if(|p| p.addr != from) {
+                s.trace(format!("{} at {} was quiet for {:.1} s: {from} takes the place", old.name, old.addr, old.last_heard.elapsed().as_secs_f32()));
+                s.event(Event::Left { name: old.name, reason: "reconnected".into() });
+            }
+            let now = Instant::now();
+            match &mut s.partner {
+                // The guest did not hear our welcome: say it again. A repeated
+                // hello can arrive after newer states, so it changes nothing
+                // else: roles change only through the numbered states.
+                Some(p) => p.last_heard = now,
+                None => {
+                    s.partner = Some(Partner { addr: from, name: name.clone(), role, last_heard: now, state: None, world: None });
+                    s.status = Status::Connected;
+                    s.trace(format!("{name} joined from {from}; welcome sent"));
+                    s.event(Event::Joined { name, role });
+                }
+            }
+            let welcome = Msg::Welcome { name: s.me.name.clone(), role: s.me.role, session: s.stats.session_id.unwrap_or(0) };
+            drop(s);
+            self.send(from, &welcome);
+            return;
+        }
+        // Anything else counts only from the guest.
+        if s.partner.as_ref().is_none_or(|p| p.addr != from) {
+            Self::foreign(&mut s, &msg, from);
+            return;
+        }
+        if let Some(p) = &mut s.partner {
+            p.last_heard = Instant::now();
+        }
+        match msg {
+            Msg::State { seq, role, state } => take_state(&mut s, seq, role, state),
+            Msg::Ping { id, .. } => {
+                drop(s);
+                self.send(from, &Msg::Pong { id, wall: wall_ms() });
+            }
+            Msg::Pong { id, wall } => take_pong(&mut s, id, wall),
+            Msg::Mark { id, note } => take_mark(&mut s, id, note),
+            once @ (Msg::Hit { .. } | Msg::Revive { .. } | Msg::Payout { .. }) => take_once(&mut s, once),
+            Msg::Bye => {
+                if let Some(p) = s.partner.take() {
+                    s.trace(format!("{} said goodbye", p.name));
+                    s.event(Event::Left { name: p.name, reason: "left the session".into() });
+                }
+                s.status = Status::Waiting;
+            }
+            // A guest has no say over the world, and hosts send the rest.
+            other @ (Msg::World { .. } | Msg::Welcome { .. } | Msg::Reject { .. } | Msg::Hello { .. }) => {
+                s.trace(format!("ignored a {} from the guest: only a host sends those", kind(&other)));
+            }
+        }
+    }
+
+    fn as_guest(&self, msg: Msg, from: SocketAddr) {
+        let mut s = lock(&self.shared);
+        if Some(from) != self.target {
+            Self::foreign(&mut s, &msg, from);
+            return;
+        }
+        if matches!(s.status, Status::Closed(_)) {
+            return;
+        }
+        let now = Instant::now();
+        match msg {
+            Msg::Welcome { name, role, session } => match &mut s.partner {
+                Some(p) => p.last_heard = now,
+                None => {
+                    let name = clean_name(&name);
+                    s.partner = Some(Partner { addr: from, name: name.clone(), role, last_heard: now, state: None, world: None });
+                    s.status = Status::Connected;
+                    s.stats.session_id = Some(session);
+                    s.trace(format!("welcomed by {name} ({role:?}) into session {session:016x}"));
+                    s.event(Event::Joined { name, role });
+                }
+            },
+            Msg::Reject { reason } => {
+                s.partner = None;
+                s.trace(format!("refused by the host: {reason}"));
+                let why = format!("the host refused: {reason}");
+                s.status = Status::Closed(why.clone());
+                s.event(Event::Failed(why));
+            }
+            Msg::Bye => {
+                if let Some(p) = s.partner.take() {
+                    s.trace(format!("{} said goodbye", p.name));
+                    s.event(Event::Left { name: p.name, reason: "ended the session".into() });
+                }
+                s.status = Status::Closed("the host ended the session".into());
+            }
+            // Before the welcome (or after losing the host) only the
+            // handshake counts; the hellos go on meanwhile.
+            ref other if s.partner.is_none() => {
+                let k = kind(other);
+                s.trace(format!("ignored a {k} from the host before its welcome"));
+            }
+            other => {
+                if let Some(p) = &mut s.partner {
+                    p.last_heard = now;
+                }
+                match other {
+                    Msg::State { seq, role, state } => take_state(&mut s, seq, role, state),
+                    Msg::World { world } => {
+                        if world.is_sane() {
+                            if let Some(p) = &mut s.partner {
+                                p.world = Some(world);
+                            }
+                        } else {
+                            s.trace(format!("dropped an impossible world from the host: {world:?}"));
+                        }
+                    }
+                    Msg::Ping { id, .. } => {
+                        drop(s);
+                        self.send(from, &Msg::Pong { id, wall: wall_ms() });
+                    }
+                    Msg::Pong { id, wall } => take_pong(&mut s, id, wall),
+                    Msg::Mark { id, note } => take_mark(&mut s, id, note),
+                    once @ (Msg::Hit { .. } | Msg::Revive { .. } | Msg::Payout { .. }) => take_once(&mut s, once),
+                    Msg::Hello { .. } => s.trace("ignored a hello from the host".into()),
+                    Msg::Welcome { .. } | Msg::Reject { .. } | Msg::Bye => {}
+                }
+            }
+        }
+    }
+}
+
+fn take_state(s: &mut Shared, seq: u32, role: Option<Role>, state: PlayerState) {
+    if !state.is_sane() {
+        s.stats.states_insane += 1;
+        if s.stats.states_insane <= TRACE_EACH {
+            s.trace(format!("dropped impossible state #{seq}: {state:?}"));
+        }
+        return;
+    }
+    let Some(p) = &mut s.partner else { return };
+    let now = Instant::now();
+    // Datagrams can arrive out of order: an older state is dropped.
+    let mut missed = 0u64;
+    if let Some((last, _, _)) = &p.state {
+        if !newer(seq, *last) {
+            s.stats.states_late += 1;
+            return;
+        }
+        missed = u64::from(seq.wrapping_sub(*last).saturating_sub(1));
+    }
+    p.state = Some((seq, state, now));
+    let role_changed = (p.role != role).then(|| p.name.clone());
+    p.role = role;
+    s.stats.states += 1;
+    s.stats.states_missed += missed;
+    if let Some(name) = role_changed {
+        s.trace(format!("{name} now plays {role:?}"));
+        s.event(Event::RoleChanged { name, role });
+    }
+}
+
+fn take_pong(s: &mut Shared, id: u32, their_wall: u64) {
+    let Some(i) = s.pings.iter().position(|(pid, _, _)| *pid == id) else { return };
+    let (_, sent_at, our_wall) = s.pings.remove(i).expect("a found index");
+    // Older pings never answered are lost.
+    s.pings.drain(..i);
+    let rtt = sent_at.elapsed().as_secs_f32() * 1000.0;
+    let st = &mut s.stats;
+    st.pongs += 1;
+    st.rtt_last_ms = Some(rtt);
+    st.rtt_avg_ms = Some(st.rtt_avg_ms.map_or(rtt, |a| a * 0.8 + rtt * 0.2));
+    st.rtt_max_ms = st.rtt_max_ms.max(rtt);
+    // Their clock when they answered, against ours halfway through the trip.
+    let offset = their_wall as i64 - (our_wall as i64 + (rtt / 2.0) as i64);
+    if s.offsets.len() >= OFFSET_SAMPLES {
+        s.offsets.pop_front();
+    }
+    s.offsets.push_back((rtt, offset));
+    if let Some(&(r, o)) = s.offsets.iter().min_by(|a, b| a.0.total_cmp(&b.0)) {
+        s.stats.clock_offset_ms = Some(o);
+        s.stats.clock_offset_rtt_ms = Some(r);
+    }
+}
+
+/// A hit, revive or payout: taken once, however many copies arrive.
+fn take_once(s: &mut Shared, msg: Msg) {
+    let (kind, id, event) = match msg {
+        Msg::Hit { id, amount, weapon } if (1..=crate::MAX_HIT).contains(&amount) => (0, id, Event::Hit { amount, weapon }),
+        Msg::Revive { id } => (1, id, Event::Revived),
+        Msg::Payout { id, amount } if (1..=crate::MAX_PAYOUT).contains(&amount) => (2, id, Event::Payout { amount }),
+        other => {
+            s.trace(format!("dropped an impossible {}: {other:?}", kind(&other)));
+            return;
+        }
+    };
+    if s.once_seen.contains(&(kind, id)) {
+        return;
+    }
+    if s.once_seen.len() >= 64 {
+        s.once_seen.pop_front();
+    }
+    s.once_seen.push_back((kind, id));
+    s.trace(format!("{event:?} (#{id})"));
+    s.event(event);
+}
+
+fn take_mark(s: &mut Shared, id: u32, note: String) {
+    let Some(p) = &s.partner else { return };
+    let name = p.name.clone();
+    let note = clean_note(&note);
+    // Marks are sent twice: the second copy is dropped.
+    if s.marks_seen.contains(&id) {
+        return;
+    }
+    if s.marks_seen.len() >= 32 {
+        s.marks_seen.pop_front();
+    }
+    s.marks_seen.push_back(id);
+    s.trace(format!("{name} marked #{id}: {note}"));
+    s.event(Event::Mark { name, id, note });
+}

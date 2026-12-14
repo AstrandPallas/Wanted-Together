@@ -1,0 +1,13 @@
+# Attribution
+
+gta6coop is licensed GPL-3.0-or-later (see [LICENSE](LICENSE)), because it is built from GPL-3.0-or-later code:
+
+| Here | From | Licence |
+|---|---|---|
+| `vendor/larp-mod-api/` (copied unchanged) | [SixM](https://github.com/traidy2222/sixm) `crates/larp-mod-api` @ `bf80927` | GPL-3.0-or-later |
+| `vendor/larp-mod-api` native names and signatures (`src/natives.rs`, `src/script.rs`, `src/catalog.rs`) | the community GTAVI-Native-Database by RAGEngineer & Contributors, via SixM | MIT ([NATIVES-LICENSE](vendor/larp-mod-api/NATIVES-LICENSE)) |
+| `mods/gta6coop/src/world.rs` (ported, trimmed) | SixM `mods/sixm/src/world.rs`, which includes code from [GotTwoApples](https://github.com/TideOPL/GotTwoApples) by TideOPL | GPL-3.0-or-later |
+| The approach in `partner.rs`, `sync.rs` and `crates/coop-net` (own code, after SixM's design) | SixM `puppets.rs`, `walk.rs`, `scene.rs`, `combat.rs`, `crates/larp-net` | GPL-3.0-or-later |
+| Protagonist model hashes | SixM `mods/sixm/src/ride.rs` | GPL-3.0-or-later |
+
+gta6coop is independent. It is not affiliated with SixM, Rockstar Games, Take-Two Interactive or FiveM.

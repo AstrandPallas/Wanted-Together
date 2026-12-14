@@ -1,0 +1,1104 @@
+//! The other player's stand-in: a ped of their model (Jason or Lucia) that
+//! this game spawns and steers after the states their game sends, and a
+//! copy of their car while they drive.
+//!
+//! The approach is SixM's (`mods/sixm/src/puppets.rs`, `walk.rs`,
+//! `combat.rs`, GPL-3.0-or-later): spawn it, find the new ped by place and
+//! model, keep it obedient, walk it with go-to tasks toward where the player
+//! is heading and snap it into place when it falls too far behind. On top:
+//! their gait, jumps and climbs, the weapon in their hand, their aim and
+//! their shots (seen and heard, never hurting anyone here), their death, and
+//! kneeling while they are down.
+//!
+//! Cars: a copy of theirs follows theirs, with its doors, engine, body and
+//! siren. When they sit beside you in your own car, their stand-in sits in
+//! your car (no copy); when you sit in the copy of theirs, you ride along.
+
+use std::time::{Duration, Instant};
+
+use coop_net::{PlayerState, Role, Rules, Vehicle, flags};
+use larp_mod_api::{Guid, Mod, Vector3};
+
+use crate::debug::{self, dlog};
+use crate::world::{self, Spawned};
+
+/// How long a spawned ped or car has to turn up before it is asked for again.
+const FIND_FOR: Duration = Duration::from_secs(3);
+/// How long after a failed spawn before trying again.
+const RETRY_AFTER: Duration = Duration::from_secs(3);
+/// Radius in which a requested entity is looked for (m).
+const FIND_RADIUS: f32 = 4.0;
+/// States older than this: the stand-in stands still.
+const STALE: Duration = Duration::from_secs(2);
+/// States older than this: the stand-in is removed.
+const GONE: Duration = Duration::from_secs(15);
+/// On foot, further than this from where it should be: put it there (m).
+const SNAP_M: f32 = 6.0;
+const SNAP_Z_M: f32 = 3.0;
+/// A car further than this from where it should be: put it there (m).
+const CAR_SNAP_M: f32 = 10.0;
+/// How far ahead (s) the stand-in aims along the player's velocity.
+const LEAD_S: f32 = 0.6;
+/// Above this horizontal speed the player counts as moving (m/s).
+const MOVING_MPS: f32 = 0.35;
+/// Standing, further than this from the spot: walk to it (m).
+const ARRIVE_M: f32 = 0.6;
+/// Standing, turned more than this from the player: turn (degrees).
+const TURN_DEG: f32 = 25.0;
+/// The least time between two go-to orders, and the target move that
+/// warrants a new one sooner.
+const ORDER_EVERY: Duration = Duration::from_millis(250);
+const ORDER_MOVE_M: f32 = 1.5;
+/// Seat changes are tried at most this often.
+const SEAT_EVERY: Duration = Duration::from_secs(1);
+/// After a jump or climb, no go-to orders for this long: one given in the
+/// air cuts the jump short (SixM).
+const AIRBORNE: Duration = Duration::from_millis(1200);
+/// How often a missing weapon is asked for again, and how many times.
+const EQUIP_EVERY: Duration = Duration::from_millis(300);
+const EQUIP_TRIES: u32 = 20;
+/// Shots drawn from one state at most (a burst from an automatic).
+const MAX_SHOTS: u8 = 6;
+/// Their car within this of yours, same model, them in a passenger seat:
+/// they are riding in yours (m).
+const RIDE_MATCH_M: f32 = 8.0;
+/// How often a copy's doors, engine, body and siren are put right again.
+const LOOKS_EVERY: Duration = Duration::from_secs(3);
+/// While they are down, the stand-in kneels again this often.
+const KNEEL_EVERY: Duration = Duration::from_millis(1400);
+
+/// What the on-foot stand-in should do this tick.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Order {
+    /// Put it exactly there.
+    Snap { at: Vector3, heading: f32 },
+    /// Walk, run or sprint there (`speed` 1, 2 or 3).
+    Go { to: Vector3, speed: f32, heading: Option<f32> },
+    /// Go to `to` with the weapon raised at `at`; standing still, `to` is
+    /// out of reach above them ([`world::STAND`]) so the task holds.
+    Aim { to: Vector3, at: Vector3, speed: f32 },
+    /// Turn on the spot.
+    Turn(f32),
+    /// Nothing to do.
+    Hold,
+}
+
+/// The go-to speed for a player moving at `mps`: walk, run or sprint.
+pub fn gait(mps: f32) -> f32 {
+    if mps < 2.2 {
+        1.0
+    } else if mps < 5.2 {
+        2.0
+    } else {
+        3.0
+    }
+}
+
+/// Their gait as their game says it, else from their speed.
+pub fn gait_of(s: &PlayerState, mps: f32) -> f32 {
+    if s.has(flags::SPRINTING) {
+        3.0
+    } else if s.has(flags::RUNNING) {
+        2.0
+    } else if s.has(flags::WALKING) {
+        1.0
+    } else {
+        gait(mps)
+    }
+}
+
+fn v3(a: [f32; 3]) -> Vector3 {
+    Vector3::new(a[0], a[1], a[2])
+}
+
+fn angle_between(a: f32, b: f32) -> f32 {
+    let d = (a - b).rem_euclid(360.0);
+    d.min(360.0 - d)
+}
+
+/// Decides the on-foot order from where the stand-in is and the player's
+/// latest state. Pure, so it is tested without the game.
+pub fn foot_order(ped_at: Vector3, ped_heading: f32, s: &PlayerState) -> Order {
+    let at = v3(s.pos);
+    let vel = v3(s.vel);
+    let flat_speed = (vel.x * vel.x + vel.y * vel.y).sqrt();
+    if world::flat_distance(ped_at, at) > SNAP_M || (ped_at.z - at.z).abs() > SNAP_Z_M {
+        return Order::Snap { at, heading: s.heading };
+    }
+    let moving = flat_speed > MOVING_MPS;
+    let ahead = Vector3::new(at.x + vel.x * LEAD_S * 2.0, at.y + vel.y * LEAD_S * 2.0, at.z);
+    if let Some(aim) = s.aim.filter(|_| s.has(flags::AIMING) || s.has(flags::SHOOTING)) {
+        let (to, speed) = if moving {
+            (ahead, gait_of(s, flat_speed).min(2.0))
+        } else if world::flat_distance(ped_at, at) > ARRIVE_M {
+            (at, 1.0)
+        } else {
+            (Vector3::new(ped_at.x, ped_at.y, ped_at.z + world::STAND), 1.0)
+        };
+        return Order::Aim { to, at: v3(aim), speed };
+    }
+    if moving {
+        return Order::Go { to: ahead, speed: gait_of(s, flat_speed), heading: None };
+    }
+    if world::flat_distance(ped_at, at) > ARRIVE_M {
+        let speed = if world::flat_distance(ped_at, at) > 3.0 { 2.0 } else { 1.0 };
+        return Order::Go { to: at, speed, heading: Some(s.heading) };
+    }
+    if angle_between(ped_heading, s.heading) > TURN_DEG {
+        return Order::Turn(s.heading);
+    }
+    Order::Hold
+}
+
+/// Whether `order` is new enough, against the last one given `since` ago,
+/// to be given: the game's tasks restart when given again, and a ped given
+/// the same go-to every frame stutters.
+fn worth_giving(last: Option<(Duration, Order)>, order: Order) -> bool {
+    let moved = |a: Vector3, b: Vector3| world::flat_distance(a, b) > ORDER_MOVE_M || (a.z - b.z).abs() > ORDER_MOVE_M;
+    match (last, order) {
+        (_, Order::Hold) => false,
+        (_, Order::Snap { .. }) => true,
+        (None, _) => true,
+        (Some((since, Order::Go { to: was, speed: s0, .. })), Order::Go { to, speed, .. }) => {
+            (since >= ORDER_EVERY && (s0 != speed || moved(was, to))) || since >= ORDER_EVERY * 4
+        }
+        (Some((since, Order::Aim { to: was, at: was_at, speed: s0 })), Order::Aim { to, at, speed }) => {
+            (since >= ORDER_EVERY && (s0 != speed || moved(was, to) || moved(was_at, at))) || since >= ORDER_EVERY * 8
+        }
+        (Some((since, _)), _) => since >= ORDER_EVERY,
+    }
+}
+
+/// Whether their car (`theirs`, they in seat `seat`) is the car this
+/// player drives (`mine`: its model and place): they ride with us.
+pub fn rides_with_me(theirs: &Vehicle, mine: Option<(u64, Vector3)>) -> bool {
+    theirs.seat != -1 && mine.is_some_and(|(model, at)| model == theirs.model && world::flat_distance(at, v3(theirs.pos)) < RIDE_MATCH_M)
+}
+
+/// The model to show for a player: theirs if this game has it, else the
+/// protagonist of their role.
+fn model_for(m: &Mod, s: &PlayerState, role: Option<Role>) -> u64 {
+    let fallback = match role {
+        Some(Role::Lucia) => world::LUCIA,
+        _ => world::JASON,
+    };
+    if s.model != 0 && world::model_valid(m, s.model) == Some(true) { s.model } else { fallback }
+}
+
+#[derive(Debug)]
+enum Slot {
+    Empty,
+    /// Asked for; `before` is a same-model entity that was already there, so
+    /// it is not mistaken for ours; `made`, the entity when the host made
+    /// it at once (ViceHook).
+    /// `clone`: a copy of the player (see [`world::clone_ped`]); it turns up
+    /// where the player stands, so then `at` is there.
+    Asked { model: u64, at: Vector3, since: Instant, before: Option<Guid>, made: Option<Guid>, clone: bool },
+    Have { guid: Guid, model: u64 },
+    Failed { since: Instant },
+}
+
+impl Slot {
+    fn describe(&self) -> String {
+        match self {
+            Slot::Empty => "none".into(),
+            Slot::Asked { model, since, .. } => format!("asked for {model:016x} {:.1} s ago", since.elapsed().as_secs_f32()),
+            Slot::Have { guid, model } => format!("{guid} ({model:016x})"),
+            Slot::Failed { since } => format!("failed {:.1} s ago", since.elapsed().as_secs_f32()),
+        }
+    }
+
+    fn guid(&self) -> Option<Guid> {
+        if let Slot::Have { guid, .. } = self { Some(*guid) } else { None }
+    }
+}
+
+/// What the stand-in has done, for the log.
+#[derive(Clone, Debug, Default)]
+pub struct Counts {
+    pub ped_spawns: u64,
+    pub ped_spawn_failures: u64,
+    pub car_spawns: u64,
+    pub car_spawn_failures: u64,
+    pub vanished: u64,
+    pub snaps: u64,
+    pub car_snaps: u64,
+    pub orders: u64,
+    pub seat_tries: u64,
+    pub deletes: u64,
+    pub jumps: u64,
+    pub climbs: u64,
+    pub shots: u64,
+    pub aims: u64,
+    pub weapon_changes: u64,
+    pub hits_sent: u64,
+    pub deaths: u64,
+    pub rides: u64,
+}
+
+/// The copy's details as last put on it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Looks {
+    doors: u8,
+    engine: bool,
+    body: Option<f32>,
+    siren: bool,
+}
+
+pub struct Partner {
+    ped: Slot,
+    car: Slot,
+    last_order: Option<(Instant, Order)>,
+    last_seat_try: Option<Instant>,
+    hidden: bool,
+    stale: bool,
+    /// Waiting for a model to load, and since when (logged once).
+    loading: Option<(u64, Instant)>,
+    /// Copying the player failed once: plain spawns from then on.
+    no_clone: bool,
+    /// Their previous flags, for the moment a jump or climb starts.
+    prev_flags: u16,
+    /// No go-to orders until then (mid-jump).
+    airborne_until: Option<Instant>,
+    /// The weapon in the stand-in's hand, and the one being put there.
+    weapon_shown: u32,
+    equipping: Option<(u32, u32, Instant)>,
+    /// Their death is shown (the stand-in was let die).
+    shown_dead: bool,
+    last_kneel: Option<Instant>,
+    /// Friendly fire: the stand-in can be hurt, and the health it is kept at.
+    vulnerable: Option<i32>,
+    /// Hits this player landed on the stand-in, for lib to send.
+    pub hits: Vec<(i32, u32)>,
+    /// The copy's details, as last set, and when.
+    looks: Option<(Looks, Instant)>,
+    /// They sit in this player's own car.
+    riding_mine: bool,
+    pub counts: Counts,
+}
+
+impl Default for Partner {
+    fn default() -> Self {
+        Partner {
+            ped: Slot::Empty,
+            car: Slot::Empty,
+            last_order: None,
+            last_seat_try: None,
+            hidden: false,
+            stale: false,
+            loading: None,
+            no_clone: false,
+            prev_flags: 0,
+            airborne_until: None,
+            weapon_shown: 0,
+            equipping: None,
+            shown_dead: false,
+            last_kneel: None,
+            vulnerable: None,
+            hits: Vec::new(),
+            looks: None,
+            riding_mine: false,
+            counts: Counts::default(),
+        }
+    }
+}
+
+impl Partner {
+    /// The stand-in, once there is one.
+    pub fn ped(&self) -> Option<Guid> {
+        self.ped.guid()
+    }
+
+    /// The copy of their car, once there is one.
+    pub fn car(&self) -> Option<Guid> {
+        self.car.guid()
+    }
+
+    /// One frame: brings the stand-in in line with `state`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn step(&mut self, m: &Mod, me: Option<Guid>, state: Option<&PlayerState>, age: Option<Duration>, role: Option<Role>, local_scene: bool, rules: Rules) {
+        let (Some(s), Some(age)) = (state, age) else { return };
+        if age > GONE {
+            if !matches!((&self.ped, &self.car), (Slot::Empty, Slot::Empty)) {
+                dlog!(Info, "partner", "nothing new from them for {:.1} s: removing the stand-in", age.as_secs_f32());
+                self.remove(m, me);
+            }
+            return;
+        }
+        self.forget_vanished(m);
+        let hide = s.scene || local_scene;
+        if !self.ped_ready(m, me, s, role) {
+            return;
+        }
+        let Slot::Have { guid: ped, .. } = self.ped else { return };
+        self.set_hidden(m, ped, hide, s.scene, local_scene);
+        if self.life(m, ped, s) {
+            return;
+        }
+        self.friendly_fire(m, me, ped, rules, s);
+        let stale = age > STALE;
+        if stale != self.stale {
+            self.stale = stale;
+            if stale {
+                dlog!(Info, "partner", "their latest state is {:.1} s old: the stand-in waits", age.as_secs_f32());
+            } else {
+                dlog!(Info, "partner", "states arriving again: the stand-in follows");
+            }
+        }
+        if stale {
+            return;
+        }
+        match &s.vehicle {
+            Some(v) => self.drive(m, me, ped, v),
+            None => {
+                self.drop_car(m, me, ped);
+                self.walk(m, ped, s);
+            }
+        }
+        self.prev_flags = s.flags;
+    }
+
+    /// Deletes the stand-in, and its car unless this player sits in it.
+    pub fn remove(&mut self, m: &Mod, me: Option<Guid>) {
+        let counts = std::mem::take(&mut self.counts);
+        if let Slot::Have { guid, .. } = self.ped {
+            dlog!(Info, "partner", "deleting the stand-in {guid}");
+            world::delete(m, guid, false);
+        }
+        if let Slot::Have { guid, .. } = self.car {
+            if me.and_then(|p| world::vehicle_of(m, p)) == Some(guid) {
+                dlog!(Info, "partner", "you sit in the copy of their car {guid}: it stays, yours now");
+                world::set_invincible(m, guid, false);
+            } else {
+                dlog!(Info, "partner", "deleting the car copy {guid}");
+                world::delete(m, guid, true);
+            }
+        }
+        *self = Partner { counts, no_clone: self.no_clone, ..Partner::default() };
+    }
+
+    /// One line on the stand-in, for the once-a-second snapshot: what it is,
+    /// where, and how far from where their game says they are.
+    pub fn describe(&self, m: &Mod, s: Option<&PlayerState>) -> String {
+        let mut out = format!("ped {}", self.ped.describe());
+        if let Slot::Have { guid, .. } = self.ped
+            && let Some(at) = world::coords(m, guid)
+        {
+            out.push_str(&format!(" at {}", debug::v(at)));
+            if let Some(s) = s {
+                let target = s.vehicle.as_ref().map_or(s.pos, |v| v.pos);
+                out.push_str(&format!(" off by {:.2} m", world::flat_distance(at, v3(target))));
+            }
+            if let Some(h) = world::heading(m, guid) {
+                out.push_str(&format!(" heading {h:.0}"));
+            }
+            if world::vehicle_of(m, guid).is_some() {
+                out.push_str(" (seated)");
+            }
+            if let Some(h) = world::health(m, guid) {
+                out.push_str(&format!(" health {h}"));
+            }
+        }
+        if self.weapon_shown != 0 {
+            out.push_str(&format!(" weapon {:08x}", self.weapon_shown));
+        }
+        out.push_str(&format!("; car {}", self.car.describe()));
+        if self.riding_mine {
+            out.push_str(" (they ride in yours)");
+        }
+        if let Slot::Have { guid, .. } = self.car
+            && let Some(at) = world::coords(m, guid)
+        {
+            out.push_str(&format!(" at {}", debug::v(at)));
+            if let Some(v) = s.and_then(|s| s.vehicle.as_ref()) {
+                out.push_str(&format!(" off by {:.2} m", world::flat_distance(at, v3(v.pos))));
+            }
+        }
+        if let Some((when, order)) = &self.last_order {
+            out.push_str(&format!("; last order {order:?} {:.1} s ago", when.elapsed().as_secs_f32()));
+        }
+        if self.hidden {
+            out.push_str("; hidden");
+        }
+        if self.vulnerable.is_some() {
+            out.push_str("; can be hurt");
+        }
+        out
+    }
+
+    /// The game can remove entities on its own (a mission clean-up, a
+    /// loading screen): forget those.
+    fn forget_vanished(&mut self, m: &Mod) {
+        if let Slot::Have { guid, .. } = self.ped
+            && !world::exists(m, guid)
+        {
+            dlog!(Warn, "partner", "the stand-in {guid} is gone: the game removed it (a mission clean-up or loading screen?). Spawning another");
+            self.counts.vanished += 1;
+            self.forget_ped();
+        }
+        if let Slot::Have { guid, .. } = self.car
+            && !world::exists(m, guid)
+        {
+            dlog!(Warn, "partner", "the car copy {guid} is gone: the game removed it");
+            self.counts.vanished += 1;
+            self.car = Slot::Empty;
+            self.looks = None;
+        }
+    }
+
+    /// Everything that belongs to one stand-in ped, forgotten.
+    fn forget_ped(&mut self) {
+        self.ped = Slot::Empty;
+        self.last_order = None;
+        self.hidden = false;
+        self.weapon_shown = 0;
+        self.equipping = None;
+        self.shown_dead = false;
+        self.vulnerable = None;
+        self.airborne_until = None;
+        self.last_kneel = None;
+    }
+
+    /// Spawns (or respawns, if the model changed) the stand-in ped. True
+    /// once there is one of the right model.
+    fn ped_ready(&mut self, m: &Mod, me: Option<Guid>, s: &PlayerState, role: Option<Role>) -> bool {
+        let model = model_for(m, s, role);
+        let at = v3(s.pos);
+        match self.ped {
+            Slot::Have { model: have, .. } if have == model => return true,
+            Slot::Have { guid, model: have } => {
+                // They switched character: a new stand-in of the new model.
+                dlog!(Info, "partner", "their model changed {have:016x} -> {model:016x}: replacing the stand-in {guid}");
+                world::delete(m, guid, false);
+                self.counts.deletes += 1;
+                self.forget_ped();
+            }
+            Slot::Failed { since } if since.elapsed() < RETRY_AFTER => return false,
+            _ => {}
+        }
+        let not: Vec<Guid> = me.into_iter().collect();
+        match self.ped {
+            Slot::Empty | Slot::Failed { .. } => {
+                if !world::load_model(m, model) {
+                    match self.loading {
+                        Some((was, since)) if was == model => {
+                            if since.elapsed() > Duration::from_secs(10) {
+                                dlog!(Warn, "partner", "model {model:016x} still not loaded after {:.0} s", since.elapsed().as_secs_f32());
+                                self.loading = Some((model, Instant::now()));
+                            }
+                        }
+                        _ => {
+                            dlog!(Debug, "partner", "loading model {model:016x} (they sent {:016x}, role {role:?})", s.model);
+                            self.loading = Some((model, Instant::now()));
+                        }
+                    }
+                    return false;
+                }
+                if let Some((_, since)) = self.loading.take() {
+                    dlog!(Debug, "partner", "model {model:016x} loaded in {:.2} s", since.elapsed().as_secs_f32());
+                }
+                // They play the same character as this player: a fresh ped
+                // of the player's own model comes out invisible, so copy
+                // the player instead. The copy turns up where they stand.
+                let mine = me.filter(|_| !self.no_clone).filter(|&p| world::model_of(m, p) == Some(model)).and_then(|p| world::coords(m, p).map(|c| (p, c)));
+                let spot = mine.map_or(at, |(_, c)| c);
+                let before = world::closest_ped_of(m, spot, FIND_RADIUS, model, &not);
+                if let Some(b) = before {
+                    dlog!(Info, "partner", "a ped of the same model ({b}) is already at the spot (the story's own Jason/Lucia?): it will not be taken for the stand-in");
+                }
+                let asked_at = Instant::now();
+                let (got, spot, clone) = match mine {
+                    Some((p, _)) => match world::clone_ped(m, p) {
+                        Spawned::Refused => {
+                            dlog!(Warn, "partner", "the game refused CLONE_PED: spawning a plain {model:016x}, which may be invisible since you play the same character");
+                            self.no_clone = true;
+                            (world::request_ped(m, model, at, s.heading), at, false)
+                        }
+                        got => {
+                            dlog!(Info, "partner", "you both play the same character ({model:016x}): copying your ped (CLONE_PED), since a fresh one of the player's model is invisible");
+                            (got, spot, true)
+                        }
+                    },
+                    None => (world::request_ped(m, model, at, s.heading), at, false),
+                };
+                match got {
+                    Spawned::Refused => {
+                        dlog!(Warn, "partner", "the game refused the stand-in {model:016x} (CREATE_PED / spawnPed)");
+                        self.counts.ped_spawn_failures += 1;
+                        self.ped = Slot::Failed { since: Instant::now() };
+                    }
+                    got => {
+                        let made = if let Spawned::Made(g) = got { Some(g) } else { None };
+                        dlog!(Info, "partner", "asked the game for a stand-in {model:016x} at {}{}", debug::v(spot), made.map_or(String::new(), |g| format!(": made {g} in {:.2} s", asked_at.elapsed().as_secs_f32())));
+                        self.ped = Slot::Asked { model, at: spot, since: asked_at, before, made, clone };
+                    }
+                }
+                false
+            }
+            Slot::Asked { model: asked, at: asked_at, since, before, made, clone } => {
+                if asked != model {
+                    dlog!(Info, "partner", "their model changed while spawning ({asked:016x} -> {model:016x}): asking again");
+                    self.ped = Slot::Empty;
+                    return false;
+                }
+                let mut not = not;
+                not.extend(before);
+                if let Some(guid) = made.or_else(|| world::closest_ped_of(m, asked_at, FIND_RADIUS, asked, &not)) {
+                    world::make_obedient(m, guid);
+                    // Their game decides whether they live: ours keeps the
+                    // stand-in from dying here and drifting out of step
+                    // (friendly fire lifts this, see `friendly_fire`).
+                    world::set_invincible(m, guid, true);
+                    self.forget_ped();
+                    self.ped = Slot::Have { guid, model: asked };
+                    self.counts.ped_spawns += 1;
+                    let off = world::coords(m, guid).map_or(-1.0, |p| world::flat_distance(p, asked_at));
+                    dlog!(Info, "partner", "stand-in {asked:016x} is here{}: {guid}, {off:.2} m from the spot, after {:.2} s", if clone { " (a copy of you)" } else { "" }, since.elapsed().as_secs_f32());
+                    m.log(&format!("partner: stand-in {asked:016x} is here"));
+                    return true;
+                }
+                if since.elapsed() > FIND_FOR {
+                    dlog!(Warn, "partner", "stand-in {asked:016x} did not turn up within {} s at {}; trying again", FIND_FOR.as_secs(), debug::v(asked_at));
+                    m.log(&format!("partner: stand-in {asked:016x} did not turn up; trying again"));
+                    self.counts.ped_spawn_failures += 1;
+                    if clone {
+                        dlog!(Warn, "partner", "the copy of you did not turn up: plain spawns from now on");
+                        self.no_clone = true;
+                    }
+                    self.ped = Slot::Failed { since: Instant::now() };
+                }
+                false
+            }
+            Slot::Have { .. } => true,
+        }
+    }
+
+    /// Their death, shown: the stand-in is let die when they die, and
+    /// replaced when they are back. True while there is nothing else to do.
+    fn life(&mut self, m: &Mod, ped: Guid, s: &PlayerState) -> bool {
+        if s.dead {
+            if !self.shown_dead {
+                self.shown_dead = true;
+                self.counts.deaths += 1;
+                dlog!(Info, "partner", "they died: the stand-in {ped} dies too");
+                world::stop(m, ped);
+                world::set_invincible(m, ped, false);
+                world::set_health(m, ped, 0);
+            }
+            return true;
+        }
+        if self.shown_dead || world::is_dead(m, ped) {
+            dlog!(Info, "partner", "they are alive{}: a fresh stand-in", if self.shown_dead { " again" } else { " but the stand-in died here" });
+            world::delete(m, ped, false);
+            self.counts.deletes += 1;
+            self.forget_ped();
+            return true;
+        }
+        false
+    }
+
+    /// With friendly fire the stand-in can be hurt: what this player takes
+    /// off it goes to them as a hit, and it is topped up again (their own
+    /// game decides how much they have). Without, it cannot be hurt.
+    fn friendly_fire(&mut self, m: &Mod, me: Option<Guid>, ped: Guid, rules: Rules, s: &PlayerState) {
+        let on = rules.friendly_fire && !s.has(flags::DOWNED);
+        match (on, self.vulnerable) {
+            (true, None) => {
+                let keep = world::max_health(m, ped).or_else(|| world::health(m, ped)).unwrap_or(200).max(1);
+                world::set_invincible(m, ped, false);
+                world::set_health(m, ped, keep);
+                world::clear_damage(m, ped);
+                self.vulnerable = Some(keep);
+                dlog!(Info, "partner", "friendly fire on: the stand-in can be hurt (kept at {keep} health)");
+            }
+            (false, Some(_)) => {
+                world::set_invincible(m, ped, true);
+                self.vulnerable = None;
+                dlog!(Info, "partner", "friendly fire off: the stand-in cannot be hurt");
+            }
+            (true, Some(keep)) => {
+                let Some(now) = world::health(m, ped) else { return };
+                if now < keep {
+                    let loss = keep - now;
+                    if me.is_some_and(|p| world::damaged_by(m, ped, p)) {
+                        let weapon = me.map_or(0, |p| world::weapon(m, p));
+                        dlog!(Info, "partner", "you hit them for {loss} health (weapon {weapon:08x})");
+                        self.hits.push((loss, weapon));
+                        self.counts.hits_sent += 1;
+                    } else {
+                        dlog!(Debug, "partner", "the stand-in lost {loss} health to something else here: not passed on");
+                    }
+                    world::set_health(m, ped, keep);
+                    world::clear_damage(m, ped);
+                }
+            }
+            (false, None) => {}
+        }
+    }
+
+    fn set_hidden(&mut self, m: &Mod, ped: Guid, hide: bool, their_scene: bool, our_scene: bool) {
+        if self.hidden == hide {
+            return;
+        }
+        self.hidden = hide;
+        if hide {
+            let why = match (their_scene, our_scene) {
+                (true, true) => "you are both in a cutscene or fade",
+                (true, false) => "they are in a cutscene or fade",
+                _ => "you are in a cutscene or fade",
+            };
+            dlog!(Info, "partner", "hiding the stand-in: {why}");
+        } else {
+            dlog!(Info, "partner", "showing the stand-in again");
+        }
+        world::set_visible(m, ped, !hide);
+        world::set_collision(m, ped, !hide);
+        if let Slot::Have { guid, .. } = self.car {
+            world::set_visible(m, guid, !hide);
+            world::set_collision(m, guid, !hide);
+        }
+    }
+
+    /// The weapon in their hand, in the stand-in's.
+    fn hold_weapon(&mut self, m: &Mod, ped: Guid, s: &PlayerState) {
+        let want = if s.weapon == 0 { world::UNARMED } else { s.weapon };
+        if want == self.weapon_shown {
+            self.equipping = None;
+            return;
+        }
+        let (tries, last) = match self.equipping {
+            Some((w, tries, last)) if w == want => (tries, Some(last)),
+            _ => (0, None),
+        };
+        if last.is_some_and(|t| t.elapsed() < EQUIP_EVERY) {
+            return;
+        }
+        if world::equip(m, ped, want, tries == 0) {
+            dlog!(Debug, "partner", "the stand-in holds {want:08x} (was {:08x}) after {} tries", self.weapon_shown, tries + 1);
+            self.weapon_shown = want;
+            self.counts.weapon_changes += 1;
+            self.equipping = None;
+        } else if tries + 1 >= EQUIP_TRIES {
+            dlog!(Info, "partner", "could not put {want:08x} in the stand-in's hand after {EQUIP_TRIES} tries: it keeps {:08x}", self.weapon_shown);
+            self.weapon_shown = want;
+            self.equipping = None;
+        } else {
+            self.equipping = Some((want, tries + 1, Instant::now()));
+        }
+    }
+
+    fn walk(&mut self, m: &Mod, ped: Guid, s: &PlayerState) {
+        let (Some(at), Some(heading)) = (world::coords(m, ped), world::heading(m, ped)) else {
+            dlog!(Debug, "partner", "could not read the stand-in's position or heading");
+            return;
+        };
+        self.hold_weapon(m, ped, s);
+        let order = foot_order(at, heading, s);
+        // Down: kneel where they are.
+        if s.has(flags::DOWNED) {
+            if let Order::Snap { at: to, heading } = order {
+                world::stop(m, ped);
+                world::place(m, ped, to, heading);
+            }
+            if self.last_kneel.is_none_or(|t| t.elapsed() >= KNEEL_EVERY) {
+                if self.last_kneel.is_none() {
+                    dlog!(Info, "partner", "they are down: the stand-in kneels");
+                }
+                self.last_kneel = Some(Instant::now());
+                world::duck(m, ped, 2000);
+            }
+            self.last_order = None;
+            return;
+        }
+        if self.last_kneel.take().is_some() {
+            dlog!(Info, "partner", "they are up again");
+            world::stop(m, ped);
+        }
+        // Shots: seen and heard here, hurting nobody (their game decides
+        // what they hit).
+        if s.shots > 0
+            && let Some(aim) = s.aim
+        {
+            for _ in 0..s.shots.min(MAX_SHOTS) {
+                world::shoot(m, ped, v3(aim), self.weapon_shown);
+            }
+            self.counts.shots += u64::from(s.shots);
+            dlog!(Trace, "partner", "{} shot(s) toward {}", s.shots, debug::a3(aim));
+        }
+        // The moment a jump or climb starts.
+        let started = |flag: u16| s.has(flag) && self.prev_flags & flag == 0;
+        if !matches!(order, Order::Snap { .. }) {
+            if started(flags::CLIMBING) && world::climb(m, ped) {
+                self.counts.climbs += 1;
+                self.airborne_until = Some(Instant::now() + AIRBORNE);
+                dlog!(Debug, "partner", "they climb: so does the stand-in");
+                return;
+            }
+            if started(flags::JUMPING) && world::jump(m, ped) {
+                self.counts.jumps += 1;
+                self.airborne_until = Some(Instant::now() + AIRBORNE);
+                dlog!(Debug, "partner", "they jump: so does the stand-in");
+                return;
+            }
+            if self.airborne_until.is_some_and(|t| Instant::now() < t) {
+                return;
+            }
+        }
+        self.airborne_until = None;
+        if !worth_giving(self.last_order.map(|(when, o)| (when.elapsed(), o)), order) {
+            return;
+        }
+        self.counts.orders += 1;
+        match order {
+            Order::Snap { at: to, heading } => {
+                self.counts.snaps += 1;
+                dlog!(Debug, "partner", "snap: the stand-in was {:.2} m away ({:.2} m up/down); placed at {}", world::flat_distance(at, to), at.z - to.z, debug::v(to));
+                world::stop(m, ped);
+                world::place(m, ped, to, heading);
+            }
+            Order::Go { to, speed, heading } => {
+                dlog!(Trace, "partner", "go to {} at gait {speed} (from {}, {:.2} m)", debug::v(to), debug::v(at), world::flat_distance(at, to));
+                if world::go_to(m, ped, to, speed, heading).is_none() {
+                    dlog!(Debug, "partner", "the go-to order was refused");
+                }
+            }
+            Order::Aim { to, at: aim, speed } => {
+                if !matches!(self.last_order, Some((_, Order::Aim { .. }))) {
+                    self.counts.aims += 1;
+                    dlog!(Debug, "partner", "they aim at {}: so does the stand-in", debug::v(aim));
+                }
+                let near = if to.z > at.z + 1.0 { 0.0 } else { 0.5 };
+                if world::go_aiming(m, ped, to, aim, speed, near).is_none() {
+                    dlog!(Debug, "partner", "the aiming order was refused");
+                }
+            }
+            Order::Turn(h) => {
+                dlog!(Trace, "partner", "turn {heading:.0} -> {h:.0}");
+                world::set_heading(m, ped, h);
+            }
+            Order::Hold => {}
+        }
+        self.last_order = Some((Instant::now(), order));
+    }
+
+    /// In a vehicle: they ride in this player's car (the stand-in sits in
+    /// it), or a copy of their car with the stand-in in their seat, moved
+    /// after theirs.
+    fn drive(&mut self, m: &Mod, me: Option<Guid>, ped: Guid, v: &Vehicle) {
+        let at = v3(v.pos);
+        let my_car = me.and_then(|p| world::vehicle_of(m, p));
+        let mine = my_car.and_then(|c| Some((world::model_of(m, c)?, world::coords(m, c)?)));
+        if let Some(car) = my_car.filter(|_| rides_with_me(v, mine)) {
+            if !self.riding_mine {
+                self.riding_mine = true;
+                self.counts.rides += 1;
+                dlog!(Info, "partner", "they ride in your car (seat {}): the stand-in sits in it", v.seat);
+                m.log("partner: riding together");
+            }
+            if let Slot::Have { guid, .. } = self.car {
+                dlog!(Info, "partner", "deleting the copy of their car {guid}: they are in yours");
+                world::delete(m, ped_out(m, ped, guid), true);
+                self.counts.deletes += 1;
+                self.car = Slot::Empty;
+                self.looks = None;
+            }
+            self.seat(m, ped, car, v.seat);
+            return;
+        }
+        if self.riding_mine {
+            self.riding_mine = false;
+            dlog!(Info, "partner", "they are no longer in your car");
+        }
+        match self.car {
+            Slot::Have { model, guid } if model != v.model => {
+                dlog!(Info, "partner", "they changed vehicle ({model:016x} -> {:016x}): replacing the copy {guid}", v.model);
+                self.let_go_of_car(m, me, ped, guid);
+            }
+            Slot::Failed { since } if since.elapsed() < RETRY_AFTER => return,
+            _ => {}
+        }
+        let car = match self.car {
+            Slot::Have { guid, .. } => guid,
+            Slot::Empty | Slot::Failed { .. } => {
+                if world::load_model(m, v.model) {
+                    let before = world::closest_vehicle(m, at, FIND_RADIUS, v.model);
+                    if let Some(b) = before {
+                        dlog!(Info, "partner", "a vehicle of the same model ({b}) is already at their spot: it will not be taken for the copy");
+                    }
+                    let asked_at = Instant::now();
+                    self.car = match world::request_vehicle(m, v.model, at, v.rot[2]) {
+                        Spawned::Refused => {
+                            dlog!(Warn, "partner", "the game refused a copy of {:016x} (CREATE_VEHICLE / spawnVehicle)", v.model);
+                            self.counts.car_spawn_failures += 1;
+                            Slot::Failed { since: Instant::now() }
+                        }
+                        got => {
+                            let made = if let Spawned::Made(g) = got { Some(g) } else { None };
+                            dlog!(Info, "partner", "they are in vehicle {:016x} (seat {}): asked for a copy at {}{}", v.model, v.seat, debug::a3(v.pos), made.map_or(String::new(), |g| format!(": made {g} in {:.2} s", asked_at.elapsed().as_secs_f32())));
+                            Slot::Asked { model: v.model, at, since: asked_at, before, made, clone: false }
+                        }
+                    };
+                } else if !matches!(self.loading, Some((was, _)) if was == v.model) {
+                    dlog!(Debug, "partner", "loading vehicle model {:016x}", v.model);
+                    self.loading = Some((v.model, Instant::now()));
+                }
+                return;
+            }
+            Slot::Asked { model, at: asked_at, since, before, made, .. } => {
+                match made.or_else(|| world::closest_vehicle(m, asked_at, FIND_RADIUS, model).filter(|g| Some(*g) != before && Some(*g) != my_car)) {
+                    Some(guid) => {
+                        world::set_invincible(m, guid, true);
+                        self.car = Slot::Have { guid, model };
+                        self.last_seat_try = None;
+                        self.looks = None;
+                        self.counts.car_spawns += 1;
+                        dlog!(Info, "partner", "car copy {model:016x} is here: {guid}, after {:.2} s", since.elapsed().as_secs_f32());
+                        m.log(&format!("partner: car {model:016x} is here"));
+                        guid
+                    }
+                    None => {
+                        if since.elapsed() > FIND_FOR {
+                            dlog!(Warn, "partner", "car copy {model:016x} did not turn up within {} s; trying again", FIND_FOR.as_secs());
+                            self.counts.car_spawn_failures += 1;
+                            self.car = Slot::Failed { since: Instant::now() };
+                        }
+                        return;
+                    }
+                }
+            }
+        };
+        let seated = self.seat(m, ped, car, v.seat);
+        if v.seat == -1 {
+            if seated && self.looks.is_none() {
+                // Getting in beside their stand-in puts you in a passenger
+                // seat rather than pulling it out.
+                world::set_exclusive_driver(m, car, ped);
+            }
+            self.car_looks(m, car, v);
+        }
+        let Some(car_at) = world::coords(m, car) else {
+            dlog!(Debug, "partner", "could not read the car copy's position");
+            return;
+        };
+        let vel = v3(v.vel);
+        let gap = world::flat_distance(car_at, at);
+        if gap > CAR_SNAP_M || (car_at.z - at.z).abs() > SNAP_Z_M {
+            self.counts.car_snaps += 1;
+            dlog!(Debug, "partner", "car snap: the copy was {gap:.2} m away ({:.2} m up/down), their speed {:.1} m/s", car_at.z - at.z, (vel.x * vel.x + vel.y * vel.y).sqrt());
+            world::place(m, car, at, v.rot[2]);
+            world::set_rotation(m, car, v3(v.rot));
+            world::set_velocity(m, car, vel);
+            return;
+        }
+        // Their velocity, plus a pull toward where they are now: the copy
+        // keeps pace and closes small gaps without jumping.
+        let pull = 1.5;
+        let corrected = Vector3::new(vel.x + (at.x - car_at.x) * pull, vel.y + (at.y - car_at.y) * pull, vel.z + (at.z - car_at.z) * pull);
+        dlog!(Trace, "partner", "car: gap {gap:.2} m, velocity {} -> {}", debug::v(vel), debug::v(corrected));
+        world::set_rotation(m, car, v3(v.rot));
+        world::set_velocity(m, car, corrected);
+    }
+
+    /// Puts the stand-in in `seat` of `car` (tried at most once a second).
+    /// True when it sits there.
+    fn seat(&mut self, m: &Mod, ped: Guid, car: Guid, seat: i8) -> bool {
+        let now = world::seat_of(m, ped, car);
+        if now == Some(seat) {
+            return true;
+        }
+        if self.last_seat_try.is_none_or(|t| t.elapsed() >= SEAT_EVERY) {
+            self.last_seat_try = Some(Instant::now());
+            self.counts.seat_tries += 1;
+            dlog!(Debug, "partner", "seating the stand-in: in seat {now:?}, should be {seat} (try {})", self.counts.seat_tries);
+            world::stop(m, ped);
+            world::put_in(m, ped, car, i32::from(seat));
+            self.last_order = None;
+        }
+        false
+    }
+
+    /// The copy's doors, engine, body and siren as theirs: set when they
+    /// change, and all again every few seconds (the game's own driver AI
+    /// can undo them).
+    fn car_looks(&mut self, m: &Mod, car: Guid, v: &Vehicle) {
+        let want = Looks { doors: v.doors, engine: v.engine, body: v.body, siren: v.siren };
+        let had = match self.looks {
+            Some((had, at)) if had == want && at.elapsed() < LOOKS_EVERY => return,
+            Some((had, at)) if at.elapsed() < LOOKS_EVERY => Some(had),
+            // First time, or time to put everything right again.
+            _ => None,
+        };
+        for door in 0..world::DOORS {
+            let open = want.doors & 1 << door != 0;
+            if had.is_none_or(|h| (h.doors & 1 << door != 0) != open) {
+                world::set_door(m, car, door, open);
+            }
+        }
+        if had.is_none_or(|h| h.engine != want.engine) {
+            world::set_engine(m, car, want.engine);
+        }
+        if let Some(b) = want.body
+            && had.is_none_or(|h| h.body.is_none_or(|was| (was - b).abs() > 0.02))
+        {
+            world::set_body(m, car, b);
+        }
+        if had.is_none_or(|h| h.siren != want.siren) {
+            world::set_siren(m, car, want.siren);
+        }
+        if had.is_some() {
+            dlog!(Debug, "partner", "their car: doors {:06b}, engine {}, body {:?}, siren {}", want.doors, want.engine, want.body, want.siren);
+        }
+        self.looks = Some((want, Instant::now()));
+    }
+
+    /// The copy of their car is no longer theirs: deleted, unless this
+    /// player sits in it (then it stays, theirs to drive on).
+    fn let_go_of_car(&mut self, m: &Mod, me: Option<Guid>, ped: Guid, car: Guid) {
+        if me.and_then(|p| world::vehicle_of(m, p)) == Some(car) {
+            dlog!(Info, "partner", "you are still in the copy of their car {car}: it stays here for you");
+            ped_out(m, ped, car);
+            world::set_invincible(m, car, false);
+        } else {
+            world::delete(m, ped_out(m, ped, car), true);
+            self.counts.deletes += 1;
+        }
+        self.car = Slot::Empty;
+        self.looks = None;
+        self.last_order = None;
+    }
+
+    /// Off foot again: the stand-in out, the car copy gone.
+    fn drop_car(&mut self, m: &Mod, me: Option<Guid>, ped: Guid) {
+        if self.riding_mine {
+            self.riding_mine = false;
+            dlog!(Info, "partner", "they got out of your car");
+            if let Some(car) = world::vehicle_of(m, ped) {
+                // Steps out of the door; the snap in `walk` catches it if
+                // the game will not let it.
+                world::leave_vehicle(m, ped, car);
+                self.last_order = None;
+                self.airborne_until = Some(Instant::now() + AIRBORNE);
+            }
+        }
+        match self.car {
+            Slot::Have { guid, .. } => {
+                dlog!(Info, "partner", "they are on foot: letting go of the car copy {guid}");
+                self.let_go_of_car(m, me, ped, guid);
+            }
+            Slot::Asked { .. } | Slot::Failed { .. } => self.car = Slot::Empty,
+            Slot::Empty => {}
+        }
+    }
+}
+
+/// Takes `ped` out of `car` before the car goes; gives back the car.
+fn ped_out(m: &Mod, ped: Guid, car: Guid) -> Guid {
+    if world::vehicle_of(m, ped).is_some()
+        && let Some(at) = world::coords(m, ped)
+    {
+        world::stop(m, ped);
+        world::place(m, ped, Vector3::new(at.x + 2.0, at.y, at.z), world::heading(m, ped).unwrap_or(0.0));
+    }
+    car
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn standing(x: f32, y: f32, heading: f32) -> PlayerState {
+        PlayerState { pos: [x, y, 0.0], heading, ..Default::default() }
+    }
+
+    #[test]
+    fn far_behind_snaps() {
+        let s = standing(10.0, 0.0, 0.0);
+        assert_eq!(foot_order(Vector3::new(0.0, 0.0, 0.0), 0.0, &s), Order::Snap { at: Vector3::new(10.0, 0.0, 0.0), heading: 0.0 });
+        // Another floor counts as far too.
+        let s = PlayerState { pos: [0.5, 0.0, 5.0], ..Default::default() };
+        assert!(matches!(foot_order(Vector3::new(0.0, 0.0, 0.0), 0.0, &s), Order::Snap { .. }));
+    }
+
+    #[test]
+    fn moving_goes_ahead_at_their_pace() {
+        let s = PlayerState { pos: [0.0, 0.0, 0.0], vel: [0.0, 6.0, 0.0], ..Default::default() };
+        let Order::Go { to, speed, heading } = foot_order(Vector3::new(0.0, -1.0, 0.0), 0.0, &s) else { panic!() };
+        assert_eq!(speed, 3.0);
+        assert!(to.y > 0.0, "aims ahead of them");
+        assert_eq!(heading, None);
+    }
+
+    #[test]
+    fn their_own_gait_wins_over_their_speed() {
+        // Jogging slowly uphill still runs; a fast walk still walks.
+        let run = PlayerState { vel: [0.0, 1.5, 0.0], flags: flags::RUNNING, ..Default::default() };
+        assert!(matches!(foot_order(Vector3::new(0.0, 0.0, 0.0), 0.0, &run), Order::Go { speed, .. } if speed == 2.0));
+        let walk = PlayerState { vel: [0.0, 3.0, 0.0], flags: flags::WALKING, ..Default::default() };
+        assert!(matches!(foot_order(Vector3::new(0.0, 0.0, 0.0), 0.0, &walk), Order::Go { speed, .. } if speed == 1.0));
+        assert_eq!(gait_of(&PlayerState { flags: flags::SPRINTING, ..Default::default() }, 0.0), 3.0);
+    }
+
+    #[test]
+    fn aiming_raises_the_weapon_standing_or_moving() {
+        let aim = [5.0, 5.0, 1.0];
+        let standing = PlayerState { aim: Some(aim), flags: flags::AIMING, ..Default::default() };
+        let Order::Aim { to, at, .. } = foot_order(Vector3::new(0.1, 0.0, 0.0), 0.0, &standing) else { panic!() };
+        assert_eq!(at, Vector3::new(5.0, 5.0, 1.0));
+        assert!(to.z >= world::STAND, "out of reach above, so the task holds");
+        let moving = PlayerState { vel: [3.0, 0.0, 0.0], ..standing.clone() };
+        let Order::Aim { to, speed, .. } = foot_order(Vector3::new(0.0, 0.0, 0.0), 0.0, &moving) else { panic!() };
+        assert!(to.x > 0.0 && to.z < 1.0);
+        assert!(speed <= 2.0, "nobody sprints while aiming");
+        // An aim point without the aim button is old: ignored.
+        let stale = PlayerState { aim: Some(aim), ..Default::default() };
+        assert_eq!(foot_order(Vector3::new(0.0, 0.0, 0.0), 0.0, &stale), Order::Hold);
+    }
+
+    #[test]
+    fn standing_nearby_walks_to_the_spot_then_turns_then_holds() {
+        let s = standing(2.0, 0.0, 90.0);
+        assert!(matches!(foot_order(Vector3::new(0.0, 0.0, 0.0), 0.0, &s), Order::Go { speed, heading: Some(h), .. } if speed == 1.0 && h == 90.0));
+        assert_eq!(foot_order(Vector3::new(2.0, 0.1, 0.0), 0.0, &s), Order::Turn(90.0));
+        assert_eq!(foot_order(Vector3::new(2.0, 0.1, 0.0), 80.0, &s), Order::Hold);
+    }
+
+    #[test]
+    fn orders_are_not_repeated_every_frame() {
+        let go = |x: f32| Order::Go { to: Vector3::new(x, 0.0, 0.0), speed: 2.0, heading: None };
+        let ms = Duration::from_millis;
+        assert!(worth_giving(None, go(0.0)));
+        assert!(!worth_giving(Some((ms(10), go(0.0))), go(0.5)));
+        assert!(!worth_giving(Some((ms(300), go(0.0))), go(0.5)), "too small a move");
+        assert!(worth_giving(Some((ms(300), go(0.0))), go(3.0)));
+        assert!(worth_giving(Some((ms(1100), go(0.0))), go(0.5)), "refreshed now and then");
+        let aim = |x: f32| Order::Aim { to: Vector3::new(0.0, 0.0, 5.0), at: Vector3::new(x, 10.0, 0.0), speed: 1.0 };
+        assert!(!worth_giving(Some((ms(300), aim(0.0))), aim(1.0)));
+        assert!(worth_giving(Some((ms(300), aim(0.0))), aim(4.0)), "the aim moved");
+        assert!(worth_giving(Some((ms(5), go(0.0))), Order::Snap { at: Vector3::new(0.0, 0.0, 0.0), heading: 0.0 }));
+        assert!(!worth_giving(None, Order::Hold));
+    }
+
+    #[test]
+    fn riding_along_needs_their_passenger_seat_beside_this_players_car() {
+        let theirs = Vehicle { model: 7, seat: 0, pos: [1.0, 1.0, 0.0], ..Default::default() };
+        let here = Vector3::new(0.0, 0.0, 0.0);
+        assert!(rides_with_me(&theirs, Some((7, here))));
+        assert!(!rides_with_me(&theirs, Some((8, here))), "another model");
+        assert!(!rides_with_me(&theirs, Some((7, Vector3::new(50.0, 0.0, 0.0)))), "too far");
+        assert!(!rides_with_me(&Vehicle { seat: -1, ..theirs.clone() }, Some((7, here))), "they drive");
+        assert!(!rides_with_me(&theirs, None), "this player is on foot");
+    }
+
+    #[test]
+    fn headings_compare_across_north() {
+        assert!(angle_between(355.0, 5.0) < 11.0);
+        assert!(angle_between(0.0, 180.0) > 179.0);
+    }
+
+    #[test]
+    fn gaits_follow_speed() {
+        assert_eq!(gait(1.4), 1.0);
+        assert_eq!(gait(4.0), 2.0);
+        assert_eq!(gait(7.0), 3.0);
+    }
+}

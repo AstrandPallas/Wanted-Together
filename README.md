@@ -1,0 +1,259 @@
+# gta6coop: story co-op for Larp and VODKA
+
+Two players, two story saves, one world each, and each of you sees the other in yours: one plays **Jason**, the other **Lucia**. This is Tier 1 of the plan in [FEASIBILITY.md](FEASIBILITY.md). Missions are not shared yet; each game runs its own story.
+
+A standalone native mod: no SixM server and no SixM DLLs needed. It is built from SixM's code (see [ATTRIBUTION.md](ATTRIBUTION.md)) and is GPL-3.0-or-later like SixM.
+
+## What works now
+
+- **Host or join** over UDP: one player hosts, the other joins by address. An optional session code keeps strangers out. A third player is refused.
+- **Roles.** Your role follows the character your save plays (Jason or Lucia), or you can choose it. If you both play the same one, the mod warns you.
+- **Your partner in your world:** a stand-in of their character that walks, runs and sprints as they do, jumps and climbs when they do, and snaps to them when it falls too far behind.
+- **Weapons:** the stand-in holds their weapon, raises it where they aim, and fires when they fire, with muzzle flash, tracer and sound. Those shots never hurt anyone in your game; their own game decides what they hit.
+- **Health and death:** your partner's health shows in the corner panel, the stand-in dies when they die, and it comes back when they respawn.
+- **Vehicles:** while your partner drives, a copy of their car follows theirs with the stand-in in their seat, with their doors, engine, body damage and siren.
+- **Riding together:** walk up to the copy of their car and press **H** to get in beside them. If they get into the passenger seat of your car, their stand-in sits there in yours.
+- **Where they are:** a blue blip with their name on your map, a second blip on any waypoint they set, their name and distance over their head (VODKA only), and a corner panel with name, distance, direction, health and stars.
+- **Shared trouble** (the host's rules; see [Playing together](#playing-together)):
+  - **Revive:** nearly dead, you go down instead of dying, and your partner has 45 s to revive you.
+  - **Shared wanted level:** when one of you has the police on them, so does the other.
+  - **Friendly fire:** optional.
+  - **Shared money:** optional; it splits what you earn.
+- **Cutscenes:** the stand-in hides while either of you is in a cutscene or a fade.
+- **Time and weather:** the guest follows the host's clock and weather (this can be turned off). They go back to normal when the session ends.
+- **Go to partner:** teleports you to two metres behind them.
+- **Reconnects:** a guest whose game restarted can join again straight away. A lost link is noticed within 12 s.
+
+## Not yet
+
+- Shared missions, enemies, traffic and pickups (each game has its own; that's Tier 2).
+- Melee and swimming are not copied: the stand-in walks through those.
+- **Not possible in this game build:**
+  - Car colours, headlights, the horn and armour: this game has no natives for them that the mod can use.
+  - Setting *your* GPS route to your partner's waypoint: there's no native to set a waypoint. You get a blip on it instead.
+- NAT traversal: over the internet the host has to forward the UDP port.
+
+### Not yet tried in the game
+
+All of this builds and passes its tests. These features use natives nobody has confirmed in this game build, so expect surprises:
+
+- the siren copy (`IS_VEHICLE_SIREN_ON` / `SET_VEHICLE_SIREN`);
+- the police being told about you (`REPORT_POLICE_SPOTTED_PLAYER`), and how many stars that gives;
+- reading and setting money (`GET_PED_MONEY` / `SET_PED_MONEY`). If taking half off doesn't work, the mod turns sharing off for the session and says so;
+- when to go down. It happens at half your health plus 10 (110 of 200), which assumes players die at half health as in earlier GTA games. The log records the health just before every death, so this can be tuned;
+- names over heads on screen, and blip labels.
+
+The log notes each of these as it happens. Please send it after trying them.
+
+## Build
+
+You need Windows, [Rust](https://rustup.rs) and the Visual Studio C++ build tools.
+
+```powershell
+cargo build --release -p gta6coop
+```
+
+The mod is `target\release\gta6coop.dll`. For VODKA and other larp forks that run plugins through ViceHook, copy it to `gta6coop.asi`: it's the same file, and the name decides how it starts.
+
+```powershell
+Copy-Item target\release\gta6coop.dll target\release\gta6coop.asi
+```
+
+Beside it, `gta6coop.pdb` holds the line tables that let a crash report in the log name the file and line.
+
+## Install on VODKA
+
+VODKA loads larp's mod DLLs but doesn't give them larp's mod table, so the mod runs there as a [ViceHook](https://github.com/ACDevkit/vicehook) plugin. Both players do this:
+
+1. Close the game.
+2. Install ViceHook if you don't have it yet. The simplest way is Kerosene's `install.bat` (the `-larp` zip), which supports VODKA. By hand, put ViceHook's loader `xinput1_4.dll` beside `vodka.exe` (not in a `bin` folder) and `ViceHook.dll` in the `mods` folder beside `vodka.exe`.
+3. Copy `gta6coop.asi` into that same `mods` folder, beside `ViceHook.dll`. Add `gta6coop.pdb` too if you want readable crash reports. Don't copy the source folder or `gta6coop.dll` there.
+4. Start the game with **Play** in the VODKA launcher and load your story save.
+
+You end up with:
+
+```
+VODKA\xinput1_4.dll
+VODKA\mods\ViceHook.dll
+VODKA\mods\gta6coop.asi
+VODKA\mods\gta6coop\        (made by the mod: settings.txt and logs\)
+```
+
+Under ViceHook:
+
+- **F1** opens the menu (VODKA uses F5 to F10 itself, and Kerosene uses F2 to F4, F11 and F12). **Home** marks a moment. Change them with `menu_key` and `mark_key` in `mods\gta6coop\settings.txt`, for example `menu_key=F1` or `mark_key=End`.
+- There's no console, so everything is in the menu. **Join an address...**, **Your name** and **Session code** open a field to type into: Enter to accept, Esc to cancel.
+- The link is read once a frame. A loading screen pauses it, so a partner is only dropped after 60 s of silence (12 s under larp).
+- Insert (ViceHook's hot reload) ends the session. The stand-in stays in the world until the game clears it, because natives can't be called while a plugin unloads.
+- `ViceHook.log` in `mods` records whether `gta6coop.asi` loaded. The mod's own log is in `mods\gta6coop\logs`.
+
+## Install on larp
+
+1. Close the game.
+2. Copy `gta6coop.dll` (and, for readable crash reports, `gta6coop.pdb`) into the folder your Larp runner loads mod DLLs from. That's where `sixm.dll` goes if you use SixM: SixM's guide calls it the runner's mods folder, typically `bin\mods`.
+3. Start Larp with mods enabled and load your story save. While the game runs, you can copy a new build over the old one and Larp swaps it within a second or so.
+
+Both players need the same build: host and guest refuse each other across protocol versions.
+
+**Don't join a SixM server at the same time.** Both mods would draw a stand-in for the same person.
+
+## Play
+
+In the game, press **F7** for the menu (**F1** on VODKA), or use the F9 console (larp only):
+
+| Command | What it does |
+|---|---|
+| `mod coop` | Shows the session, your role and your partner. |
+| `mod coop host [port] [code]` | Hosts on UDP `port` (default 30140), letting in only a guest with `code`. |
+| `mod coop join <address[:port]> [code]` | Joins a host by IP or name. The menu remembers the last address. |
+| `mod coop leave` | Ends the session. |
+| `mod coop role jason\|lucia\|auto` | Who you play. `auto` follows your save's character. |
+| `mod coop name <name>` | Your name as your partner sees it. |
+| `mod coop code <code>\|none` | The session code for the next session. |
+| `mod coop sync on\|off` | As a guest, whether you follow the host's time and weather. |
+| `mod coop rule ff\|wanted\|revive\|money on\|off` | The rules you host with: friendly fire, shared wanted level, revive, shared money. |
+| `mod coop hud on\|off` | Your partner's blip, name tag and corner panel. |
+| `mod coop tp` | Takes you to your partner. |
+| `mod coop mark [note]` | Marks this moment in both players' logs (same as **F8**). |
+| `mod coop dump` | Writes everything the mod knows right now into the log. |
+| `mod coop log` | Shows where the log is, its level and its error and warning counts. |
+| `mod coop log level <error\|warn\|info\|debug\|trace>` | How much goes in the log (default `debug`). |
+| `mod coop log tail [lines]` | Shows the last lines of the log in the console. |
+| `mod coop log new` | Starts a fresh log file. |
+
+**Over the internet:** the host forwards UDP 30140 (or the port they chose) on their router to their PC, and allows it in the Windows firewall. The guest joins the host's public IP. On the same network, use the host's local IP.
+
+Settings are kept in `settings.txt` in the mod's data folder.
+
+## Playing together
+
+**The host's rules count for both players.** The host sets them in the menu (or with `mod coop rule`), and the guest's menu shows them. If you change them in the middle of a session, both players get a message.
+
+| Rule | Default | What it does |
+|---|---|---|
+| Revive instead of dying | on | At 110 health of 200 you go down instead of dying: on your knees, unable to move, for up to 45 s. Your partner walks up to you and presses **H** to get you back up. If you bleed out, or nobody is left to help (your partner is down, dead or gone), the game's normal death goes ahead. You both fail only when both of you are down. |
+| Shared wanted level | on | When your partner has more stars than you, the police are told about you too. When they lose the police, the stars you got from them go as well. Stars from your own crimes stay. |
+| Friendly fire | off | Shooting or hitting your partner's stand-in hurts them in their game. |
+| Share money (untested) | off | Whatever you earn, $100 or more at a time, is split: half stays with you and half goes to your partner. |
+
+**H** is the interact key: revive your partner, or get into the copy of their car beside them. Change it with `interact_key` in `settings.txt`. To get out, use the game's own key.
+
+## Testing and logs
+
+Every time the game starts, the mod begins a log file in the `logs` folder of its data folder (`mod coop log` shows the full path). The newest 20 are kept. Lines are flushed as they're written, so a crash loses at most the last one.
+
+**What goes in it:**
+
+- **At the start:** the build (with its build time, so you can tell whether both players run the same one), this PC's clock, your settings (the session code itself is left out), and a check that every native the mod calls exists in this game build.
+- **The link:** joins, refusals and why, goodbyes, time-outs, silences over 2 s, reconnects, refused or malformed packets, and every 10 s the round trip and the clock offset between the two PCs.
+- **Your partner's stand-in:** each spawn (how long it took, how far from the spot), failures and retries, the game removing it, hiding and showing for cutscenes, model and car changes, seating, and snaps when it falls behind.
+- **Time and weather:** the host's weather changes and the guest starting or stopping following them.
+- **State changes for both players:** getting in and out of vehicles, cutscenes, deaths, model changes.
+- **Every second:** a snapshot of both players and the stand-in: positions, the gap between the stand-in and where your partner really is, and how old their latest state is.
+- **Every 5 s:** network and frame numbers: states per second, packets lost, late or impossible, bytes, ping, frame gaps and how long the mod's own work takes.
+- **Problems:** every command and menu choice, the first failure of each native, and any crash of the mod with its backtrace. Larp would otherwise catch a crash silently and carry on.
+
+At `trace` the log also gets every order given to the stand-in and every state sent. That's useful for a short repro, but large: past 256 MB only info and above is written.
+
+**During a test**, press **F8** (**Home** on VODKA) the moment you see something wrong, and say out loud or note what you saw. The marker goes in both players' logs, with a full state dump from each game.
+
+**Afterwards**, each player runs `mod coop log`, finds the file, and sends it over. Merge the two into one timeline with:
+
+```powershell
+python tools\merge_logs.py host.log guest.log
+```
+
+This writes `merged-host.log` beside the first log. The tool uses the clock-offset lines to put both logs on the first log's clock, accurate to a few milliseconds. If those are missing, it lines them up by the markers. The merged file starts with a summary: both players, every marker, then every warning and error, followed by the full timeline with each line tagged by player.
+
+**Logs contain both players' IP addresses.** Share them only with people you'd give those to.
+
+## Testing alone
+
+`coop-bot` is a fake second player. It speaks the mod's own link, so to the game it's just another player: it plays the other protagonist and moves around you, based on the positions your game sends it. It runs in a terminal on the same PC as the game.
+
+```powershell
+cargo build --release -p coop-bot
+```
+
+**The game hosts and the bot joins.** This tests your partner's stand-in. In the game, open the menu (**F1** on VODKA) and host. Then run:
+
+```powershell
+target\release\coop-bot.exe join
+```
+
+**The bot hosts and the game joins.** This tests the guest's side: following the host's clock, spawning the host's character, and joining by typed address. Run this first, then pick **Join an address...** in the game menu and type `127.0.0.1`:
+
+```powershell
+target\release\coop-bot.exe host --role jason --time 21:30
+```
+
+Options:
+
+- `--role jason|lucia`: who the bot plays (default Lucia).
+- `--mode follow|circle|drive|mirror|ride|still`: how it moves.
+- `--code CODE`: the session code, if one is set.
+- `--name NAME`: the bot's name.
+- `--log DIR`: where its log goes (default `bot-logs`).
+
+While it runs, type commands into its window (`help` lists them):
+
+| Command | What it tests |
+|---|---|
+| `follow`, `circle`, `mirror`, `still` | The stand-in walking. `mirror` copies you 4 m to your right, so it gets into cars when you do. |
+| `drive` | The stand-in driving circles in a car. It uses the last car you were in, or `car HEX`. |
+| `lag 200`, `jitter 150`, `loss 30`, `calm` | Late, uneven and lost position updates, and back to normal. |
+| `freeze 70` | The other PC hanging. The game drops it after 60 s, then `rejoin`. |
+| `quiet 20` | A loading screen: no positions, but the link stays up. |
+| `scene`, `dead` | The partner in a cutscene (the stand-in hides), or dead. |
+| `role jason`, `model 0` | A character swap, and a model the game has to fall back from. |
+| `teleport` | The partner jumping 300 m away and back. |
+| `insane` | One impossible position, which the game should drop and count. |
+| `mark NOTE` | A marker in both logs, like **Home**/**F8** in the game. |
+| `time 06:00` | The clock sent to the game (when the bot hosts). |
+| `ride` | Drive a car of your own: the bot sits beside you in it. On foot it follows at your side. |
+| `aim`, `shoot 5`, `weapon HEX` | The stand-in raising a weapon, firing, and holding another weapon (default a pistol). |
+| `jump` | The stand-in jumping. |
+| `wanted 3` | The shared wanted level: you should get police on you too. `wanted 0` should take your stars away again. |
+| `waypoint`, `waypoint X Y`, `waypoint off` | Your partner's waypoint blip (without X Y, 60 m north of you). |
+| `down`, `health 120` | Your partner down (walk up and press **H**), or hurt (the corner panel's health bar). |
+| `hurt 40` | Friendly fire: the bot hits you for 40, which counts only with the rule on. Shoot the stand-in to hit the bot. |
+| `revive` | The bot revives you while you are down. |
+| `money 500` | The bot shares $500 with you (only with shared money on). |
+| `rule ff on` | When the bot hosts: its rules. |
+| `status`, `rejoin`, `quit` | `quit` says goodbye; closing the window makes the game time out instead. |
+
+The bot writes a log in the mod's own format, so `tools\merge_logs.py` merges it with the game's log as if it came from a second player.
+
+It can't stand in for a second copy of the game, so the bot alone doesn't test these:
+
+- a second game drawing *your* stand-in;
+- two real games' worlds side by side;
+- routers and firewalls between two homes.
+
+## Layout
+
+| Path | What |
+|---|---|
+| `crates/coop-net` | The two-player link: protocol, handshake, keep-alive, time-outs. No game code, tested on its own (`cargo test -p coop-net`). |
+| `mods/gta6coop` | The mod: commands and menu (`lib.rs`), the partner's stand-in (`partner.rs`), what is sent and the host's world on the guest (`sync.rs`), the shared rules (`team.rs`), blips, name tags and the corner panel (`hud.rs`), game natives (`world.rs`, ported from SixM), the log (`debug.rs`), and running as a ViceHook plugin (`vicehook.rs`). |
+| `crates/coop-bot` | A fake second player for testing alone (see Testing alone). |
+| `tools/merge_logs.py` | Merges the two players' logs into one timeline. |
+| `vendor/larp-mod-api` | Larp's mod API, copied unchanged from SixM. `TESTED.md` lists the natives known to work. |
+
+## Tests
+
+```powershell
+cargo test -p coop-net -p coop-bot -p gta6coop
+```
+
+These cover:
+
+- the protocol
+- the link over loopback UDP: joining, codes, a third player, leaving, time-outs, reconnects, role changes, markers, round-trip and clock-offset measurement, and counting of lost, late, impossible and malformed packets
+- command and address parsing
+- the log's line format and UTC times
+- the stand-in's movement decisions
+- the link read once a frame with no thread (as under ViceHook), and the menu's typing fields and key names
+- the test bot: joining and following a host, lost updates, markers, being timed out when frozen, hosting and sending the clock, and its log
+
+Nothing here has been run inside the game yet: the natives it calls are ones SixM uses live, but the first real test is the game against `coop-bot`, then two players in the game.
