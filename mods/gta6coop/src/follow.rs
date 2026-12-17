@@ -28,6 +28,7 @@ use larp_mod_api::{Args, Guid, Mod, Result4};
 
 use crate::debug::dlog;
 use crate::feature::{Feature, Frame};
+use crate::missions::{self, Kind};
 
 /// Calls native `NAME` and counts the call, and any failure, in the log.
 macro_rules! nat {
@@ -377,9 +378,31 @@ pub struct Follow {
     want_filter: bool,
     host_started: u32,
     guest_started: u32,
+    /// Which scripts are missions (see `missions.rs`), learned from this
+    /// game's own listings, connected or not.
+    catalog: missions::Catalog,
+    /// When a cutscene or fade was last looked for while not connected.
+    scene_checked: Option<Instant>,
 }
 
+/// How often a cutscene or fade is looked for while not connected.
+const SCENE_CHECK_EVERY: Duration = Duration::from_millis(500);
+
 impl Follow {
+    /// Feeds this game's listing (and whether a cutscene or fade is on) to
+    /// the mission list, and writes it now and then.
+    fn learn(&mut self, m: &Mod, scene: bool, mine: Option<&[u32]>, now: Instant) {
+        if scene {
+            self.catalog.scene(now);
+        }
+        if let Some(mine) = mine {
+            let dir = m.data_dir();
+            self.catalog.load(&dir);
+            self.catalog.observe(mine, now);
+            self.catalog.save(&dir, now, false);
+        }
+    }
+
     fn host_step(&mut self, f: &Frame, mine: &[u32]) {
         self.round = self.round.wrapping_add(1);
         f.session.send_scripts(self.round, mine);
@@ -466,26 +489,33 @@ impl Follow {
             match n {
                 News::HostStarted(h) => {
                     self.host_started += 1;
+                    let (kind, label) = (self.catalog.kind(h), self.catalog.label(h));
                     dlog!(
                         Info,
                         "follow",
-                        "{name} started script {h:#010x}, which this game does not run (a mission?)"
+                        "{name} started script {label}, which this game does not run ({})",
+                        kind.word()
                     );
-                    m.notify(&format!("co-op: {name} started something you don't have running (script {h:#010x}): stay close / follow {name}'s save"), 8000);
+                    match kind {
+                        Kind::Ambient => {}
+                        Kind::Mission => m.notify(&format!("co-op: {name} started a mission ({label}): stay close / follow {name}'s save"), 8000),
+                        Kind::Unknown => m.notify(&format!("co-op: {name} started something you don't have running (script {label}): stay close / follow {name}'s save"), 8000),
+                    }
                 }
                 News::GuestStarted(h) => {
                     self.guest_started += 1;
+                    let (kind, label) = (self.catalog.kind(h), self.catalog.label(h));
                     dlog!(
                         Info,
                         "follow",
-                        "this game started script {h:#010x}, which {name}'s does not run (your own mission?)"
+                        "this game started script {label}, which {name}'s does not run ({})",
+                        kind.word()
                     );
-                    m.notify(
-                        &format!(
-                            "co-op: you started something {name} isn't running (script {h:#010x})"
-                        ),
-                        8000,
-                    );
+                    match kind {
+                        Kind::Ambient => {}
+                        Kind::Mission => m.notify(&format!("co-op: you started a mission {name} isn't in ({label})"), 8000),
+                        Kind::Unknown => m.notify(&format!("co-op: you started something {name} isn't running (script {label})"), 8000),
+                    }
                 }
             }
         }
@@ -531,7 +561,7 @@ impl Follow {
             )
         };
         format!(
-            "{}; host lists {}, this game {}; new host-only now {}, guest-only now {}; told host-started {}, guest-started {}; strict {mode}",
+            "{}; host lists {}, this game {}; new host-only now {}, guest-only now {}; told host-started {}, guest-started {}; strict {mode}; missions: {}",
             match &self.lister.off {
                 Some(why) => format!("listing off ({why})"),
                 None if self.lister.good == 0 => "listing not yet working".into(),
@@ -543,6 +573,7 @@ impl Follow {
             self.tracker.new_guest_only().len(),
             self.host_started,
             self.guest_started,
+            self.catalog.status(),
         )
     }
 
@@ -579,7 +610,9 @@ impl Feature for Follow {
         self.register(m);
         self.log_refusals();
         let now = Instant::now();
-        let mine = self.lister.list(m, now)?;
+        let mine = self.lister.list(m, now);
+        self.learn(m, f.local_scene, mine.as_deref(), now);
+        let mine = mine?;
         if f.hosting {
             self.host_step(f, &mine);
         } else {
@@ -588,8 +621,24 @@ impl Feature for Follow {
         None
     }
 
+    fn idle(&mut self, m: &Mod, _me: Option<Guid>) {
+        let now = Instant::now();
+        let scene = self
+            .scene_checked
+            .is_none_or(|t| now.saturating_duration_since(t) >= SCENE_CHECK_EVERY)
+            && {
+                self.scene_checked = Some(now);
+                crate::world::watching_scene(m)
+            };
+        let mine = self.lister.list(m, now);
+        self.learn(m, scene, mine.as_deref(), now);
+    }
+
     fn command(&mut self, words: &[&str]) -> Option<Result<String, String>> {
         let (first, rest) = words.split_first()?;
+        if first.eq_ignore_ascii_case("missions") {
+            return Some(missions::command(&mut self.catalog, rest));
+        }
         if !first.eq_ignore_ascii_case("follow") {
             return None;
         }
@@ -630,19 +679,22 @@ impl Feature for Follow {
         })
     }
 
-    fn reset(&mut self, _m: &Mod, _me: Option<Guid>) {
+    fn reset(&mut self, m: &Mod, _me: Option<Guid>) {
         strict().host = None;
-        let (lister, want_filter, host_started, guest_started) = (
+        self.catalog.save(&m.data_dir(), Instant::now(), true);
+        let (lister, want_filter, host_started, guest_started, catalog) = (
             std::mem::take(&mut self.lister),
             self.want_filter,
             self.host_started,
             self.guest_started,
+            std::mem::take(&mut self.catalog),
         );
         *self = Follow {
             lister,
             want_filter,
             host_started,
             guest_started,
+            catalog,
             ..Follow::default()
         };
     }

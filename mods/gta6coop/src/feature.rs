@@ -38,6 +38,9 @@ pub struct Frame<'a> {
     /// The partner's stand-in, and the copy of their car, when there are.
     pub stand_in: Option<Guid>,
     pub their_car: Option<Guid>,
+    /// The story's own ped of the partner's character while the partner steers
+    /// it, see companion.rs.
+    pub companion: Option<Guid>,
     /// This player is down (see `team.rs`).
     pub downed: bool,
     /// The rules in play (the host's).
@@ -99,11 +102,12 @@ pub struct Features {
     pub crowd: crate::crowd::Crowd,
     pub savesync: crate::savesync::SaveSync,
     pub follow: crate::follow::Follow,
+    pub companion: crate::companion::Companion,
     pub logshare: crate::logshare::LogShare,
 }
 
 impl Features {
-    pub fn all(&mut self) -> [&mut dyn Feature; 10] {
+    pub fn all(&mut self) -> [&mut dyn Feature; 11] {
         [
             &mut self.together,
             &mut self.spectate,
@@ -114,11 +118,12 @@ impl Features {
             &mut self.crowd,
             &mut self.savesync,
             &mut self.follow,
+            &mut self.companion,
             &mut self.logshare,
         ]
     }
 
-    pub fn all_ref(&self) -> [&dyn Feature; 10] {
+    pub fn all_ref(&self) -> [&dyn Feature; 11] {
         [
             &self.together,
             &self.spectate,
@@ -129,6 +134,7 @@ impl Features {
             &self.crowd,
             &self.savesync,
             &self.follow,
+            &self.companion,
             &self.logshare,
         ]
     }

@@ -49,10 +49,10 @@ const CAR_SNAP_S: f32 = 0.6;
 const CAR_PULL_MAX: f32 = 8.0;
 /// Their state is played this far ahead at most (s): an older one is not
 /// guessed further.
-const PREDICT_MAX_S: f32 = 0.5;
+pub const PREDICT_MAX_S: f32 = 0.5;
 /// A state is sampled up to this long before it is sent (half the 50 ms
 /// sampling gap).
-const SAMPLE_DELAY_S: f32 = 0.025;
+pub const SAMPLE_DELAY_S: f32 = 0.025;
 /// How far ahead (s) the stand-in aims along the player's velocity.
 const LEAD_S: f32 = 0.6;
 /// Above this horizontal speed the player counts as moving (m/s).
@@ -63,13 +63,13 @@ const ARRIVE_M: f32 = 0.6;
 const TURN_DEG: f32 = 25.0;
 /// The least time between two go-to orders, and the target move that
 /// warrants a new one sooner.
-const ORDER_EVERY: Duration = Duration::from_millis(250);
+pub const ORDER_EVERY: Duration = Duration::from_millis(250);
 const ORDER_MOVE_M: f32 = 1.5;
 /// Seat changes are tried at most this often.
 const SEAT_EVERY: Duration = Duration::from_secs(1);
 /// After a jump or climb, no go-to orders for this long: one given in the
 /// air cuts the jump short (SixM).
-const AIRBORNE: Duration = Duration::from_millis(1200);
+pub const AIRBORNE: Duration = Duration::from_millis(1200);
 /// How often a missing weapon is asked for again, and how many times.
 const EQUIP_EVERY: Duration = Duration::from_millis(300);
 const EQUIP_TRIES: u32 = 20;
@@ -179,7 +179,7 @@ pub fn foot_order(ped_at: Vector3, ped_heading: f32, s: &PlayerState) -> Order {
 /// Whether `order` is new enough, against the last one given `since` ago,
 /// to be given: the game's tasks restart when given again, and a ped given
 /// the same go-to every frame stutters.
-fn worth_giving(last: Option<(Duration, Order)>, order: Order) -> bool {
+pub fn worth_giving(last: Option<(Duration, Order)>, order: Order) -> bool {
     let moved = |a: Vector3, b: Vector3| world::flat_distance(a, b) > ORDER_MOVE_M || (a.z - b.z).abs() > ORDER_MOVE_M;
     match (last, order) {
         (_, Order::Hold) => false,
@@ -254,7 +254,7 @@ pub fn adopts_copy(copy: Option<Guid>, my_car: Option<Guid>, my_seat: Option<i8>
 
 /// The model to show for a player: theirs if this game has it, else the
 /// protagonist of their role.
-fn model_for(m: &Mod, s: &PlayerState, role: Option<Role>) -> u64 {
+pub fn model_for(m: &Mod, s: &PlayerState, role: Option<Role>) -> u64 {
     let fallback = match role {
         Some(Role::Lucia) => world::LUCIA,
         _ => world::JASON,
@@ -372,6 +372,9 @@ pub struct Partner {
     /// The link dropped: the stand-in and the copy wait, frozen, for them
     /// to be back.
     held: bool,
+    /// The story's own ped of their character stands for them now (see
+    /// `companion.rs`): the stand-in is hidden and given no orders.
+    pub stand_aside: bool,
     pub counts: Counts,
 }
 
@@ -401,6 +404,7 @@ impl Default for Partner {
             ride_car: None,
             claimed: None,
             held: false,
+            stand_aside: false,
             counts: Counts::default(),
         }
     }
@@ -451,13 +455,20 @@ impl Partner {
             return;
         }
         self.forget_vanished(m);
-        let hide = s.scene || local_scene;
+        let hide = s.scene || local_scene || self.stand_aside;
         if !self.ped_ready(m, me, s, role) {
             return;
         }
         let Slot::Have { guid: ped, .. } = self.ped else { return };
         self.set_hidden(m, ped, hide, s.scene, local_scene);
         if self.life(m, ped, s) {
+            return;
+        }
+        if self.stand_aside {
+            // Forget the last order: when it comes back, it is placed
+            // where they are (they are further than a snap away by then,
+            // or close enough to walk).
+            self.last_order = None;
             return;
         }
         self.friendly_fire(m, me, ped, rules, s);
@@ -884,6 +895,7 @@ impl Partner {
         self.hidden = hide;
         if hide {
             let why = match (their_scene, our_scene) {
+                _ if self.stand_aside => "the story's own ped of their character stands for them",
                 (true, true) => "you are both in a cutscene or fade",
                 (true, false) => "they are in a cutscene or fade",
                 _ => "you are in a cutscene or fade",

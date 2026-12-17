@@ -19,7 +19,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::ffi::{CStr, CString, c_char, c_void};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::Instant;
 
@@ -108,6 +108,28 @@ static IN_FIBER: AtomicBool = AtomicBool::new(false);
 static STARTED: AtomicBool = AtomicBool::new(false);
 static TICKS_RUN: AtomicU64 = AtomicU64::new(0);
 static CAPTURE: AtomicBool = AtomicBool::new(false);
+/// A pad was used last, not the keyboard: the phone app shows its buttons.
+static USING_PAD: AtomicBool = AtomicBool::new(false);
+/// Buttons (`larp_mod_api::pad`) the game's own menu controls say are held,
+/// read by the phone app for pads ViceHook does not see; added to the
+/// pad's at the next tick.
+static GAME_PAD: AtomicU32 = AtomicU32::new(0);
+/// What ViceHook's own pad read gave last: XInput's buttons, and whether
+/// a pad was there (bit 31).
+static VH_PAD: AtomicU32 = AtomicU32::new(0);
+
+/// The buttons the game's menu controls hold now, for the next tick.
+pub fn set_game_pad(buttons: u32) {
+    GAME_PAD.store(buttons, Ordering::Relaxed);
+}
+
+/// ViceHook's pad as read last: `None` without `getPadState`, else whether
+/// a pad is there and its XInput buttons.
+pub fn vicehook_pad() -> Option<(bool, u16)> {
+    vh()?.pad?;
+    let v = VH_PAD.load(Ordering::Relaxed);
+    Some((v & 1 << 31 != 0, (v & 0xFFFF) as u16))
+}
 static LOADED_AT: OnceLock<Instant> = OnceLock::new();
 
 const VH_BLOCK_KEYBOARD: u32 = 1;
@@ -391,6 +413,7 @@ fn begin_tick() {
     i.pressed = std::mem::replace(&mut i.went_down, [false; 256]);
     let mut p = VhPad::default();
     let connected = vh().and_then(|v| v.pad).is_some_and(|f| f(&mut p) != 0);
+    VH_PAD.store(u32::from(p.buttons) | if connected { 1 << 31 } else { 0 }, Ordering::Relaxed);
     let x = u32::from(p.buttons);
     // XInput's bits to larp's (`larp_mod_api::pad`).
     let map = [
@@ -409,7 +432,9 @@ fn begin_tick() {
         (0x0040, pad::LEFT_STICK),
         (0x0080, pad::RIGHT_STICK),
     ];
-    let buttons = map.iter().filter(|(xi, _)| x & xi != 0).fold(0, |b, (_, l)| b | l);
+    let game = GAME_PAD.load(Ordering::Relaxed);
+    let connected = connected || game != 0;
+    let buttons = map.iter().filter(|(xi, _)| x & xi != 0).fold(game, |b, (_, l)| b | l);
     let axis = |v: i16| (f32::from(v) / 32767.0).clamp(-1.0, 1.0);
     i.pad = RawPad {
         connected: u32::from(connected),
@@ -423,6 +448,11 @@ fn begin_tick() {
     };
     i.pad_pressed = buttons & !i.pad_before;
     i.pad_before = buttons;
+    if i.pad_pressed != 0 || i.pad.left_x.abs() > 0.6 || i.pad.left_y.abs() > 0.6 {
+        USING_PAD.store(true, Ordering::Relaxed);
+    } else if i.pressed.iter().any(|&k| k) {
+        USING_PAD.store(false, Ordering::Relaxed);
+    }
 }
 
 // ---- The table ------------------------------------------------------------
@@ -821,7 +851,7 @@ fn fit_text(text: &str, chars: usize) -> String {
 /// makes them: a title, items (a label at column 1, a value at the right
 /// edge), notes (one span at column 0: "more" lines, the status, the typed
 /// text), rules, and the key hints last.
-fn phone_app_layout(p: &OwnedPanel, rect: [f32; 4], aspect: f32, status: &str) -> Vec<Op> {
+fn phone_app_layout(p: &OwnedPanel, rect: [f32; 4], aspect: f32, status: &str, using_pad: bool) -> Vec<Op> {
     use app_colour::*;
     let [x, y, w, h] = rect;
     let aspect = if aspect.is_finite() && aspect > 0.1 { aspect } else { 16.0 / 9.0 };
@@ -877,7 +907,12 @@ fn phone_app_layout(p: &OwnedPanel, rect: [f32; 4], aspect: f32, status: &str) -
     let foot = down(0.055);
     let foot_top = y + h - foot;
     ops.push(Op::Line([x + pad, foot_top, x + w - pad, foot_top], 0.0012, RULE));
-    let keys = if typing { "Enter OK    Esc Cancel    Bksp Delete" } else { "Enter Select    Bksp Back    Left/Right Change" };
+    // Typing is the keyboard's alone; the rest goes by what was used last.
+    let keys = match (typing, using_pad) {
+        (true, _) => "Enter OK    Esc Cancel    Bksp Delete",
+        (false, true) => "A Select    B Back    D-pad Change",
+        (false, false) => "Enter Select    Bksp Back    Left/Right Change",
+    };
     ops.push(Op::Text(fit_text(keys, chars_in(w - 2.0 * pad, down(0.019))), x + w / 2.0, foot_top + down(0.018), down(0.019), DIM, 1, 3));
     let mut list_bottom = foot_top - down(0.01);
     if let Some(t) = &toast {
@@ -979,7 +1014,7 @@ fn phone_app_layout(p: &OwnedPanel, rect: [f32; 4], aspect: f32, status: &str) -
 /// fonts, shapes and pictures.
 fn draw_phone_app(s: &Shapes, p: &OwnedPanel, at: &InPhone) {
     let status = at.status.to_string_lossy();
-    for op in phone_app_layout(p, at.rect, at.aspect, &status) {
+    for op in phone_app_layout(p, at.rect, at.aspect, &status, USING_PAD.load(Ordering::Relaxed)) {
         match op {
             Op::Poly(pts, colour) => (s.poly)(pts.as_ptr(), (pts.len() / 2) as i32, colour),
             Op::Line([x1, y1, x2, y2], width, colour) => (s.line)(x1, y1, x2, y2, width, colour),
@@ -1124,7 +1159,7 @@ mod tests {
     #[test]
     fn the_phone_app_stays_on_the_glass_and_reads_like_one() {
         let rect = [0.670, 0.445, 0.130, 0.485];
-        let ops = phone_app_layout(&settings_page(), rect, 3440.0 / 1440.0, "Not in a session");
+        let ops = phone_app_layout(&settings_page(), rect, 3440.0 / 1440.0, "Not in a session", false);
         let inside = |x: f32, y: f32| x >= rect[0] - 1e-4 && x <= rect[0] + rect[2] + 1e-4 && y >= rect[1] - 1e-4 && y <= rect[1] + rect[3] + 1e-4;
         for op in &ops {
             match op {
@@ -1150,6 +1185,12 @@ mod tests {
             let lines: Vec<String> = ops.iter().map(|o| format!("{o:?}")).collect();
             std::fs::write(path, lines.join("\n")).unwrap();
         }
+    }
+
+    #[test]
+    fn with_a_pad_the_app_shows_its_buttons() {
+        let ops = phone_app_layout(&settings_page(), [0.670, 0.445, 0.130, 0.485], 16.0 / 9.0, "", true);
+        assert!(ops.iter().any(|o| matches!(o, Op::Text(t, ..) if t.starts_with("A Select"))));
     }
 
     #[test]

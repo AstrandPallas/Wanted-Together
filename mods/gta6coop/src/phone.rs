@@ -14,13 +14,20 @@
 //! the phone is put away. The game's input is held for a moment after, so
 //! the Backspace that left the menu does not also put the phone away.
 //!
+//! While the app is up, the phone behind it and the player are kept still:
+//! each tick the game's own control actions for the phone, its menus and
+//! play are switched off (`DISABLE_CONTROL_ACTION`, as VISE's menus do),
+//! for the keyboard and every pad the game reads. The menu reads the keys
+//! and the pad from ViceHook, under the game's controls, so it still works.
+//!
 //! Without VISE, or on a game build VISE has not checked, nothing here runs
 //! and the menu key opens the menu as before. Only under ViceHook: larp
 //! draws the menu itself and cannot place it on the phone.
 
 use std::ffi::{CStr, c_char, c_void};
 
-use larp_mod_api::Mod;
+use larp_mod_api::natives as n;
+use larp_mod_api::{Args, Mod, pad};
 use larp_mod_api::menu::Menu;
 
 use crate::debug::dlog;
@@ -225,6 +232,100 @@ const RETRY_TICKS: u64 = 150;
 /// Ticks the game's input stays held after the app is left (about 1/3 s).
 const HOLD_TICKS: u32 = 10;
 
+/// The game's name hash of a control action (`INPUT_...`): Jenkins'
+/// one-at-a-time hash of the name in lower case.
+pub const fn joaat(name: &str) -> u32 {
+    let b = name.as_bytes();
+    let mut h: u32 = 0;
+    let mut i = 0;
+    while i < b.len() {
+        h = h.wrapping_add(b[i].to_ascii_lowercase() as u32);
+        h = h.wrapping_add(h << 10);
+        h ^= h >> 6;
+        i += 1;
+    }
+    h = h.wrapping_add(h << 3);
+    h ^= h >> 11;
+    h.wrapping_add(h << 15)
+}
+
+/// The phone's own controls, switched off while the app is up. Logged the
+/// first time each is seen pressed then, to learn which the phone uses.
+const PHONE_CONTROLS: [&str; 12] = [
+    "INPUT_PHONE",
+    "INPUT_CELLPHONE_UP",
+    "INPUT_CELLPHONE_DOWN",
+    "INPUT_CELLPHONE_LEFT",
+    "INPUT_CELLPHONE_RIGHT",
+    "INPUT_CELLPHONE_SELECT",
+    "INPUT_CELLPHONE_CANCEL",
+    "INPUT_CELLPHONE_OPTION",
+    "INPUT_CELLPHONE_EXTRA_OPTION",
+    "INPUT_CELLPHONE_SCROLL_FORWARD",
+    "INPUT_CELLPHONE_SCROLL_BACKWARD",
+    "INPUT_CELLPHONE_CAMERA_FOCUS_LOCK",
+];
+
+/// The game's menu controls the menu reads a pad through, for pads that
+/// ViceHook does not see (it reads XInput and SDL pads; the game reads
+/// more): each button from three families (GAME_MENU_*, SCRIPT_PAD_*,
+/// FRONTEND_*), as VISE's menus read them on this build. Only the back
+/// controls the phone itself answers ([`PHONE_BACK`]) are switched off;
+/// back is then read through the script family.
+const MENU_CONTROLS: [(&str, u32, [&str; 3]); 6] = [
+    ("up", pad::UP, ["INPUT_GAME_MENU_UP", "INPUT_SCRIPT_PAD_UP", "INPUT_FRONTEND_UP"]),
+    ("down", pad::DOWN, ["INPUT_GAME_MENU_DOWN", "INPUT_SCRIPT_PAD_DOWN", "INPUT_FRONTEND_DOWN"]),
+    ("left", pad::LEFT, ["INPUT_GAME_MENU_LEFT", "INPUT_SCRIPT_PAD_LEFT", "INPUT_FRONTEND_LEFT"]),
+    ("right", pad::RIGHT, ["INPUT_GAME_MENU_RIGHT", "INPUT_SCRIPT_PAD_RIGHT", "INPUT_FRONTEND_RIGHT"]),
+    ("accept", pad::A, ["INPUT_GAME_MENU_ACCEPT", "INPUT_SCRIPT_RDOWN", "INPUT_FRONTEND_ACCEPT"]),
+    ("back", pad::B, ["INPUT_GAME_MENU_CANCEL", "INPUT_SCRIPT_RRIGHT", "INPUT_FRONTEND_CANCEL"]),
+];
+
+/// The phone's own back: B on a pad puts the phone away through these
+/// (seen in the log: `INPUT_GAME_MENU_CANCEL`, then the phone closed), so
+/// they are switched off while the app is up, and the app reads back
+/// through `INPUT_SCRIPT_RRIGHT`.
+const PHONE_BACK: [u32; 2] = [joaat("INPUT_GAME_MENU_CANCEL"), joaat("INPUT_FRONTEND_CANCEL")];
+
+const fn menu_hashes() -> [[u32; 3]; 6] {
+    let mut out = [[0; 3]; 6];
+    let mut i = 0;
+    while i < 6 {
+        let mut j = 0;
+        while j < 3 {
+            out[i][j] = joaat(MENU_CONTROLS[i].2[j]);
+            j += 1;
+        }
+        i += 1;
+    }
+    out
+}
+const MENU_HASHES: [[u32; 3]; 6] = menu_hashes();
+
+/// Play's controls, as VISE's menus switch them off on this build (its
+/// `ui_kit_game.luau`): moving, the camera's buttons, fighting, cars.
+const PLAY_CONTROLS: [u32; 39] = [
+    0x0F39_B3D4, 0x972F_8D1E, 0xE834_2FF2, 0x580C_4473, 0xF130_1666, 0xAC4B_D4F1, 0xD9D0_E1C0, 0x8FFC_75D6,
+    0xCEFD_9220, 0x07CE_1E61, 0xF84F_A74F, 0xB2F3_77E8, 0xE30C_D707, 0xDE79_4E3E, 0xDB09_6B85, 0x0605_2D11,
+    0x7DCA_9C75, 0xB73B_CA77, 0xF19B_E385, 0x9469_BE68, 0xCEE1_2B50, 0xD084_2EDF, 0xF78D_7337, 0x7F8D_09B8,
+    0x9959_A6F0, 0xF898_2F00, 0xF63A_17F9, 0x26A1_8F47, 0x09A9_2B8B, 0xF6BB_7378, 0x424B_D2D2, 0xFEFA_B9B4,
+    0x63A0_D258, 0x65D2_4C98, 0x22E0_F7E7, 0x9785_CE13, 0x889A_626F, 0x4D8F_B4C1, 0xFDA8_3190,
+];
+
+const fn phone_hashes() -> [u32; PHONE_CONTROLS.len()] {
+    let mut out = [0; PHONE_CONTROLS.len()];
+    let mut i = 0;
+    while i < out.len() {
+        out[i] = joaat(PHONE_CONTROLS[i]);
+        i += 1;
+    }
+    out
+}
+const PHONE_HASHES: [u32; PHONE_CONTROLS.len()] = phone_hashes();
+
+/// The natives the app calls, to check against the game at load.
+pub const NATIVES: &[(&str, u64)] = &[("DISABLE_CONTROL_ACTION", n::DISABLE_CONTROL_ACTION), ("IS_CONTROL_PRESSED", n::IS_CONTROL_PRESSED)];
+
 /// The co-op app on the phone, across ticks.
 #[derive(Default)]
 pub struct Phone {
@@ -237,6 +338,12 @@ pub struct Phone {
     /// The menu is up on the phone now.
     showing: bool,
     hold: u32,
+    /// The phone's controls seen pressed while the app was up (one bit each).
+    seen: u64,
+    /// The game's menu controls seen pressed (one bit each), for the log.
+    seen_menu: u32,
+    /// ViceHook's pad buttons logged already.
+    seen_pad: u16,
 }
 
 impl Phone {
@@ -297,11 +404,60 @@ impl Phone {
         if opened && !self.showing && !menu.is_open() {
             self.show(m, menu, custom, status);
         }
+        if menu.is_open() {
+            self.read_game_pad(m);
+        } else {
+            vicehook::set_game_pad(0);
+        }
+        if self.showing || self.hold > 0 {
+            self.keep_still(m);
+        }
         if self.hold > 0 {
             self.hold -= 1;
             if !menu.is_open() {
                 m.capture_input(self.hold > 0);
             }
+        }
+    }
+
+    /// Switches off the phone's controls and play's for this frame, so
+    /// that only the app answers the keys and the pad.
+    fn keep_still(&mut self, m: &Mod) {
+        for (i, &hash) in PHONE_HASHES.iter().enumerate() {
+            // Before it is switched off: whether the phone would have seen it.
+            if self.seen & (1 << i) == 0 && m.call(n::IS_CONTROL_PRESSED, &Args::new().int(0).uint(hash)).is_some_and(|r| r.bool()) {
+                self.seen |= 1 << i;
+                dlog!(Info, "phone", "held from the phone while the Co-op app is up: {} (0x{hash:08X})", PHONE_CONTROLS[i]);
+            }
+            m.call(n::DISABLE_CONTROL_ACTION, &Args::new().int(0).uint(hash).bool(false));
+        }
+        for &hash in PLAY_CONTROLS.iter().chain(&PHONE_BACK) {
+            m.call(n::DISABLE_CONTROL_ACTION, &Args::new().int(0).uint(hash).bool(false));
+        }
+    }
+
+    /// The pad as the game's menu controls see it, for the menu's next tick:
+    /// any pad the game reads works, not only those ViceHook sees.
+    fn read_game_pad(&mut self, m: &Mod) {
+        let mut buttons = 0;
+        for (i, (action, bit, names)) in MENU_CONTROLS.iter().enumerate() {
+            for (j, &hash) in MENU_HASHES[i].iter().enumerate() {
+                if m.call(n::IS_CONTROL_PRESSED, &Args::new().int(0).uint(hash)).is_some_and(|r| r.bool()) {
+                    buttons |= bit;
+                    let b = 1 << (i * 3 + j);
+                    if self.seen_menu & b == 0 {
+                        self.seen_menu |= b;
+                        dlog!(Info, "phone", "controller: the game's {} ({action}) fired; the menu takes it", names[j]);
+                    }
+                }
+            }
+        }
+        vicehook::set_game_pad(buttons);
+        if let Some((true, raw)) = vicehook::vicehook_pad()
+            && raw & !self.seen_pad != 0
+        {
+            self.seen_pad |= raw;
+            dlog!(Info, "phone", "controller: ViceHook's pad read gives buttons 0x{raw:04X}");
         }
     }
 
@@ -356,6 +512,12 @@ impl Phone {
             (None, None) => "VISE's (the window's shape is unknown)".to_string(),
         };
         dlog!(Info, "phone", "the Co-op app was opened: the menu is on the phone's screen at {rect:?} ({how})");
+        let pad_now = match vicehook::vicehook_pad() {
+            None => "ViceHook has no pad read (getPadState)".to_string(),
+            Some((false, _)) => "ViceHook sees no pad: the game's menu controls stand in".to_string(),
+            Some((true, raw)) => format!("ViceHook sees a pad (buttons 0x{raw:04X})"),
+        };
+        dlog!(Info, "phone", "controller: {pad_now}");
         *lock_shown() = Some(rect);
         vicehook::menu_in_phone(Some((rect, window_aspect().unwrap_or(SIXTEEN_NINE), status)));
         v.overlay(true);
@@ -528,6 +690,29 @@ mod tests {
         assert_eq!(parse_rect("1.5,0.4,0.1,0.5"), None);
         assert_eq!(parse_rect("a,b,c,d"), None);
         assert_eq!(clamp_rect([990, -5, 200, 5]), [800, 0, 200, 20]);
+    }
+
+    #[test]
+    fn control_names_hash_as_the_game_does() {
+        // As VISE's ui_kit_game.luau has them for this build.
+        assert_eq!(joaat("INPUT_PHONE"), 0x4CF8_71D0);
+        assert_eq!(joaat("INPUT_JUMP"), 0xD9D0_E1C0);
+        assert_eq!(joaat("INPUT_FRONTEND_ACCEPT"), 0xC7B5_340A);
+        assert_eq!(joaat("INPUT_GAME_MENU_UP"), 0x911C_B09E);
+        assert_eq!(joaat("INPUT_SCRIPT_PAD_DOWN"), 0xB1DA_5574);
+        assert!(PHONE_CONTROLS.len() <= 64, "one bit each in `seen`");
+        // VISE's ui_kit_game.luau READ table for this build, in the same order.
+        assert_eq!(
+            MENU_HASHES,
+            [
+                [0x911C_B09E, 0x0DC1_5ADD, 0x6319_DB71],
+                [0x4403_F97F, 0xB1DA_5574, 0x05CA_7C52],
+                [0xAD7F_CC5B, 0x1AF8_1D9E, 0xA65E_BAB4],
+                [0x65F9_EC5B, 0x82A9_B758, 0xDEB3_4313],
+                [0x43DB_F61F, 0x3793_3367, 0xC7B5_340A],
+                [0x3085_88E6, 0x22A3_B800, 0x156F_7119],
+            ]
+        );
     }
 
     #[test]

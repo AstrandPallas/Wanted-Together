@@ -408,7 +408,7 @@ impl Lister {
 }
 
 /// The peds the game lists near `ped` (`GET_PED_NEARBY_PEDS`, tested).
-fn peds_near(m: &Mod, ped: Guid) -> Result<Vec<Guid>, String> {
+pub(crate) fn peds_near(m: &Mod, ped: Guid) -> Result<Vec<Guid>, String> {
     let mut out: u64 = 0;
     if nat!(
         m,
@@ -484,7 +484,7 @@ impl Reaper {
 }
 
 /// `IS_ENTITY_A_MISSION_ENTITY`; `None` when the call did not run.
-fn mission_entity(m: &Mod, e: Guid) -> Option<bool> {
+pub(crate) fn mission_entity(m: &Mod, e: Guid) -> Option<bool> {
     nat!(m, IS_ENTITY_A_MISSION_ENTITY, &Args::new().guid(e)).map(|r| r.bool())
 }
 
@@ -988,7 +988,9 @@ impl Crowd {
         self.host.last = Some(now);
         let Some(me) = f.me else { return };
         let my_car = world::vehicle_of(m, me);
-        let skip: Vec<Guid> = [Some(me), f.stand_in, f.their_car, my_car]
+        // The story's own copy of the guest's character, while the guest
+        // steers it (see `companion.rs`): the guest is that ped.
+        let skip: Vec<Guid> = [Some(me), f.stand_in, f.their_car, my_car, f.companion]
             .into_iter()
             .flatten()
             .collect();

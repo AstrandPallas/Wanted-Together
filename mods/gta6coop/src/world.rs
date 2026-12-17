@@ -314,6 +314,13 @@ pub fn exists(m: &Mod, entity: Guid) -> bool {
 
 /// Keeps `ped` to its tasks: no reactions to shots, threats or bumps, ours
 /// to delete.
+/// Whether `ped` ignores what goes on around it (gunfire, threats) and
+/// only does what it is told. Undone with `false`, unlike
+/// [`make_obedient`].
+pub fn block_events(m: &Mod, ped: Guid, on: bool) {
+    nat!(m, SET_BLOCKING_OF_NON_TEMPORARY_EVENTS, &Args::new().guid(ped).bool(on));
+}
+
 pub fn make_obedient(m: &Mod, ped: Guid) {
     nat!(m, SET_ENTITY_AS_MISSION_ENTITY, &Args::new().guid(ped).bool(true).bool(true));
     nat!(m, SET_BLOCKING_OF_NON_TEMPORARY_EVENTS, &Args::new().guid(ped).bool(true));

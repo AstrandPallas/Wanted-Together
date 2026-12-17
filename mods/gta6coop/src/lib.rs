@@ -14,6 +14,7 @@
 //! F8 (or `mod coop mark <note>`) marks a moment in both players' logs, and
 //! `mod coop dump` writes everything the mod knows into it.
 
+mod companion;
 mod crowd;
 mod debug;
 mod feature;
@@ -22,6 +23,7 @@ mod follow;
 mod hud;
 mod partner;
 mod logshare;
+mod missions;
 mod phone;
 mod savesync;
 mod selftest;
@@ -853,7 +855,7 @@ fn version() -> String {
 /// the features.
 const BUILT_IN: &[&str] = &["fieldtest", "field-test", "punch", "set", "status", "host", "join", "leave", "role", "name", "code", "sync", "rule", "hud", "reset", "unstick", "selftest", "self-test", "test", "tp", "mark", "dump", "log"];
 
-const USAGE: &str = "mod coop [status | set <setting> <value> | punch host <friend ip> | punch join <host ip> | bring | accept | decline | catchup | ping | say <n> | give health|ammo|weapon | wheel | switch | spectate on|off | host [port] [code] | join <address[:port]> [code] | leave | role jason|lucia|auto | name <name> | code <code>|none | sync on|off | rule ff|wanted|revive|money on|off | hud on|off | reset | selftest | fieldtest [stop | learn car|police] | tp | mark [note] | dump | log [level <error|warn|info|debug|trace> | tail [lines] | new | send [last|current]]]";
+const USAGE: &str = "mod coop [status | set <setting> <value> | punch host <friend ip> | punch join <host ip> | bring | accept | decline | catchup | ping | say <n> | give health|ammo|weapon | wheel | switch | spectate on|off | host [port] [code] | join <address[:port]> [code] | leave | role jason|lucia|auto | name <name> | code <code>|none | sync on|off | rule ff|wanted|revive|money on|off | hud on|off | reset | selftest | fieldtest [stop | learn car|police] | missions [status|now|list|tag <hex> mission|ambient|unknown [name]] | companion [status|off|watch|drive|probe] | tp | mark [note] | dump | log [level <error|warn|info|debug|trace> | tail [lines] | new | send [last|current]]]";
 
 fn parse_command(args: &str) -> Result<Action, String> {
     let words: Vec<&str> = args.split_whitespace().collect();
@@ -1424,6 +1426,7 @@ fn done_is_private(f: Field) -> bool {
 fn check_natives(m: &Mod, c: &Coop) {
     let mut all: Vec<(&str, u64)> = world::NATIVES.to_vec();
     all.extend_from_slice(sync::NATIVES);
+    all.extend_from_slice(phone::NATIVES);
     for f in c.features.all_ref() {
         all.extend_from_slice(f.natives());
     }
@@ -1516,6 +1519,8 @@ fn frame(m: &Mod, c: &mut Coop) {
         for f in c.features.all() {
             f.idle(m, me);
         }
+        // The companion let go in its idle: the stand-in may show again.
+        c.partner.stand_aside = false;
         snapshot(m, c, None);
         return;
     };
@@ -1635,6 +1640,8 @@ fn frame(m: &Mod, c: &mut Coop) {
         for f in c.features.all() {
             f.idle(m, me);
         }
+        // The companion let go in its idle: the stand-in may show again.
+        c.partner.stand_aside = false;
         snapshot(m, c, None);
         return;
     }
@@ -1694,6 +1701,7 @@ fn frame(m: &Mod, c: &mut Coop) {
 
     if let Some(p) = partner {
         c.partner.set_round_trip(session.stats().rtt_avg_ms);
+        c.partner.stand_aside = c.features.companion.taken_ped().is_some();
         c.partner.step(m, me, p.state.as_ref(), p.state_age, p.role, local_scene, rules);
         for (amount, weapon) in c.partner.hits.drain(..) {
             let sent = session.send_hit(amount, weapon);
@@ -1715,6 +1723,7 @@ fn frame(m: &Mod, c: &mut Coop) {
         key: &key,
     };
     let mut prompt = c.team.step(m, session, &ctx);
+    let companion = c.features.companion.taken_ped();
     if let Some(p) = partner {
         let f = feature::Frame {
             me,
@@ -1726,6 +1735,7 @@ fn frame(m: &Mod, c: &mut Coop) {
             local_scene,
             stand_in: c.partner.ped(),
             their_car: c.partner.car(),
+            companion,
             downed: c.team.downed(),
             rules,
             // The team's revive or ride prompt, when shown, has the key.
@@ -1798,6 +1808,9 @@ fn frame(m: &Mod, c: &mut Coop) {
             stats.clock_offset_rtt_ms.unwrap_or(0.0),
             stats.session_id.unwrap_or(0)
         );
+    }
+    for note in std::mem::take(&mut c.features.companion.marks) {
+        mark(m, c, &note);
     }
     snapshot(m, c, partner);
 }
