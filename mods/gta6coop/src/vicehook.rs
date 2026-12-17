@@ -81,6 +81,19 @@ struct Vh {
     game_version: extern "C" fn() -> u32,
     /// Newer than ViceHook 0.3.2.
     pad: Option<extern "C" fn(*mut VhPad) -> i32>,
+    /// Fonts, shapes and pictures (VISE's ViceHook and other newer ones),
+    /// for drawing the menu as a phone app.
+    shapes: Option<Shapes>,
+}
+
+/// The overlay extensions in ViceHook's `main.h`.
+struct Shapes {
+    text_font: extern "C" fn(*const c_char, f32, f32, f32, u32, i32, i32),
+    poly: extern "C" fn(*const f32, i32, u32),
+    line: extern "C" fn(f32, f32, f32, f32, f32, u32),
+    /// Premultiplied BGRA (0xAARRGGBB), row-major.
+    texture_from_pixels: Option<extern "C" fn(*const u32, i32, i32) -> i32>,
+    image: extern "C" fn(i32, f32, f32, f32, f32, f32),
 }
 
 // SAFETY: plain function pointers into ViceHook.dll, which outlives us.
@@ -208,7 +221,27 @@ fn resolve(module: Module) -> Option<Vh> {
         game_version: f!(c"getGameVersion"),
         // SAFETY: as above.
         pad: get(module, c"getPadState").map(|p| unsafe { std::mem::transmute::<*mut c_void, extern "C" fn(*mut VhPad) -> i32>(p) }),
+        shapes: shapes(module),
     })
+}
+
+#[allow(clippy::missing_transmute_annotations)]
+fn shapes(module: Module) -> Option<Shapes> {
+    let get = |name: &CStr| {
+        // SAFETY: a loaded module and a NUL-ended name.
+        let p = unsafe { GetProcAddress(module, name.as_ptr()) };
+        (!p.is_null()).then_some(p)
+    };
+    // SAFETY: each export has the signature ViceHook's `main.h` gives it.
+    unsafe {
+        Some(Shapes {
+            text_font: std::mem::transmute(get(c"drawTextFont")?),
+            poly: std::mem::transmute(get(c"drawPoly")?),
+            line: std::mem::transmute(get(c"drawLine")?),
+            texture_from_pixels: get(c"createTextureFromPixels").map(|p| std::mem::transmute(p)),
+            image: std::mem::transmute(get(c"drawImage")?),
+        })
+    }
 }
 
 /// Hot reload (Insert) or the plugin being dropped: the mod's unload
@@ -643,39 +676,372 @@ pub fn label(text: &str, x: f32, y: f32, scale: f32, rgba: u32) -> bool {
     true
 }
 
+/// Where the menu surface is drawn instead of the left side: the phone's
+/// screen (x, y, w, h as fractions of the window) and the words for its
+/// status bar. See `phone.rs`.
+static IN_PHONE: Mutex<Option<InPhone>> = Mutex::new(None);
+
+/// Where and how the menu is drawn as a phone app.
+struct InPhone {
+    /// The phone's screen: x, y, w, h as fractions of the window.
+    rect: [f32; 4],
+    /// The window's width over its height (for round corners and a square icon).
+    aspect: f32,
+    status: CString,
+}
+
+/// Draws the menu surface on the phone's screen (`Some`: the screen, the
+/// window's width over its height, the status bar's words), or back on the
+/// left side (`None`).
+pub fn menu_in_phone(at: Option<([f32; 4], f32, &str)>) {
+    *lock(&IN_PHONE) = at.map(|(rect, aspect, status)| InPhone { rect, aspect, status: cstring(status) });
+}
+
+/// The app's icon for the header, as ViceHook's texture (0: not made yet,
+/// -1: could not be).
+static ICON_TEXTURE: Mutex<i32> = Mutex::new(0);
+
+/// The panel's size at scale 1, as fractions of the window.
+fn panel_size(p: &OwnedPanel) -> (f32, f32) {
+    let width = f32::from(p.columns) * COLUMN_W;
+    let height: f32 = p.rows.iter().map(|r| row_height(r.band)).sum::<f32>() + 0.008;
+    (width, height)
+}
+
+/// The scale that fits a panel of `size` into `room` (both width, height),
+/// never above 1.
+fn fit_scale(size: (f32, f32), room: (f32, f32)) -> f32 {
+    if size.0 <= 0.0 || size.1 <= 0.0 || room.0 <= 0.0 || room.1 <= 0.0 {
+        return 1.0;
+    }
+    (room.0 / size.0).min(room.1 / size.1).min(1.0)
+}
+
+/// One panel with its top left at (`x0`, `y0`), `scale` times its usual size.
+fn draw_panel(vh: &Vh, p: &OwnedPanel, x0: f32, y0: f32, scale: f32) {
+    let column = COLUMN_W * scale;
+    let (width, height) = panel_size(p);
+    let width = width * scale;
+    (vh.draw_rect)(x0, y0, width, height * scale, 0x0E12_17D8);
+    let mut y = y0 + 0.004 * scale;
+    for r in &p.rows {
+        let h = row_height(r.band) * scale;
+        match r.band {
+            1 => (vh.draw_rect)(x0, y, width, h, 0x2B5C_9AF0),
+            2 => (vh.draw_rect)(x0, y, width, h, 0x3E78_B8C0),
+            3 => (vh.draw_rect)(x0 + column, y + h / 2.0, width - 2.0 * column, 0.0015, 0xFFFF_FF40),
+            5 => {
+                let fill = f32::from(r.value) / 65535.0;
+                (vh.draw_rect)(x0 + column, y + h * 0.35, (width - 2.0 * column) * fill, h * 0.3, rgba(r.rgb, 0xE0));
+            }
+            _ => {}
+        }
+        let size = if r.band == 4 { TEXT_H * 1.8 } else { TEXT_H } * scale;
+        for s in &r.spans {
+            // A span ending at the right edge (a menu value) is drawn
+            // right-aligned there.
+            let right = s.column > 1 && usize::from(s.column) + s.chars + 1 >= usize::from(p.columns);
+            let (x, align) = if right { (x0 + width - column, 2) } else { (x0 + f32::from(s.column) * column, 0) };
+            (vh.draw_text)(s.text.as_ptr(), x, y + (h - size) / 2.0, size, tone_colour(s.tone, s.rgb), align);
+        }
+        y += h;
+    }
+}
+
+/// The menu surface as an app on the phone: the phone's screen covered, a
+/// status bar along its top, and the panel under it, made smaller to fit.
+fn draw_in_phone(vh: &Vh, p: &OwnedPanel, rect: [f32; 4], status: &CStr) {
+    let [x, y, w, h] = rect;
+    (vh.draw_rect)(x, y, w, h, 0x080A_0EFF);
+    let bar = h * 0.055;
+    (vh.draw_rect)(x, y, w, bar, 0x1C3F_6CFF);
+    let text = TEXT_H * 0.8;
+    let pad = w * 0.04;
+    (vh.draw_text)(c"Co-op".as_ptr(), x + pad, y + (bar - text) / 2.0, text, 0xFFFF_FFFF, 0);
+    (vh.draw_text)(status.as_ptr(), x + w - pad, y + (bar - text) / 2.0, text, 0xC8DC_F0FF, 2);
+    let room = (w - 2.0 * pad, h - bar - 2.0 * pad);
+    let scale = fit_scale(panel_size(p), room);
+    draw_panel(vh, p, x + pad, y + bar + pad, scale);
+}
+
+// ---- The menu as a phone app ------------------------------------------------
+
+/// Colours of the app, after its icon (0xRRGGBBAA).
+mod app_colour {
+    pub const GLASS: u32 = 0x110D_24FF;
+    pub const RULE: u32 = 0xFFFF_FF1C;
+    pub const PICK: u32 = 0xD842_9BFF;
+    pub const TEXT: u32 = 0xF4F2_FFFF;
+    pub const DIM: u32 = 0x8C88_AAFF;
+    pub const VALUE: u32 = 0x5FE3_F0FF;
+    pub const FIELD: u32 = 0x2A23_50FF;
+    pub const TOAST: u32 = 0x2E26_5AF0;
+}
+
+/// One thing to draw. Lengths are fractions of the window.
+#[derive(Debug, Clone, PartialEq)]
+enum Op {
+    Poly(Vec<f32>, u32),
+    /// x1, y1, x2, y2, width (of the window's height), colour.
+    Line([f32; 4], f32, u32),
+    /// Text, x, y (top), size, colour, align (0 left, 1 centre, 2 right), font.
+    Text(String, f32, f32, f32, u32, i32, i32),
+    /// The app's icon: x, y, w, h.
+    Icon([f32; 4]),
+}
+
+/// A rectangle with round corners of `r` (a fraction of the window's
+/// height) as a polygon, on a window `aspect` wide to 1 high.
+fn round_rect(x: f32, y: f32, w: f32, h: f32, r: f32, aspect: f32) -> Vec<f32> {
+    let ry = r.min(h / 2.0);
+    let rx = (r / aspect).min(w / 2.0);
+    let mut pts = Vec::with_capacity(56);
+    // Corners clockwise from the top right, 7 points each.
+    for (cx, cy, from) in [(x + w - rx, y + ry, -90.0f32), (x + w - rx, y + h - ry, 0.0), (x + rx, y + h - ry, 90.0), (x + rx, y + ry, 180.0)] {
+        for i in 0..7 {
+            let t = (from + 15.0 * i as f32).to_radians();
+            pts.push(cx + rx * t.cos());
+            pts.push(cy + ry * t.sin());
+        }
+    }
+    pts
+}
+
+/// `text` cut to `chars` characters, with an ellipsis when cut.
+fn fit_text(text: &str, chars: usize) -> String {
+    if text.chars().count() <= chars {
+        return text.to_string();
+    }
+    let keep = chars.saturating_sub(1);
+    format!("{}…", text.chars().take(keep).collect::<String>().trim_end())
+}
+
+/// What the app draws for the menu panel `p` on the phone's screen `rect`
+/// of a window `aspect` wide to 1 high. The panel's rows come as the menu
+/// makes them: a title, items (a label at column 1, a value at the right
+/// edge), notes (one span at column 0: "more" lines, the status, the typed
+/// text), rules, and the key hints last.
+fn phone_app_layout(p: &OwnedPanel, rect: [f32; 4], aspect: f32, status: &str) -> Vec<Op> {
+    use app_colour::*;
+    let [x, y, w, h] = rect;
+    let aspect = if aspect.is_finite() && aspect > 0.1 { aspect } else { 16.0 / 9.0 };
+    // A length of `v` phone heights, across and down.
+    let across = |v: f32| v * h / aspect;
+    let down = |v: f32| v * h;
+    let mut ops = Vec::new();
+    let text_of = |s: &OwnedSpan| s.text.to_string_lossy().into_owned();
+    // Average width of a character `size` high, across.
+    let chars_in = |room: f32, size: f32| ((room / (size * 0.52 / aspect)).floor() as usize).max(4);
+
+    let rows = &p.rows;
+    let title = rows.iter().find(|r| r.band == 1).and_then(|r| r.spans.first()).map(text_of).unwrap_or_default();
+    let hint = rows.last().filter(|r| r.band == 0 && r.spans.len() == 1 && r.spans[0].column == 0).map(|r| text_of(&r.spans[0]));
+    let typing = hint.as_deref().is_some_and(|t| t.contains("Esc"));
+    let body_end = if hint.is_some() { rows.len() - 1 } else { rows.len() };
+    // The rows between the title and the hints, without the rule before the hints.
+    let mut body: Vec<&OwnedRow> = rows[..body_end].iter().filter(|r| r.band != 1).collect();
+    while body.last().is_some_and(|r| r.band == 3) {
+        body.pop();
+    }
+    // A note after the last rule is the menu's status line: a toast.
+    let is_note = |r: &OwnedRow| r.band == 0 && r.spans.len() == 1 && r.spans[0].column == 0;
+    let toast = match body.as_slice() {
+        [.., rule, last] if rule.band == 3 && is_note(last) && !typing => {
+            let t = text_of(&last.spans[0]).trim().to_string();
+            body.truncate(body.len() - 2);
+            Some(t)
+        }
+        _ => None,
+    };
+
+    // The glass.
+    let r = 0.045;
+    ops.push(Op::Poly(round_rect(x, y, w, h, down(r), aspect), GLASS));
+    let pad = across(0.05);
+    // Status bar.
+    let bar = down(0.05);
+    ops.push(Op::Text(fit_text(status, chars_in(w - 2.0 * pad, down(0.019))), x + pad, y + down(0.017), down(0.019), DIM, 0, 3));
+    // Header: the icon, the app's name, the page.
+    let head_top = y + bar;
+    let icon = down(0.072);
+    ops.push(Op::Icon([x + pad, head_top + down(0.012), across(0.072), icon]));
+    let name_x = x + pad + across(0.072) + across(0.03);
+    ops.push(Op::Text("Co-op".into(), name_x, head_top + down(0.008), down(0.040), TEXT, 0, 2));
+    let page = title.rsplit(" > ").next().unwrap_or("").trim();
+    let page = if title.contains(" > ") { page } else { "Home" };
+    ops.push(Op::Text(fit_text(page, chars_in(x + w - pad - name_x, down(0.024))), name_x, head_top + down(0.054), down(0.024), DIM, 0, 3));
+    let head_end = head_top + down(0.10);
+    ops.push(Op::Line([x + pad, head_end, x + w - pad, head_end], 0.0012, RULE));
+
+    // Footer and toast.
+    let foot = down(0.055);
+    let foot_top = y + h - foot;
+    ops.push(Op::Line([x + pad, foot_top, x + w - pad, foot_top], 0.0012, RULE));
+    let keys = if typing { "Enter OK    Esc Cancel    Bksp Delete" } else { "Enter Select    Bksp Back    Left/Right Change" };
+    ops.push(Op::Text(fit_text(keys, chars_in(w - 2.0 * pad, down(0.019))), x + w / 2.0, foot_top + down(0.018), down(0.019), DIM, 1, 3));
+    let mut list_bottom = foot_top - down(0.01);
+    if let Some(t) = &toast {
+        let th = down(0.05);
+        let ty = list_bottom - th;
+        ops.push(Op::Poly(round_rect(x + pad, ty, w - 2.0 * pad, th, down(0.02), aspect), TOAST));
+        ops.push(Op::Text(fit_text(t, chars_in(w - 4.0 * pad, down(0.021))), x + w / 2.0, ty + down(0.014), down(0.021), TEXT, 1, 0));
+        list_bottom = ty - down(0.01);
+    }
+
+    // The list, made smaller if it would not fit.
+    let tall = |r: &OwnedRow| match r.band {
+        3 => 0.018,
+        4 => 0.08,
+        5 => 0.04,
+        _ if is_note(r) && typing => 0.075,
+        _ if is_note(r) => 0.038,
+        _ => 0.064,
+    };
+    let list_top = head_end + down(0.012);
+    let need: f32 = body.iter().map(|r| down(tall(r))).sum();
+    let room = (list_bottom - list_top).max(0.0);
+    let k = if need > room && need > 0.0 { (room / need).max(0.5) } else { 1.0 };
+    let mut at = list_top;
+    let mut last_item = false;
+    for row in body {
+        let rh = down(tall(row)) * k;
+        if at + rh > list_bottom + 0.0005 {
+            break;
+        }
+        let selected = row.band == 2;
+        match row.band {
+            3 => {
+                ops.push(Op::Line([x + pad, at + rh / 2.0, x + w - pad, at + rh / 2.0], 0.0015, RULE));
+                last_item = false;
+            }
+            5 => {
+                let fill = f32::from(row.value) / 65535.0;
+                ops.push(Op::Poly(round_rect(x + pad, at + rh * 0.35, w - 2.0 * pad, rh * 0.3, rh * 0.15, aspect), FIELD));
+                if fill > 0.0 {
+                    ops.push(Op::Poly(round_rect(x + pad, at + rh * 0.35, (w - 2.0 * pad) * fill, rh * 0.3, rh * 0.15, aspect), rgba(row.rgb, 0xFF)));
+                }
+            }
+            _ if is_note(row) && typing => {
+                ops.push(Op::Poly(round_rect(x + pad, at + rh * 0.12, w - 2.0 * pad, rh * 0.76, down(0.02), aspect), FIELD));
+                let size = down(0.028) * k;
+                let t = text_of(&row.spans[0]).trim().to_string();
+                ops.push(Op::Text(fit_text(&t, chars_in(w - 4.0 * pad, size)), x + 2.0 * pad, at + (rh - size) / 2.0, size, TEXT, 0, 0));
+            }
+            _ if is_note(row) => {
+                let size = down(0.019) * k;
+                let t = text_of(&row.spans[0]).trim().to_string();
+                // The menu's "^ 3 more" and "v 3 more".
+                let t = match t.split_once(' ') {
+                    Some(("^", n)) => format!("{} above", n.trim()),
+                    Some(("v", n)) => format!("{} below", n.trim()),
+                    _ => t,
+                };
+                ops.push(Op::Text(fit_text(&t, chars_in(w - 2.0 * pad, size)), x + w / 2.0, at + (rh - size) / 2.0, size, DIM, 1, 3));
+                last_item = false;
+            }
+            _ => {
+                if last_item && !selected {
+                    ops.push(Op::Line([x + pad, at, x + w - pad, at], 0.0010, RULE));
+                }
+                if selected {
+                    ops.push(Op::Poly(round_rect(x + across(0.025), at + rh * 0.08, w - 2.0 * across(0.025), rh * 0.84, down(0.022), aspect), PICK));
+                }
+                let size = if row.band == 4 { down(0.036) } else { down(0.026) } * k;
+                let ty = at + (rh - size) / 2.0;
+                let mut label = String::new();
+                let mut value = None;
+                for s in &row.spans {
+                    let right = s.column > 1 && usize::from(s.column) + s.chars + 1 >= usize::from(p.columns);
+                    if right {
+                        value = Some((text_of(s), s.tone, s.rgb));
+                    } else {
+                        label.push_str(text_of(s).trim());
+                    }
+                }
+                let room = w - 2.0 * pad;
+                let value_chars = value.as_ref().map_or(0, |(v, _, _)| v.chars().count().min(14));
+                let label_chars = chars_in(room, size).saturating_sub(value_chars + 2).max(6);
+                let label_colour = if selected { TEXT } else if row.spans.first().is_some_and(|s| s.tone == 2) { DIM } else { TEXT };
+                ops.push(Op::Text(fit_text(&label, label_chars), x + pad, ty, size, label_colour, 0, 0));
+                if let Some((v, tone, rgb)) = value {
+                    let colour = if selected { TEXT } else if tone == 3 || tone == 0 { VALUE } else { tone_colour(tone, rgb) };
+                    ops.push(Op::Text(fit_text(&v, 14), x + w - pad, ty, size, colour, 2, 0));
+                }
+                last_item = !selected;
+            }
+        }
+        at += rh;
+    }
+    ops
+}
+
+/// Draws the menu as an app on the phone's screen, with ViceHook's
+/// fonts, shapes and pictures.
+fn draw_phone_app(s: &Shapes, p: &OwnedPanel, at: &InPhone) {
+    let status = at.status.to_string_lossy();
+    for op in phone_app_layout(p, at.rect, at.aspect, &status) {
+        match op {
+            Op::Poly(pts, colour) => (s.poly)(pts.as_ptr(), (pts.len() / 2) as i32, colour),
+            Op::Line([x1, y1, x2, y2], width, colour) => (s.line)(x1, y1, x2, y2, width, colour),
+            Op::Text(text, x, y, size, colour, align, font) => {
+                let text = cstring(&text);
+                (s.text_font)(text.as_ptr(), x, y, size, colour, align, font);
+            }
+            Op::Icon([x, y, w, h]) => {
+                let texture = icon_texture(s);
+                if texture > 0 {
+                    (s.image)(texture, x, y, w, h, 1.0);
+                }
+            }
+        }
+    }
+}
+
+/// The app's icon as a ViceHook texture, made once.
+fn icon_texture(s: &Shapes) -> i32 {
+    let mut t = lock(&ICON_TEXTURE);
+    if *t == 0 {
+        *t = -1;
+        if let Some(make) = s.texture_from_pixels {
+            let (size, rgba) = crate::phone::icon_pixels();
+            let pixels = premultiplied_bgra(rgba);
+            let id = make(pixels.as_ptr(), size as i32, size as i32);
+            if id > 0 {
+                *t = id;
+            }
+        }
+    }
+    *t
+}
+
+/// RGBA bytes to premultiplied 0xAARRGGBB words.
+fn premultiplied_bgra(rgba: &[u8]) -> Vec<u32> {
+    rgba.as_chunks::<4>()
+        .0
+        .iter()
+        .map(|c| {
+            let a = u32::from(c[3]);
+            let pm = |v: u8| (u32::from(v) * a + 127) / 255;
+            a << 24 | pm(c[0]) << 16 | pm(c[1]) << 8 | pm(c[2])
+        })
+        .collect()
+}
+
 fn draw_panels(vh: &Vh) {
     for (text, x, y, scale, colour) in lock(&LABELS).drain(..) {
         (vh.draw_text)(text.as_ptr(), x, y, TEXT_H * scale, colour, 1);
     }
+    let phone = lock(&IN_PHONE);
     let panels = lock(&PANELS);
     for (surface, panel) in panels.iter().enumerate() {
         let Some(p) = panel else { continue };
-        let width = f32::from(p.columns) * COLUMN_W;
-        let (x0, y0) = if surface == 0 { (0.015, 0.12) } else { (0.985 - width, 0.03) };
-        let height: f32 = p.rows.iter().map(|r| row_height(r.band)).sum::<f32>() + 0.008;
-        (vh.draw_rect)(x0, y0, width, height, 0x0E12_17D8);
-        let mut y = y0 + 0.004;
-        for r in &p.rows {
-            let h = row_height(r.band);
-            match r.band {
-                1 => (vh.draw_rect)(x0, y, width, h, 0x2B5C_9AF0),
-                2 => (vh.draw_rect)(x0, y, width, h, 0x3E78_B8C0),
-                3 => (vh.draw_rect)(x0 + COLUMN_W, y + h / 2.0, width - 2.0 * COLUMN_W, 0.0015, 0xFFFF_FF40),
-                5 => {
-                    let fill = f32::from(r.value) / 65535.0;
-                    (vh.draw_rect)(x0 + COLUMN_W, y + h * 0.35, (width - 2.0 * COLUMN_W) * fill, h * 0.3, rgba(r.rgb, 0xE0));
-                }
-                _ => {}
-            }
-            let size = if r.band == 4 { TEXT_H * 1.8 } else { TEXT_H };
-            for s in &r.spans {
-                // A span ending at the right edge (a menu value) is drawn
-                // right-aligned there.
-                let right = s.column > 1 && usize::from(s.column) + s.chars + 1 >= usize::from(p.columns);
-                let (x, align) = if right { (x0 + width - COLUMN_W, 2) } else { (x0 + f32::from(s.column) * COLUMN_W, 0) };
-                (vh.draw_text)(s.text.as_ptr(), x, y + (h - size) / 2.0, size, tone_colour(s.tone, s.rgb), align);
-            }
-            y += h;
+        match (surface, phone.as_ref()) {
+            (0, Some(at)) => match vh.shapes.as_ref() {
+                Some(s) => draw_phone_app(s, p, at),
+                None => draw_in_phone(vh, p, at.rect, &at.status),
+            },
+            (0, None) => draw_panel(vh, p, 0.015, 0.12, 1.0),
+            _ => draw_panel(vh, p, 0.985 - panel_size(p).0, 0.03, 1.0),
         }
     }
 }
@@ -721,6 +1087,90 @@ mod tests {
         assert_eq!(char_of(0x6E, false), Some('.'));
         assert_eq!(char_of(0x0D, false), Some('\r'));
         assert_eq!(char_of(0x70, false), None);
+    }
+
+    /// A Settings page as the menu sends it: 46 columns.
+    fn settings_page() -> OwnedPanel {
+        let span = |column: u16, text: &str, tone: u8| OwnedSpan { text: cstring(text), chars: text.chars().count(), column, tone, rgb: [0; 3] };
+        let row = |band: u8, spans: Vec<OwnedSpan>| OwnedRow { spans, band, rgb: [0; 3], value: 0 };
+        let item = |label: &str, value: &str, selected: bool| {
+            let mut spans = vec![span(1, label, if selected { 1 } else { 0 })];
+            if !value.is_empty() {
+                spans.push(span(46 - value.chars().count() as u16 - 1, value, 3));
+            }
+            row(if selected { 2 } else { 0 }, spans)
+        };
+        OwnedPanel {
+            columns: 46,
+            rows: vec![
+                row(1, vec![span(0, "Story co-op > Settings", 1)]),
+                item("Your name", "Player", false),
+                item("Host on UDP port", "30140", true),
+                item("Go down at health (0: at 1)", "0", false),
+                item("Bleed out after (s)", "45", false),
+                item("Watch partner while down", "On", false),
+                item("Offer to jump to host after cutscenes", "On", false),
+                item("Co-op app on the phone (VISE)", "On", false),
+                item("Phone app screen position", ">", false),
+                row(0, vec![span(0, "  v 4 more", 2)]),
+                row(3, vec![]),
+                row(0, vec![span(0, " the Co-op app is drawn at 0.670,0.445,0.130,0.485", 4)]),
+                row(3, vec![]),
+                row(0, vec![span(0, " Enter ok  Bksp back  </> change", 2)]),
+            ],
+        }
+    }
+
+    #[test]
+    fn the_phone_app_stays_on_the_glass_and_reads_like_one() {
+        let rect = [0.670, 0.445, 0.130, 0.485];
+        let ops = phone_app_layout(&settings_page(), rect, 3440.0 / 1440.0, "Not in a session");
+        let inside = |x: f32, y: f32| x >= rect[0] - 1e-4 && x <= rect[0] + rect[2] + 1e-4 && y >= rect[1] - 1e-4 && y <= rect[1] + rect[3] + 1e-4;
+        for op in &ops {
+            match op {
+                Op::Poly(p, _) => assert!(p.chunks(2).all(|c| inside(c[0], c[1])), "{op:?}"),
+                Op::Line([x1, y1, x2, y2], ..) => assert!(inside(*x1, *y1) && inside(*x2, *y2), "{op:?}"),
+                Op::Text(_, x, y, size, ..) => assert!(inside(*x, *y) && inside(*x, y + size), "{op:?}"),
+                Op::Icon([x, y, w, h]) => assert!(inside(*x, *y) && inside(x + w, y + h)),
+            }
+        }
+        let texts: Vec<&str> = ops.iter().filter_map(|o| if let Op::Text(t, ..) = o { Some(t.as_str()) } else { None }).collect();
+        assert!(texts.contains(&"Settings"), "the page is named: {texts:?}");
+        assert!(texts.contains(&"Co-op"));
+        assert!(texts.iter().any(|t| t.starts_with("Enter Select")), "phone hints, not the menu's: {texts:?}");
+        assert!(!texts.iter().any(|t| t.contains("</>")));
+        assert!(texts.iter().any(|t| t.starts_with("the Co-op app is drawn")), "the status as a toast");
+        assert_eq!(ops.iter().filter(|o| matches!(o, Op::Poly(_, c) if *c == app_colour::PICK)).count(), 1, "one highlighted row");
+        assert!(ops.iter().any(|o| matches!(o, Op::Icon(_))));
+        // The icon is square on the screen.
+        let Some(Op::Icon([_, _, w, h])) = ops.iter().find(|o| matches!(o, Op::Icon(_))) else { unreachable!() };
+        assert!((w * 3440.0 - h * 1440.0).abs() < 0.5);
+        // GTA6COOP_DUMP=path writes the drawing for tools/preview_phone_app.py.
+        if let Ok(path) = std::env::var("GTA6COOP_DUMP") {
+            let lines: Vec<String> = ops.iter().map(|o| format!("{o:?}")).collect();
+            std::fs::write(path, lines.join("\n")).unwrap();
+        }
+    }
+
+    #[test]
+    fn long_words_are_cut_with_an_ellipsis() {
+        assert_eq!(fit_text("Offer to jump to host after cutscenes", 12), "Offer to ju…");
+        assert_eq!(fit_text("On", 12), "On");
+    }
+
+    #[test]
+    fn colours_premultiply_into_bgra_words() {
+        assert_eq!(premultiplied_bgra(&[255, 128, 0, 255, 255, 255, 255, 0, 200, 100, 50, 128]), vec![0xFFFF_8000, 0, 0x8064_3219]);
+    }
+
+    #[test]
+    fn the_menu_shrinks_to_fit_the_phone() {
+        // The 46-column menu, 0.294 wide, in a phone screen 0.175 wide.
+        let s = fit_scale((0.294, 0.5), (0.161, 0.42));
+        assert!((s - 0.161 / 0.294).abs() < 1e-6, "width decides: {s}");
+        assert!((fit_scale((0.2, 0.9), (0.4, 0.45)) - 0.5).abs() < 1e-6, "height decides");
+        assert_eq!(fit_scale((0.1, 0.1), (0.5, 0.5)), 1.0, "never larger than usual");
+        assert_eq!(fit_scale((0.1, 0.1), (0.0, 0.5)), 1.0, "no room given: as usual");
     }
 
     #[test]

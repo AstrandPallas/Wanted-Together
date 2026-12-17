@@ -22,6 +22,7 @@ mod follow;
 mod hud;
 mod partner;
 mod logshare;
+mod phone;
 mod savesync;
 mod selftest;
 mod share;
@@ -256,6 +257,11 @@ struct Settings {
     /// The car and police car models the field test spawns (0: none saved).
     test_car: u64,
     test_police: u64,
+    /// The co-op menu as an app on the game's phone (needs VISE).
+    phone_app: bool,
+    /// Where the phone's screen is, in thousandths of the window (x, y, w,
+    /// h), when set by hand; None: VISE's, made right for the screen's shape.
+    phone_screen: Option<[u16; 4]>,
 }
 
 /// A setting that can be changed in the game (Settings menu, `mod coop set`).
@@ -266,6 +272,8 @@ enum Set {
     BleedOut(u32),
     Spectate(bool),
     CatchUp(bool),
+    PhoneApp(bool),
+    PhoneScreen(Option<[u16; 4]>),
     Key(KeyFor, u32),
 }
 
@@ -317,9 +325,12 @@ fn parse_set(name: &str, value: &str) -> Result<Set, String> {
         "bleed_out" => Set::BleedOut(value.parse::<u32>().ok().filter(|s| (10..=600).contains(s)).ok_or("bleed_out is 10 to 600 seconds")?),
         "spectate" => Set::Spectate(on(value)?),
         "catch_up" => Set::CatchUp(on(value)?),
+        "phone_app" => Set::PhoneApp(on(value)?),
+        "phone_screen" if value.eq_ignore_ascii_case("auto") => Set::PhoneScreen(None),
+        "phone_screen" => Set::PhoneScreen(Some(phone::parse_rect(value).ok_or("phone_screen is auto, or x,y,w,h as fractions of the window (0.705,0.445,0.130,0.485)")?)),
         n => match KeyFor::ALL.iter().find(|k| k.name() == n) {
             Some(k) => Set::Key(*k, key(value)?),
-            None => return Err("set port|down_health|bleed_out|spectate|catch_up|menu_key|mark_key|interact_key|ping_key <value>".into()),
+            None => return Err("set port|down_health|bleed_out|spectate|catch_up|phone_app|phone_screen|menu_key|mark_key|interact_key|ping_key <value>".into()),
         },
     })
 }
@@ -356,6 +367,17 @@ impl Settings {
             Set::CatchUp(on) => {
                 self.catch_up = on;
                 format!("offer to jump to the host after cutscenes: {}", on_off(on))
+            }
+            Set::PhoneApp(on) => {
+                self.phone_app = on;
+                format!("the Co-op app on the phone: {} (needs VISE)", on_off(on))
+            }
+            Set::PhoneScreen(r) => {
+                self.phone_screen = r;
+                match r {
+                    Some(r) => format!("the Co-op app is drawn at {}", phone::rect_text(r)),
+                    None => "the Co-op app is drawn where VISE says the phone's screen is".into(),
+                }
             }
             Set::Key(k, code) => {
                 match k {
@@ -451,6 +473,8 @@ impl Settings {
             catch_up: s.get_parsed("catch_up").unwrap_or(true),
             test_car: s.get("test_car").and_then(|v| u64::from_str_radix(v.trim_start_matches("0x"), 16).ok()).unwrap_or(0),
             test_police: s.get("test_police").and_then(|v| u64::from_str_radix(v.trim_start_matches("0x"), 16).ok()).unwrap_or(0),
+            phone_app: s.get_parsed("phone_app").unwrap_or(true),
+            phone_screen: s.get("phone_screen").and_then(phone::parse_rect),
         }
     }
 
@@ -491,6 +515,11 @@ impl Settings {
         s.set("catch_up", self.catch_up);
         s.set("test_car", format!("{:016x}", self.test_car));
         s.set("test_police", format!("{:016x}", self.test_police));
+        s.set("phone_app", self.phone_app);
+        match self.phone_screen {
+            Some(r) => s.set("phone_screen", phone::rect_text(r)),
+            None => s.remove("phone_screen"),
+        }
         if let Err(e) = s.save() {
             dlog!(Warn, "mod", "settings not saved: {e}");
         }
@@ -499,7 +528,7 @@ impl Settings {
     /// For the log. The session code itself is left out.
     fn describe(&self) -> String {
         format!(
-            "name {:?}, role {}, session code {}, port {}, last join {:?}, follow host world {}, log level {}, menu key {}, mark key {}, interact key {}, ping key {}, hud {}, down at {} health, bleed out {} s, spectate {}, catch up {}; rules when hosting: {}",
+            "name {:?}, role {}, session code {}, port {}, last join {:?}, follow host world {}, log level {}, menu key {}, mark key {}, interact key {}, ping key {}, hud {}, down at {} health, bleed out {} s, spectate {}, catch up {}, phone app {}, phone screen {}; rules when hosting: {}",
             self.name,
             role_word(self.role),
             if self.code.is_empty() { "none" } else { "set" },
@@ -516,6 +545,8 @@ impl Settings {
             self.bleed_out_secs,
             on_off(self.spectate),
             on_off(self.catch_up),
+            on_off(self.phone_app),
+            self.phone_screen.map_or_else(|| "auto".into(), phone::rect_text),
             describe_rules(self.rules())
         )
     }
@@ -666,6 +697,8 @@ struct Coop {
     press_interact: bool,
     /// Last look for a police car to save for the field test.
     police_look: Option<Instant>,
+    /// The menu as an app on the game's phone (with VISE).
+    phone: phone::Phone,
 }
 
 static COOP: Mutex<Option<Coop>> = Mutex::new(None);
@@ -751,6 +784,7 @@ fn main(m: Mod) {
         field: fieldtest::FieldTest::default(),
         press_interact: false,
         police_look: None,
+        phone: phone::Phone::default(),
     };
     header(&m, &c);
     let menu_key = c.settings.menu_key;
@@ -787,6 +821,7 @@ fn main(m: Mod) {
     m.on_unload(move || {
         dlog!(Info, "mod", "unloading (the game is closing, or a new build was copied in)");
         if let Some(mut c) = coop().take() {
+            c.phone.unload();
             end_session(&u, &mut c, "the mod unloaded");
         }
         debug::close("the mod unloaded");
@@ -1364,6 +1399,8 @@ fn tick(m: &Mod, menu: &mut Menu, typing: &mut Option<Typing>) {
                 }
             }
         }
+        let status = status_short(c);
+        c.phone.tick(m, menu, c.settings.phone_app, c.settings.phone_screen, &status);
     }
     for action in actions {
         dlog!(Info, "menu", "{action:?}");
@@ -1924,6 +1961,27 @@ fn build_menu(ui: &mut larp_mod_api::menu::Ui, c: &mut Coop, actions: &mut Vec<A
         if ui.toggle("Offer to jump to host after cutscenes", &mut catch_up) {
             actions.push(Action::Set(Set::CatchUp(catch_up)));
         }
+        let mut phone_app = settings.phone_app;
+        if ui.toggle("Co-op app on the phone (VISE)", &mut phone_app) {
+            actions.push(Action::Set(Set::PhoneApp(phone_app)));
+        }
+        ui.submenu("Phone app screen position", |ui| {
+            // Starts from where the app is drawn now; each change moves it at
+            // once, so it can be lined up on the phone by eye.
+            let start = settings.phone_screen.or_else(phone::shown_rect).unwrap_or(phone::VISE_DEFAULT);
+            let mut r = start.map(i32::from);
+            let mut changed = ui.number("Left edge (thousandths)", &mut r[0], 0, 990, 5);
+            changed |= ui.number("Top edge", &mut r[1], 0, 990, 5);
+            changed |= ui.number("Width", &mut r[2], 20, 1000, 5);
+            changed |= ui.number("Height", &mut r[3], 20, 1000, 5);
+            if changed {
+                actions.push(Action::Set(Set::PhoneScreen(Some(phone::clamp_rect(r)))));
+            }
+            if ui.button("Back to automatic") {
+                actions.push(Action::Set(Set::PhoneScreen(None)));
+            }
+            ui.info(if settings.phone_screen.is_some() { "Set by hand" } else { "Automatic" }, phone::rect_text(start));
+        });
         for k in KeyFor::ALL {
             let now = key_name(settings.key(k));
             let mut options: Vec<&str> = MENU_KEYS.to_vec();

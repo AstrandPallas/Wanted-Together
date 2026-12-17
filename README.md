@@ -1,6 +1,22 @@
-# gta6coop: story co-op for Larp and VODKA
+<p align="center">
+  <img src="docs/icon.png" width="160" alt="gta6coop icon: two players and a controller">
+</p>
 
-Two players, two story saves, one world each, and each of you sees the other in yours: one plays **Jason**, the other **Lucia**. This is Tier 1 of the plan in [FEASIBILITY.md](FEASIBILITY.md). Missions are not shared yet; each game runs its own story.
+<h1 align="center">gta6coop</h1>
+
+<p align="center"><b>Play GTA VI's story with a friend: two-player co-op for the Larp and VODKA PC runners.</b></p>
+
+**gta6coop is a mod that lets two friends play the GTA VI story together.** One of you plays **Jason**, the other plays **Lucia**, and each of you sees the other in your own game: walking, driving, shooting, riding in the same car, and reviving each other when one goes down. You both install the mod, one of you hosts, the other joins by IP address, and you're together. It's an unofficial, fan-made mod and still early: missions aren't shared yet, so each game runs its own story while the host's world, save and clock are copied to the guest.
+
+## Quick start
+
+1. **Download** the latest `gta6coop-vX.Y.Z.zip` from the [Releases](https://github.com/TalonEye/gta6coop/releases/latest) page. Both players need the same version.
+2. **Install** it: on VODKA, put `gta6coop.asi` beside ViceHook (see [Install on VODKA](#install-on-vodka)); on Larp, rename it to `gta6coop.dll` and put it in the runner's mods folder (see [Install on larp](#install-on-larp)). The zip's `INSTALL.txt` has the same steps.
+3. **Load your story save**, open the co-op menu (**F1** on VODKA, **F7** on Larp, or the **Co-op** app on the phone with VISE), and pick **Host a session**. Your friend picks **Join an address...** and types your IP. No port forwarding? Use **No port forwarding (both at once)** in the menu instead (see [Play](#play)).
+
+## About
+
+Two players, two story saves, one world each. This is Tier 1 of the plan in [FEASIBILITY.md](FEASIBILITY.md): each game runs its own story, and the host is the authority over the guest's street, save, story and date.
 
 A standalone native mod: no SixM server and no SixM DLLs needed. It is built from SixM's code (see [ATTRIBUTION.md](ATTRIBUTION.md)) and is GPL-3.0-or-later like SixM.
 
@@ -37,6 +53,7 @@ A standalone native mod: no SixM server and no SixM DLLs needed. It is built fro
 - **Version check:** a host refuses a different protocol and names both versions. A different build with the same protocol gets a warning.
 - **Sending a log:** if your last game crashed, the mod says so when your partner joins. `mod coop log send` (or the co-op menu, Send a log to my partner) sends that log, with the game's crash report at its top, to your partner, whose game keeps it in its `logs` folder as `partner-<name>-<file>`. `mod coop log send current` sends this game's log. Nothing is sent unless you ask.
 - **Session summary:** when a session ends, the log gets a short report: length, link quality, downs, revives, rides and each feature's counts.
+- **The menu on the phone** (VODKA with [VISE](https://github.com/letilav0/VISE)): a **Co-op** app on the game's own phone opens the co-op menu on the phone's screen. See [The Co-op app on the phone](#the-co-op-app-on-the-phone).
 
 ## Not yet
 
@@ -65,7 +82,8 @@ All of this builds and passes its tests. These features use natives nobody has c
 - the host's world on the guest (`crowd.rs`): `GET_PED_NEARBY_VEHICLES` (whose result is read in either of two possible forms; anything odd switches it off), `GET_ENTITY_POPULATION_TYPE`, `IS_ENTITY_A_MISSION_ENTITY`, `IS_PED_A_PLAYER`, `SET_CREATE_RANDOM_COPS`, `SET_RANDOM_TRAINS`, `SET_RANDOM_BOATS`, and the door locks;
 - the host's save (`savesync.rs`): whether `_REQUEST_STORY_RESUME` picks up a save written while the game runs, and whether it loads the host's one and not a newer save of the guest's. If not, quit to the main menu and use Load Game, or restart the game;
 - the guest's own street being held off: the `*_DENSITY_MULTIPLIER_THIS_FRAME` natives, and hiding people and cars with `SET_ENTITY_VISIBLE`, `SET_ENTITY_COLLISION` and `FREEZE_ENTITY_POSITION`;
-- the date (`GET_CLOCK_DAY_OF_MONTH`, `GET_CLOCK_MONTH`, `GET_CLOCK_YEAR`, `SET_CLOCK_DATE`) and the script list (`SCRIPT_THREAD_ITERATOR_*`, `_GET_HASH_OF_THREAD`). Each turns itself off if the game gives nonsense.
+- the date (`GET_CLOCK_DAY_OF_MONTH`, `GET_CLOCK_MONTH`, `GET_CLOCK_YEAR`, `SET_CLOCK_DATE`) and the script list (`SCRIPT_THREAD_ITERATOR_*`, `_GET_HASH_OF_THREAD`). Each turns itself off if the game gives nonsense;
+- the Co-op app on the phone (`phone.rs`): the tile and its icon, the menu landing on the phone's screen (VISE's screen position is for 16:9; on a wider window the mod guesses the 16:9 middle, and Settings > Phone app screen position fixes it by hand), and whether the game's phone still moves behind the menu while it's open.
 
 The log notes each of these as it happens. Please send it after trying them.
 
@@ -111,6 +129,31 @@ Under ViceHook:
 - Insert (ViceHook's hot reload) ends the session. The stand-in stays in the world until the game clears it, because natives can't be called while a plugin unloads.
 - `ViceHook.log` in `mods` records whether `gta6coop.asi` loaded. The mod's own log is in `mods\gta6coop\logs`.
 
+### The Co-op app on the phone
+
+With [VISE](https://github.com/letilav0/VISE) installed (the VI Script Extender, which [FruitBowl](https://github.com/lethaltoast/FruitBowl) also uses), the co-op menu is an app on the game's phone:
+
+1. Take out the phone. The home screen has a **Co-op** tile: two neon players and a pad (`mods/gta6coop/assets/phone_icon.png`).
+2. Open it. The co-op menu fills the phone's screen, with your session in the bar along its top. Up and Down move, Left and Right change a value, Enter acts, as in the F1 menu.
+3. **Backspace** at the top of the menu goes back to the phone's home screen. Putting the phone away closes the app.
+
+**F1** still opens the menu on the left side of the screen, for when the phone can't be used (a mission or a cutscene can take it away) or VISE isn't installed. Settings > **Co-op app on the phone (VISE)** turns the tile off and on (`phone_app=false` in `settings.txt`).
+
+VISE knows where the phone's screen is on a 16:9 window. On a wider one (21:9, 32:9) the mod puts it in the 16:9 middle of the window. If the menu still isn't on the phone's screen, open the app and go to Settings > **Phone app screen position**: Left/Right on **Left edge**, **Top edge**, **Width** and **Height** move the menu at once, so you can line it up by eye. **Back to automatic** undoes it. It's kept as `phone_screen=x,y,w,h` (fractions of the window) in `settings.txt`.
+
+To install VISE on VODKA:
+
+1. Close the game and the launcher.
+2. Download `VISE-Runner-Bundle-*-windows-x64.zip` from [VISE's releases](https://github.com/letilav0/VISE/releases/latest), extract it, and run `Install-VISE.cmd /install "<VODKA folder>" --no-trainer` (leave out `--no-trainer` for VISE's own trainer menu on Insert). It puts `xinput1_4.dll`, `vise_core.dll`, its own `ViceHook.dll`, `vise.ini`, `plugins\` and `scripts\` beside `vodka.exe`.
+3. Move the old `mods\ViceHook.dll` out of `mods` (for example to `mods_disabled_external\`), so only VISE's ViceHook loads.
+4. Move `gta6coop.asi` and `gta6coop.pdb` from `mods` into `plugins`. The mod's settings and logs then live in `VODKA\gta6coop\` (beside VISE's `ViceHook.dll`): copy `mods\gta6coop\settings.txt` there to keep your settings.
+
+`tools\test.ps1 -Install` sees `vise_core.dll` and installs into `plugins` by itself. The mod finds `vise_core.dll` in the game by itself. Its log says what it found (lines from `phone`), and why there's no tile when there isn't one. VISE's own log is `vise.log` beside `vodka.exe`.
+
+The app is drawn as a phone screen: round corners on the glass, a status bar, a header with the icon and the page's name, full-width rows with the choice in pink and values in cyan, messages as a toast and the keys along the bottom. It needs VISE's ViceHook (its fonts, shapes and pictures); an older ViceHook gets the plain menu panel on the phone instead. `tools\preview_phone_app.py` draws a Settings page as the app lays it out, without the game (see the file for the two commands).
+
+How it works: VISE gives native plugins the same game-UI table its Luau scripts use (`vise_core_get_gameui_api`). The mod adds the tile with `phone_app_add`, hands it the icon's pixels (`picture_rgba`, from `assets/phone_icon.rgba`, which is `phone_icon.png` unpacked), and learns of a tap from `phone_app_poll`. The game's phone has no screen for a mod's own app, so the menu is drawn over the phone's screen (`phone_screen_rect`), the way VISE's `phone_app.luau` and FruitBowl's apps do, and the phone is marked as taken (`phone_overlay_set`) while it's there. That only works under ViceHook: on larp, F7 opens the menu as before.
+
 ## Install on larp
 
 1. Close the game.
@@ -123,7 +166,7 @@ Both players need the same build: host and guest refuse each other across protoc
 
 ## Play
 
-In the game, press **F7** for the menu (**F1** on VODKA), or use the F9 console (larp only):
+In the game, press **F7** for the menu (**F1** on VODKA, or the **Co-op** app on the phone with VISE), or use the F9 console (larp only):
 
 | Command | What it does |
 |---|---|
@@ -386,7 +429,11 @@ It can't stand in for a second copy of the game, so the bot alone doesn't test t
 | Path | What |
 |---|---|
 | `crates/coop-net` | The two-player link: protocol, handshake, keep-alive, time-outs. No game code, tested on its own (`cargo test -p coop-net`). |
-| `mods/gta6coop` | The mod: commands and menu (`lib.rs`), the partner's stand-in (`partner.rs`), what is sent and the host's world on the guest (`sync.rs`), the shared rules (`team.rs`), the newer features (`feature.rs` is their common interface; `together.rs` bring and catch up, `spectate.rs`, `story.rs` activity and character switches, `signals.rs` pings and lines, `share.rs` gifts, `wheel.rs` driver swap), the session report (`summary.rs`), the two-player field test (`fieldtest.rs`), the native self-test (`selftest.rs`), blips, name tags and the corner panel (`hud.rs`), game natives (`world.rs`, ported from SixM), the log (`debug.rs`), and running as a ViceHook plugin (`vicehook.rs`). |
+| `mods/gta6coop` | The mod: commands and menu (`lib.rs`), the partner's stand-in (`partner.rs`), what is sent and the host's world on the guest (`sync.rs`), the shared rules (`team.rs`), the newer features (`feature.rs` is their common interface; `together.rs` bring and catch up, `spectate.rs`, `story.rs` activity and character switches, `signals.rs` pings and lines, `share.rs` gifts, `wheel.rs` driver swap), the session report (`summary.rs`), the two-player field test (`fieldtest.rs`), the native self-test (`selftest.rs`), blips, name tags and the corner panel (`hud.rs`), the host's street on the guest (`crowd.rs`), the host's save (`savesync.rs`), the host's story (`follow.rs`), sending logs (`logshare.rs`), the Co-op app on the phone (`phone.rs`), game natives (`world.rs`, ported from SixM), the log (`debug.rs`), and running as a ViceHook plugin (`vicehook.rs`). |
+| `tools/test.ps1` | Builds, tests, lints and installs each update (see Testing each update). |
+| `tools/check_log.py` | Checks a game log for problems. |
+| `tools/release.ps1` | Bumps the version and starts a release (see Making a release). |
+| `docs/` | The repo's icon and social preview image. |
 | `crates/coop-bot` | A fake second player for testing alone (see Testing alone). |
 | `tools/merge_logs.py` | Merges the two players' logs into one timeline. |
 | `vendor/larp-mod-api` | Larp's mod API, copied unchanged from SixM. `TESTED.md` lists the natives known to work. |
@@ -410,4 +457,4 @@ These cover:
 
 To run all of these with the lints and the release build, see "Testing each update".
 
-Nothing here has been run inside the game yet: the natives it calls are ones SixM uses live, but the first real test is the game against `coop-bot`, then two players in the game.
+These tests run without the game. What has and hasn't been tried in the game is listed under [Not yet tried in the game](#not-yet-tried-in-the-game).

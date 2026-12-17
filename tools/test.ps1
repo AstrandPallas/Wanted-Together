@@ -30,13 +30,13 @@ tools\test.ps1 -Install -Bot
 param(
     # Copy the release build into the game folders.
     [switch]$Install,
-    # The VODKA mods folder (gta6coop.asi goes here).
+    # The VODKA mods folder (gta6coop.asi goes here; with VISE, in plugins beside it).
     [string]$VodkaMods = "E:\Gta6lol\New folder\VODKA\mods",
     # The Larp mods folder (gta6coop.dll goes here, if the folder exists).
     [string]$LarpMods = "E:\Gta6lol\Larp\mods",
     # Check this game log.
     [string]$Log = "",
-    # Check the newest coop-*.log in <VodkaMods>\gta6coop\logs.
+    # Check the newest coop-*.log in the mod's logs folder.
     [switch]$LatestLog,
     # The game's crash log.
     [string]$CrashLog = "E:\Gta6lol\VODKA\data\7952987A\crashes.log",
@@ -49,6 +49,13 @@ param(
 $ErrorActionPreference = "Continue"
 $root = Split-Path -Parent $PSScriptRoot
 Set-Location $root
+
+# With VISE installed beside vodka.exe, the mod lives in VISE's plugins
+# folder and keeps its settings and logs in a gta6coop folder beside
+# ViceHook.dll, which is then beside vodka.exe too.
+$vodkaRoot = Split-Path -Parent $VodkaMods
+$vodkaVise = Join-Path $vodkaRoot "vise_core.dll"
+$dataDir = if (Test-Path $vodkaVise) { Join-Path $vodkaRoot "gta6coop" } else { Join-Path $VodkaMods "gta6coop" }
 
 $results = New-Object System.Collections.Generic.List[object]
 function Add-Result([string]$Step, [string]$Result, [string]$Note) {
@@ -88,7 +95,8 @@ function Invoke-Step([string]$Exe, [string[]]$Arguments) {
 }
 
 function Test-GameRunning {
-    $names = @(Get-Process -ErrorAction SilentlyContinue | Where-Object { $_.ProcessName -like "vodka*" -or $_.ProcessName -like "larp*" } | ForEach-Object { $_.ProcessName })
+    # The game, not its launcher: a launcher left open holds none of the mod's files.
+    $names = @(Get-Process -ErrorAction SilentlyContinue | Where-Object { ($_.ProcessName -like "vodka*" -or $_.ProcessName -like "larp*") -and $_.ProcessName -notlike "*launcher*" } | ForEach-Object { $_.ProcessName })
     return $names
 }
 
@@ -191,10 +199,15 @@ if ($Install) {
         $ok = $true
         try {
             if (-not (Test-Path $VodkaMods)) { throw "no VODKA mods folder at $VodkaMods (-VodkaMods)" }
-            $asi = Join-Path $VodkaMods "gta6coop.asi"
+            # With VISE, plugins go in its plugins folder, on its ViceHook.
+            $into = if (Test-Path $vodkaVise) { Join-Path $vodkaRoot "plugins" } else { $VodkaMods }
+            $asi = Join-Path $into "gta6coop.asi"
             if (Test-Path $asi) { Copy-Item $asi "$asi.bak" -Force -ErrorAction Stop }
             Copy-Item $dll $asi -Force -ErrorAction Stop
-            if (Test-Path $pdb) { Copy-Item $pdb (Join-Path $VodkaMods "gta6coop.pdb") -Force -ErrorAction Stop }
+            if (Test-Path $pdb) { Copy-Item $pdb (Join-Path $into "gta6coop.pdb") -Force -ErrorAction Stop }
+            if ((Test-Path $vodkaVise) -and (Test-Path (Join-Path $VodkaMods "ViceHook.dll"))) {
+                $notes.Add("WARNING: mods\ViceHook.dll is back beside VISE; move it to mods_disabled_external")
+            }
             $notes.Add("VODKA: $asi (old one in gta6coop.asi.bak)")
         } catch {
             $ok = $false
@@ -219,7 +232,7 @@ if ($Install) {
 # ---------------------------------------------------------------- log
 
 if ($LatestLog -and -not $Log) {
-    $logs = Join-Path $VodkaMods "gta6coop\logs"
+    $logs = Join-Path $dataDir "logs"
     $newest = Get-ChildItem -Path $logs -Filter "coop-*.log" -ErrorAction SilentlyContinue | Sort-Object LastWriteTime -Descending | Select-Object -First 1
     if ($newest) {
         $Log = $newest.FullName
@@ -276,7 +289,8 @@ if ($Bot) {
         Write-Host ""
         Write-Host "In the game:" -ForegroundColor Cyan
         Write-Host "  1. Load your save and stand somewhere with people and traffic about."
-        Write-Host "  2. Open the menu (F1), choose Join an address... and type 127.0.0.1."
+        Write-Host "  2. Open the phone and the Co-op app on it (with VISE; F1 without it), choose Join an address... and type 127.0.0.1."
+        Write-Host "     Backspace at the top of the app goes back to the phone's home screen; putting the phone away closes the app."
         Write-Host "  3. Get in a car once and out again: the bot uses its model for the crowd's cars."
         Write-Host "  4. Watch the street: $Crowd copies (cars with drivers and people walking) 30-80 m round you, and none of your own."
         Write-Host "  5. Shoot one of the walking copies: the bot's window prints IMPACT, and it falls dead."
