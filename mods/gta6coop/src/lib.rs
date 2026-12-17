@@ -21,6 +21,7 @@ mod fieldtest;
 mod follow;
 mod hud;
 mod partner;
+mod logshare;
 mod savesync;
 mod selftest;
 mod share;
@@ -118,10 +119,11 @@ fn default_keys() -> (u32, u32) {
 /// Under ViceHook the game reads it once a frame: a thread of ours would
 /// outlive the plugin on hot reload (Insert), and Windows would hang
 /// waiting for it in DllMain. The game stops our frames on loading
-/// screens, so the partner is given a minute before the link gives up.
+/// screens (a story load can take over a minute), so the partner is given
+/// two minutes before the link gives up.
 fn link() -> (Drive, Timing) {
     if vicehook::active() {
-        (Drive::Polled, Timing { peer_timeout: Duration::from_secs(60), give_up: Duration::from_secs(60), ..Timing::default() })
+        (Drive::Polled, Timing { peer_timeout: Duration::from_secs(120), give_up: Duration::from_secs(120), ..Timing::default() })
     } else {
         (Drive::Thread, Timing::default())
     }
@@ -816,7 +818,7 @@ fn version() -> String {
 /// the features.
 const BUILT_IN: &[&str] = &["fieldtest", "field-test", "punch", "set", "status", "host", "join", "leave", "role", "name", "code", "sync", "rule", "hud", "reset", "unstick", "selftest", "self-test", "test", "tp", "mark", "dump", "log"];
 
-const USAGE: &str = "mod coop [status | set <setting> <value> | punch host <friend ip> | punch join <host ip> | bring | accept | decline | catchup | ping | say <n> | give health|ammo|weapon | wheel | switch | spectate on|off | host [port] [code] | join <address[:port]> [code] | leave | role jason|lucia|auto | name <name> | code <code>|none | sync on|off | rule ff|wanted|revive|money on|off | hud on|off | reset | selftest | fieldtest [stop | learn car|police] | tp | mark [note] | dump | log [level <error|warn|info|debug|trace> | tail [lines] | new]]";
+const USAGE: &str = "mod coop [status | set <setting> <value> | punch host <friend ip> | punch join <host ip> | bring | accept | decline | catchup | ping | say <n> | give health|ammo|weapon | wheel | switch | spectate on|off | host [port] [code] | join <address[:port]> [code] | leave | role jason|lucia|auto | name <name> | code <code>|none | sync on|off | rule ff|wanted|revive|money on|off | hud on|off | reset | selftest | fieldtest [stop | learn car|police] | tp | mark [note] | dump | log [level <error|warn|info|debug|trace> | tail [lines] | new | send [last|current]]]";
 
 fn parse_command(args: &str) -> Result<Action, String> {
     let words: Vec<&str> = args.split_whitespace().collect();
@@ -852,6 +854,7 @@ fn parse_command(args: &str) -> Result<Action, String> {
         ["tp"] => Action::GoToPartner,
         ["mark", rest @ ..] => Action::Mark(rest.join(" ")),
         ["dump"] => Action::Dump,
+        ["log", "send", ..] => Action::Feature(words.iter().map(|w| (*w).to_owned()).collect()),
         ["log"] => Action::LogInfo,
         ["log", "level", l] => Action::LogLevel(Level::parse(l).ok_or_else(|| "log level error, warn, info, debug or trace".to_owned())?),
         ["log", "tail"] => Action::LogTail(20),
@@ -1551,8 +1554,12 @@ fn frame(m: &Mod, c: &mut Coop) {
             | Event::SaveAsked
             | Event::SaveOffered(_)
             | Event::SaveWanted { .. }
-            | Event::SaveDone { .. }) => {
-                dlog!(Debug, "net", "for the features: {e:?}");
+            | Event::SaveDone { .. }
+            | Event::LogReceived { .. }) => {
+                match &e {
+                    Event::LogReceived { name, bytes, missing } => dlog!(Debug, "net", "for the features: a log {name} ({} bytes, {missing} parts missing)", bytes.len()),
+                    _ => dlog!(Debug, "net", "for the features: {e:?}"),
+                }
                 for_features.push(e);
             }
             Event::Failed(why) => {
@@ -1649,6 +1656,7 @@ fn frame(m: &Mod, c: &mut Coop) {
     }
 
     if let Some(p) = partner {
+        c.partner.set_round_trip(session.stats().rtt_avg_ms);
         c.partner.step(m, me, p.state.as_ref(), p.state_age, p.role, local_scene, rules);
         for (amount, weapon) in c.partner.hits.drain(..) {
             let sent = session.send_hit(amount, weapon);

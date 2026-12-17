@@ -28,7 +28,16 @@ $ErrorActionPreference = "Stop"
 Set-Location (Split-Path -Parent $PSScriptRoot)
 
 function Invoke-Git {
-    $out = & git @args 2>&1
+    # Git writes warnings (such as line-ending notes) to stderr; with "Stop"
+    # Windows PowerShell would turn those into errors, so only the exit code
+    # counts here.
+    $old = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
+    try {
+        $out = & git @args 2>&1 | ForEach-Object { "$_" }
+    } finally {
+        $ErrorActionPreference = $old
+    }
     if ($LASTEXITCODE -ne 0) { throw "git $($args -join ' ') failed: $out" }
     $out
 }

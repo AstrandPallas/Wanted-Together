@@ -21,7 +21,7 @@ use std::time::{Duration, Instant};
 
 use crate::{
     Ask, Ent, Gift, MAX_ENTS, MAX_PACKET, MAX_SCRIPTS, Msg, PROTOCOL, PlayerState, Role,
-    SAVE_CHUNK, SCRIPTS_PER_MSG, SaveOffer, Signal, Test, WorldState, b64_decode, b64_encode,
+    LOG_CHUNK, MAX_LOG, MAX_LOG_NAME, SAVE_CHUNK, SCRIPTS_PER_MSG, SaveOffer, Signal, Test, WorldState, b64_decode, b64_encode,
     clean_code, clean_name, clean_note, clean_version, decode, encode, newer, wall_ms,
 };
 
@@ -134,6 +134,13 @@ pub enum Event {
     SaveDone {
         id: u32,
         ok: bool,
+    },
+    /// The partner sent a log: `missing` parts never came (filled with a
+    /// note in `bytes`).
+    LogReceived {
+        name: String,
+        bytes: Vec<u8>,
+        missing: u16,
     },
     /// The session ended without ever connecting, or was refused.
     Failed(String),
@@ -251,6 +258,70 @@ struct Shared {
     scripts: Option<(u32, Vec<u32>)>,
     /// On a guest: save bytes not yet taken: (save id, offset, bytes).
     save_chunks: VecDeque<(u32, u32, Vec<u8>)>,
+    /// A log the partner is sending.
+    log: Option<LogBuild>,
+    /// The last log taken whole: its second pass is ignored.
+    log_done: Option<u32>,
+}
+
+/// A log being put together from its parts.
+struct LogBuild {
+    id: u32,
+    name: String,
+    got: Vec<Option<Vec<u8>>>,
+    last: Instant,
+}
+
+impl LogBuild {
+    /// The bytes so far, a note where a part is missing, and how many are.
+    fn finish(self) -> (String, Vec<u8>, u16) {
+        let mut bytes = Vec::new();
+        let mut missing = 0u16;
+        for (i, p) in self.got.into_iter().enumerate() {
+            match p {
+                Some(p) => bytes.extend_from_slice(&p),
+                None => {
+                    missing += 1;
+                    bytes.extend_from_slice(format!("\n[gta6coop: part {i} of this log never arrived]\n").as_bytes());
+                }
+            }
+        }
+        (self.name, bytes, missing)
+    }
+}
+
+/// A part of a log from the partner. A part of a newer sending ends an
+/// unfinished older one as it is.
+fn take_log_part(s: &mut Shared, id: u32, part: u16, parts: u16, name: String, data: String) {
+    let max_parts = MAX_LOG.div_ceil(LOG_CHUNK) as u16;
+    let bytes = b64_decode(&data);
+    let ok_name = !name.is_empty() && name.len() <= MAX_LOG_NAME && name.chars().all(|c| c.is_ascii_alphanumeric() || "-_.".contains(c));
+    let Some(bytes) = bytes.filter(|b| b.len() <= LOG_CHUNK && parts > 0 && parts <= max_parts && part < parts && ok_name) else {
+        s.trace(format!("dropped a bad log part {part}/{parts} of log {id}"));
+        return;
+    };
+    if s.log_done == Some(id) {
+        return;
+    }
+    match &s.log {
+        Some(b) if b.id == id && b.got.len() == usize::from(parts) => {}
+        Some(b) if b.id == id => return,
+        _ => {
+            if let Some(old) = s.log.take() {
+                let (name, bytes, missing) = old.finish();
+                s.event(Event::LogReceived { name, bytes, missing });
+            }
+            s.log = Some(LogBuild { id, name, got: vec![None; usize::from(parts)], last: Instant::now() });
+        }
+    }
+    let Some(b) = &mut s.log else { return };
+    b.got[usize::from(part)] = Some(bytes);
+    b.last = Instant::now();
+    if b.got.iter().all(Option::is_some) {
+        s.log_done = Some(id);
+        let (name, bytes, missing) = s.log.take().map(LogBuild::finish).unwrap_or_default();
+        s.event(Event::LogReceived { name, bytes, missing });
+    }
 }
 
 /// A script round being put together: round, parts, the parts so far.
@@ -286,6 +357,8 @@ impl Shared {
             scripts_building: None,
             scripts: None,
             save_chunks: VecDeque::new(),
+            log: None,
+            log_done: None,
         }
     }
 
@@ -738,6 +811,29 @@ impl Session {
         lock(&self.shared).save_chunks.drain(..).collect()
     }
 
+    /// Either side: part `part` of `parts` of a log to the partner (at
+    /// most [`LOG_CHUNK`] bytes). Whether it went.
+    pub fn send_log_part(&self, id: u32, part: u16, parts: u16, name: &str, bytes: &[u8]) -> bool {
+        let Some(to) = self.partner_addr() else {
+            return false;
+        };
+        if bytes.len() > LOG_CHUNK || name.len() > MAX_LOG_NAME {
+            return false;
+        }
+        send(&self.socket, &self.sent, to, &Msg::LogPart { id, part, parts, name: name.to_owned(), data: b64_encode(bytes) });
+        true
+    }
+
+    /// A log from the partner that stopped coming for `quiet`, as far as it
+    /// came: its [`Event::LogReceived`] is queued.
+    pub fn end_quiet_log(&self, quiet: Duration) {
+        let mut s = lock(&self.shared);
+        if s.log.as_ref().is_some_and(|b| b.last.elapsed() >= quiet) {
+            let (name, bytes, missing) = s.log.take().map(LogBuild::finish).unwrap_or_default();
+            s.event(Event::LogReceived { name, bytes, missing });
+        }
+    }
+
     /// On the guest: save `id` arrived whole and checked, or not.
     pub fn send_save_done(&self, id: u32, ok: bool) -> bool {
         !self.hosting && self.send_once(&Msg::SaveDone { id, ok })
@@ -883,6 +979,7 @@ fn kind(msg: &Msg) -> &'static str {
         Msg::SaveWant { .. } => "save want",
         Msg::SaveChunk { .. } => "save chunk",
         Msg::SaveDone { .. } => "save done",
+        Msg::LogPart { .. } => "log part",
         Msg::Punch => "punch",
         Msg::Bye => "bye",
     }
@@ -1237,6 +1334,7 @@ impl Link {
                 take_once(&mut s, once)
             }
             Msg::SaveWant { id, at } => s.event(Event::SaveWanted { id, at }),
+            Msg::LogPart { id, part, parts, name, data } => take_log_part(&mut s, id, part, parts, name, data),
             Msg::Punch => {}
             Msg::Bye => {
                 if let Some(p) = s.partner.take() {
@@ -1341,6 +1439,7 @@ impl Link {
                         parts,
                         hashes,
                     } => take_scripts(&mut s, round, part, parts, hashes),
+                    Msg::LogPart { id, part, parts, name, data } => take_log_part(&mut s, id, part, parts, name, data),
                     Msg::SaveChunk { id, at, data } => match b64_decode(&data) {
                         Some(bytes) if bytes.len() <= SAVE_CHUNK => {
                             if s.save_chunks.len() >= 512 {
@@ -1407,6 +1506,12 @@ fn take_ents(s: &mut Shared, round: u32, mut ents: Vec<Ent>) {
             "dropped {} impossible entities of round {round}",
             before - ents.len()
         ));
+    }
+    // A packet that came twice (UDP may repeat one) adds nothing new.
+    let seen: std::collections::HashSet<u16> = s.ents.iter().filter(|(r, _)| *r == round).flat_map(|(_, b)| b.iter().map(|e| e.id)).collect();
+    ents.retain(|e| !seen.contains(&e.id));
+    if ents.is_empty() {
+        return;
     }
     if s.ents.len() >= 64 {
         s.ents.pop_front();
@@ -1541,6 +1646,46 @@ mod tests {
             code: String::new(),
             version: String::new(),
         }
+    }
+
+    fn logs(s: &mut Shared) -> Vec<(String, Vec<u8>, u16)> {
+        let mut out = Vec::new();
+        while let Some(e) = s.events.pop_front() {
+            if let Event::LogReceived { name, bytes, missing } = e {
+                out.push((name, bytes, missing));
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn a_log_arrives_whole_in_any_order_and_a_newer_one_ends_a_broken_one() {
+        let mut s = Shared::new(me());
+        let part = |b: &[u8]| b64_encode(b);
+        take_log_part(&mut s, 1, 1, 2, "a.log".into(), part(b"world"));
+        assert!(logs(&mut s).is_empty());
+        take_log_part(&mut s, 1, 0, 2, "a.log".into(), part(b"hello "));
+        assert_eq!(logs(&mut s), vec![("a.log".into(), b"hello world".to_vec(), 0)]);
+        // The second pass of the same log is ignored, even half of it.
+        take_log_part(&mut s, 1, 0, 2, "a.log".into(), part(b"hello "));
+        assert!(logs(&mut s).is_empty() && s.log.is_none());
+        // Part 1 of 3 of log 2 is lost; log 3 starting ends it.
+        take_log_part(&mut s, 2, 0, 3, "b.log".into(), part(b"x"));
+        take_log_part(&mut s, 2, 2, 3, "b.log".into(), part(b"z"));
+        take_log_part(&mut s, 3, 0, 1, "c.log".into(), part(b"c"));
+        let got = logs(&mut s);
+        assert_eq!(got.len(), 2);
+        assert_eq!(got[0].0, "b.log");
+        assert_eq!(got[0].2, 1);
+        assert!(String::from_utf8_lossy(&got[0].1).contains("part 1 of this log never arrived"));
+        assert_eq!(got[1], ("c.log".into(), b"c".to_vec(), 0));
+        // Bad names, sizes and part numbers are dropped.
+        for (name, p, n) in [("../x", 0, 1), ("a b", 0, 1), ("ok", 1, 1), ("ok", 0, 0), ("ok", 0, 400)] {
+            take_log_part(&mut s, 9, p, n, name.into(), part(b"q"));
+        }
+        take_log_part(&mut s, 9, 0, 1, "ok".into(), part(&[0; LOG_CHUNK + 1]));
+        assert!(logs(&mut s).is_empty());
+        assert!(s.log.is_none());
     }
 
     #[test]

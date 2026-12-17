@@ -11,7 +11,7 @@ A standalone native mod: no SixM server and no SixM DLLs needed. It is built fro
 - **Your partner in your world:** a stand-in of their character that walks, runs and sprints as they do, jumps and climbs when they do, and snaps to them when it falls too far behind.
 - **Weapons:** the stand-in holds their weapon, raises it where they aim, and fires when they fire, with muzzle flash, tracer and sound. Those shots never hurt anyone in your game; their own game decides what they hit.
 - **Health and death:** your partner's health shows in the corner panel, the stand-in dies when they die, and it comes back when they respawn.
-- **Vehicles:** while your partner drives, a copy of their car follows theirs with the stand-in in their seat, with their doors, engine, body damage and siren.
+- **Vehicles:** while your partner drives, a copy of their car follows theirs with the stand-in in their seat, with their doors, engine, body damage and siren. Both the car and the stand-in are played a moment ahead along their speed, by how old their latest state really is (time since it arrived plus half the round trip), so at speed the copy glides beside them instead of trailing and jumping. It's only put back in place when it's further off than 10 m or 0.6 s of their travel, whichever is more.
 - **Riding together:** walk up to the copy of their car and press **H** to get in beside them. If they get into the passenger seat of your car, their stand-in sits there in yours.
 - **Where they are:** a blue blip with their name on your map, a second blip on any waypoint they set, their name and distance over their head (VODKA only), and a corner panel with name, distance, direction, health and stars.
 - **Shared trouble** (the host's rules; see [Playing together](#playing-together)):
@@ -21,11 +21,11 @@ A standalone native mod: no SixM server and no SixM DLLs needed. It is built fro
   - **Shared money:** optional; it splits what you earn.
 - **Cutscenes:** the stand-in hides while either of you is in a cutscene or a fade.
 - **Time and weather:** the guest follows the host's clock, date and weather (this can be turned off). They go back to normal when the session ends.
-- **The host's world on the guest:** the host is in charge. Within about 250 m of the host, the guest's own street people and traffic are switched off. The guest then sees copies of the host's peds and cars, where the host's game has them, doing what they do there. When the guest hurts one, the hit goes to the host's real one, and the host decides whether it lives. Past about 320 m the guest gets its own street back. `mod coop crowd on|off|status`.
-- **The host's save:** the guest can take the host's newest story save and load it, so both play from the host's progress. The guest's own saves are backed up first, in VODKA's own backup format (`saves-backup-v1-…`), and `mod coop save undo` puts them back. It's off until you turn it on: `mod coop save follow on` fetches the save whenever the host saves, and `mod coop save get` fetches it once. Loading only happens from the menu or `mod coop save load`, because unsaved progress is lost. It finds the saves itself on VODKA (`LARP_DATA_DIR`, a `data` folder beside `vodka.exe`, or `%LOCALAPPDATA%\larp\data`) and on Larp (`Larp\data`); `mod coop save dir <path>` sets the folder by hand.
+- **The host's world on the guest:** the host is in charge. Within about 250 m of the host, the guest's own street people and traffic are switched off: no new ones are made, and the ones already there are hidden (never deleted, and shown again when the guest leaves). The guest then sees copies of the host's peds and cars, where the host's game has them, doing what they do there. When the guest hurts one, the hit goes to the host's real one, and the host decides whether it lives. Past about 320 m the guest gets its own street back. On VODKA the copies are made more slowly (each one holds the game a few frames there), and while the guest drives fast only nearby vehicles are copied. `mod coop crowd on|off|status`.
+- **The host's save:** the guest can take the host's newest story save and load it, so both play from the host's progress. The guest's own saves are backed up first, in VODKA's own backup format (`saves-backup-v1-…`), and `mod coop save undo` puts them back. It's off until you turn it on: `mod coop save follow on` fetches the save whenever the host saves, and `mod coop save get` fetches it once. Loading only happens from the menu or `mod coop save load`, because unsaved progress is lost. The first ask says that you'll then play the host's character, the same one as the host (the game can't switch you back yet), and a second ask within 15 s loads it. It finds the saves itself on VODKA (`LARP_DATA_DIR`, a `data` folder beside `vodka.exe`, or `%LOCALAPPDATA%\larp\data`) and on Larp (`Larp\data`); `mod coop save dir <path>` sets the folder by hand.
 - **The host's story:** both games list the scripts they run. When the host starts something the guest isn't running (usually a mission), the guest is told, and the guest is warned when it starts something of its own. `mod coop follow status|list`. On Larp, `mod coop follow strict on` also stops the guest's game from starting scripts the host isn't running. It's experimental, and not available on VODKA (ViceHook can't refuse a script start).
 - **Go to partner:** teleports you to two metres behind them.
-- **Reconnects:** a guest whose game restarted can join again straight away. If the link drops, the guest keeps trying for 2 minutes, and your partner's stand-in waits frozen where it was until they're back.
+- **Reconnects:** a guest whose game restarted can join again straight away. If the link drops, the guest keeps trying for 2 minutes, and your partner's stand-in waits frozen where it was until they're back. The same happens when they go quiet without the link dropping, as on a loading screen (their game sends nothing then on VODKA): after 15 s the stand-in waits where it is instead of being deleted and made again, and the guest's copies of the host's street wait too. On VODKA the link allows 2 minutes of silence, since a story load can take over a minute.
 - **No port forwarding (hole punching):** both players type each other's public IP and start at the same time. It works with most home routers, not all.
 - **Bring your partner to you:** ask, and they press **H** to come (they can refuse). After a cutscene, the guest is offered a jump to the host if they're more than 100 m away.
 - **Watch while down:** while you're down or dead, the camera follows your partner until you're back up.
@@ -35,6 +35,7 @@ A standalone native mod: no SixM server and no SixM DLLs needed. It is built fro
 - **What your partner is doing:** the corner panel says when they're paused, loading or in a cutscene.
 - **Character switches:** if the story switches you both to the same character, the mod offers to switch you to the other one (experimental).
 - **Version check:** a host refuses a different protocol and names both versions. A different build with the same protocol gets a warning.
+- **Sending a log:** if your last game crashed, the mod says so when your partner joins. `mod coop log send` (or the co-op menu, Send a log to my partner) sends that log, with the game's crash report at its top, to your partner, whose game keeps it in its `logs` folder as `partner-<name>-<file>`. `mod coop log send current` sends this game's log. Nothing is sent unless you ask.
 - **Session summary:** when a session ends, the log gets a short report: length, link quality, downs, revives, rides and each feature's counts.
 
 ## Not yet
@@ -63,6 +64,7 @@ All of this builds and passes its tests. These features use natives nobody has c
 - hole punching across real routers;
 - the host's world on the guest (`crowd.rs`): `GET_PED_NEARBY_VEHICLES` (whose result is read in either of two possible forms; anything odd switches it off), `GET_ENTITY_POPULATION_TYPE`, `IS_ENTITY_A_MISSION_ENTITY`, `IS_PED_A_PLAYER`, `SET_CREATE_RANDOM_COPS`, `SET_RANDOM_TRAINS`, `SET_RANDOM_BOATS`, and the door locks;
 - the host's save (`savesync.rs`): whether `_REQUEST_STORY_RESUME` picks up a save written while the game runs, and whether it loads the host's one and not a newer save of the guest's. If not, quit to the main menu and use Load Game, or restart the game;
+- the guest's own street being held off: the `*_DENSITY_MULTIPLIER_THIS_FRAME` natives, and hiding people and cars with `SET_ENTITY_VISIBLE`, `SET_ENTITY_COLLISION` and `FREEZE_ENTITY_POSITION`;
 - the date (`GET_CLOCK_DAY_OF_MONTH`, `GET_CLOCK_MONTH`, `GET_CLOCK_YEAR`, `SET_CLOCK_DATE`) and the script list (`SCRIPT_THREAD_ITERATOR_*`, `_GET_HASH_OF_THREAD`). Each turns itself off if the game gives nonsense.
 
 The log notes each of these as it happens. Please send it after trying them.
@@ -266,6 +268,44 @@ This writes `merged-host.log` beside the first log. The tool uses the clock-offs
 
 **Logs contain both players' IP addresses.** Share them only with people you'd give those to.
 
+## Testing each update
+
+After every change, run:
+
+```powershell
+tools\test.ps1
+```
+
+It builds the workspace, runs every test, runs clippy (any warning in `mods\` or `crates\` fails), builds the release, and runs the log checker's self-test. At the end it prints a PASS/FAIL table. Only a failed build stops it early.
+
+Switches:
+
+- `-Install`: copies the release into the game. In VODKA's mods folder (`-VodkaMods`, default `E:\Gta6lol\New folder\VODKA\mods`) it becomes `gta6coop.asi`, with the `.pdb` beside it. The old one is kept as `gta6coop.asi.bak`. If `E:\Gta6lol\Larp\mods` exists (`-LarpMods`), it goes there as `gta6coop.dll`. It refuses while the game is running.
+- `-Log PATH` or `-LatestLog`: checks a game log, the given one or the newest in `<VodkaMods>\gta6coop\logs`. If the game crashed after that log began, it also shows the last crash from `crashes.log` (`-CrashLog`).
+- `-Bot`: starts `coop-bot host --crowd 12` (`-Crowd N`) in a new window, and prints what to do in the game: join `127.0.0.1`, watch the street, shoot one copy, drive fast for a minute, then leave. The bot's `tour` now also drives fast (`fast`) and goes quiet for 25 s like a loading screen.
+
+A typical round: `tools\test.ps1 -Install -Bot`, play, close the game, then `tools\test.ps1 -LatestLog`.
+
+The log checker also runs on its own:
+
+```powershell
+python tools\check_log.py path\to\coop-....log [--since 2026-12-17T15:00:00Z] [--json]
+```
+
+It lists:
+
+- warnings and errors, by area;
+- panics;
+- frame gaps and the mod's own work time. A gap the mod logged as a pause doesn't count. Otherwise, over 1 s fails and over 250 ms warns;
+- how often your partner's states went stale and the stand-in was removed;
+- car copy snaps: how many, the most in any minute (over 20 warns: the car jumps about) and how far. Your 0.2.0 session had 75 in one minute;
+- behaviour checks added in 0.2.1: the stand-in waiting through a silence instead of being deleted, the guest's own street hidden and shown again, the save load warning about the shared character, and logs sent or received. A 0.2.0 behaviour seen in the log (the stand-in deleted for silence, the guest's own street deleted) is named;
+- natives missing in this build;
+- the first answers of natives not yet confirmed in this build. **Send these.**
+- the session summary's crowd, savesync and follow lines.
+
+It exits with 1 when something failed.
+
 ## Testing alone
 
 `coop-bot` is a fake second player. It speaks the mod's own link, so to the game it's just another player: it plays the other protagonist and moves around you, based on the positions your game sends it. It runs in a terminal on the same PC as the game.
@@ -293,6 +333,7 @@ Options:
 - `--code CODE`: the session code, if one is set.
 - `--name NAME`: the bot's name.
 - `--log DIR`: where its log goes (default `bot-logs`).
+- `--crowd N`: when hosting, start with a crowd of N (see `crowd` below).
 
 While it runs, type commands into its window (`help` lists them):
 
@@ -302,7 +343,8 @@ While it runs, type commands into its window (`help` lists them):
 | `drive` | The stand-in driving circles in a car. It uses the last car you were in, or `car HEX`. |
 | `lag 200`, `jitter 150`, `loss 30`, `calm` | Late, uneven and lost position updates, and back to normal. |
 | `freeze 70` | The other PC hanging. The game drops it after 60 s, then `rejoin`. |
-| `quiet 20` | A loading screen: no positions, but the link stays up. |
+| `quiet 20` | A loading screen: no positions, but the link stays up. Past 15 s the stand-in should wait frozen where it is, not be deleted. |
+| `fast`, `fast off` | Drive mode at 35 m/s in a 120 m circle: the car copy should glide, and the log's car snaps stay few (`check_log.py` reports them per minute). |
 | `scene`, `dead` | The partner in a cutscene (the stand-in hides), or dead. |
 | `role jason`, `model 0` | A character swap, and a model the game has to fall back from. |
 | `teleport` | The partner jumping 300 m away and back. |
@@ -324,7 +366,11 @@ While it runs, type commands into its window (`help` lists them):
 | `give health 25`, `give ammo`, `give weapon` | The bot gives you something. Your gifts to it show in its window. |
 | `wheel` | The bot asks to drive your car (you drive, it rides): press **H** to let it. |
 | `activity paused`, `activity cutscene`, `activity free` | What the corner panel says your partner is doing. |
-| `tour` | **Everything in turn**, about 4 minutes: walking, running, jumping, aiming, shooting, health, wanted, waypoint, down (revive it), riding, a quick line, a ping, a gift, bring, activity. Each step says in the bot's window what you should see and puts a mark in both logs. Press **Home** when something looks wrong. `tour off` stops it. |
+| `crowd 12`, `crowd off` | When the bot hosts: **the host's street on the guest**. The bot tells the game to follow the host's crowd, then sends 12 made-up people and cars (up to 48) ten times a second, as a host's game sends its own: half are cars with a driver each, driving slow circles 30-80 m around you, the rest are people walking. Your game should hide its own street near you and show these instead. If you go over 150 m away, they move to you. `crowd off` should bring your own street back. |
+| `crowd kill`, `crowd cops` | One of the walkers drops dead; one car becomes a police car with its siren on. When you shoot or hit a copy, the bot's window prints `IMPACT` with what it has left, and a walker at 0 health dies. |
+| `crowd car HEX`, `crowd ped HEX` | The crowd's models. By default the cars are the last car you were in (get in one once), and the people are the protagonist you are *not* playing: a copy of your own model would be invisible. Until there's a car model, only the walkers are sent. |
+| `sendlog`, `sendlog PATH` | Sends the bot's log (or any file, its last 256 KB) to the game, as a partner's log. A log the game sends comes back to the bot as `bot-logs\partner-<name>`. |
+| `tour` | **Everything in turn**, about 4 minutes: walking, running, jumping, aiming, shooting, health, wanted, waypoint, down (revive it), riding, a quick line, a ping, a gift, bring, activity. When the bot hosts, also the crowd: it appears, one dies, one car turns police, and it goes. Each step says in the bot's window what you should see and puts a mark in both logs. Press **Home** when something looks wrong. `tour off` stops it. |
 | `status`, `rejoin`, `quit` | `quit` says goodbye; closing the window makes the game time out instead. |
 
 The bot writes a log in the mod's own format, so `tools\merge_logs.py` merges it with the game's log as if it came from a second player.
@@ -359,6 +405,9 @@ These cover:
 - the log's line format and UTC times
 - the stand-in's movement decisions
 - the link read once a frame with no thread (as under ViceHook), and the menu's typing fields and key names
-- the test bot: joining and following a host, lost updates, markers, being timed out when frozen, hosting and sending the clock, and its log
+- the test bot: joining and following a host, lost updates, markers, being timed out when frozen, hosting and sending the clock, its crowd (the round's cars, drivers and walkers, hits, deaths, police cars, crowd off), sending its log, and its log
+- the log checker: `python tools\check_log.py --selftest`
+
+To run all of these with the lints and the release build, see "Testing each update".
 
 Nothing here has been run inside the game yet: the natives it calls are ones SixM uses live, but the first real test is the game against `coop-bot`, then two players in the game.

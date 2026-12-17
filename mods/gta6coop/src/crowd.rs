@@ -66,6 +66,26 @@ const NATIVES: &[(&str, u64)] = &[
     ("SET_CREATE_RANDOM_COPS", n::SET_CREATE_RANDOM_COPS),
     ("SET_RANDOM_TRAINS", n::SET_RANDOM_TRAINS),
     ("SET_RANDOM_BOATS", n::SET_RANDOM_BOATS),
+    (
+        "_SET_PED_DENSITY_MULTIPLIER_THIS_FRAME",
+        n::_SET_PED_DENSITY_MULTIPLIER_THIS_FRAME,
+    ),
+    (
+        "SET_SCENARIO_PED_DENSITY_MULTIPLIER_THIS_FRAME",
+        n::SET_SCENARIO_PED_DENSITY_MULTIPLIER_THIS_FRAME,
+    ),
+    (
+        "SET_VEHICLE_DENSITY_MULTIPLIER_THIS_FRAME",
+        n::SET_VEHICLE_DENSITY_MULTIPLIER_THIS_FRAME,
+    ),
+    (
+        "SET_RANDOM_VEHICLE_DENSITY_MULTIPLIER_THIS_FRAME",
+        n::SET_RANDOM_VEHICLE_DENSITY_MULTIPLIER_THIS_FRAME,
+    ),
+    (
+        "SET_PARKED_VEHICLE_DENSITY_MULTIPLIER_THIS_FRAME",
+        n::SET_PARKED_VEHICLE_DENSITY_MULTIPLIER_THIS_FRAME,
+    ),
     ("GET_ENTITY_POPULATION_TYPE", n::GET_ENTITY_POPULATION_TYPE),
     ("IS_ENTITY_A_MISSION_ENTITY", n::IS_ENTITY_A_MISSION_ENTITY),
     ("IS_PED_IN_COMBAT", n::IS_PED_IN_COMBAT),
@@ -91,6 +111,7 @@ const IN_COMBAT: u32 = 3;
 const A_PLAYER: u32 = 4;
 const LOCK_STATUS: u32 = 5;
 const RANDOM_COPS: u32 = 7;
+const THIS_FRAME: u32 = 9;
 const NEARBY_PEDS: u32 = 8;
 
 // ---- The host.
@@ -131,6 +152,17 @@ const MAX_COPIES: usize = MAX_ENTS;
 const SPAWN_RANGE: f32 = 220.0;
 /// The least time between two spawns (ViceHook's block the fiber a while).
 const SPAWN_GAP: Duration = Duration::from_millis(150);
+/// Under ViceHook a spawn holds the game for a few frames, so copies come
+/// slower there, and slower still while this player moves fast (driving
+/// through traffic made the guest's game stall for seconds in 0.2.0).
+const SPAWN_GAP_VICEHOOK: Duration = Duration::from_millis(450);
+const SPAWN_GAP_FAST: Duration = Duration::from_millis(900);
+/// This player moves fast above this (m/s): only vehicles are copied,
+/// and only nearer ones.
+const FAST_MPS: f32 = 15.0;
+const SPAWN_RANGE_FAST: f32 = 140.0;
+/// At most this many of this game's own entities are hidden at once.
+const HIDE_MAX: usize = 256;
 /// How many of the nearest waiting copies have their model asked for.
 const LOAD_AHEAD: usize = 4;
 /// How long a queued (larp) spawn is looked for, and how long a failed copy
@@ -144,6 +176,9 @@ const MODEL_RETRY: Duration = Duration::from_secs(30);
 /// Without this player, the host's world or the two places, everything is
 /// held as it is this long before it is all taken down.
 const MISSING_GRACE: Duration = Duration::from_secs(2);
+/// No round at all from the host for this long: it is quiet (loading), and
+/// its copies wait rather than being dropped one by one.
+const HOST_QUIET: Duration = Duration::from_secs(1);
 const FIND_RADIUS: f32 = 4.0;
 /// Copies moved, checked and hurt-tested each frame, in turn.
 const MOVE_BUDGET: usize = 24;
@@ -166,7 +201,7 @@ const ORDER_MOVE_M: f32 = 1.5;
 /// The guest's own street near it is looked over this often, and at most
 /// this many of its entities are deleted a frame.
 const CLEAR_EVERY: Duration = Duration::from_millis(250);
-const DELETE_PER_FRAME: usize = 3;
+const HIDE_PER_FRAME: usize = 6;
 /// The population switches are set again this often while inside, in case
 /// something else turned them back.
 const REASSERT_EVERY: Duration = Duration::from_secs(5);
@@ -452,6 +487,24 @@ impl Reaper {
 fn mission_entity(m: &Mod, e: Guid) -> Option<bool> {
     nat!(m, IS_ENTITY_A_MISSION_ENTITY, &Args::new().guid(e)).map(|r| r.bool())
 }
+
+/// Hides one of this game's own entities (or shows it again): out of
+/// sight, held still (so it can't fall through the map without collision)
+/// and without collision.
+fn hide(m: &Mod, g: Guid, hidden: bool) {
+    if hidden {
+        world::freeze(m, g, true);
+        world::set_visible(m, g, false);
+        world::set_collision(m, g, false);
+    } else {
+        world::set_collision(m, g, true);
+        world::set_visible(m, g, true);
+        world::freeze(m, g, false);
+    }
+}
+
+/// Hidden entities checked for still being there per look.
+const HIDDEN_CHECKS: usize = 32;
 
 /// The first answer of each untested native, logged once.
 #[derive(Default)]
@@ -854,6 +907,17 @@ pub struct Crowd {
     last_spawn: Option<Instant>,
     turn: usize,
     doomed: VecDeque<(Guid, bool)>,
+    /// This game's own entities hidden near the host (whether a vehicle).
+    /// They are never deleted: deleting what the game's population owns
+    /// is what likely crashed guests in 0.2.0.
+    hidden: HashMap<Guid, bool>,
+    hidden_turn: usize,
+    /// When the host's last round came, and whether its going quiet is
+    /// logged.
+    last_round: Option<Instant>,
+    quiet_logged: bool,
+    /// This player's speed, m/s, at the last guest step.
+    speed: f32,
     cleared_at: Option<Instant>,
     lead: f32,
     rtt_at: Option<Instant>,
@@ -879,6 +943,11 @@ impl Default for Crowd {
             last_spawn: None,
             turn: 0,
             doomed: VecDeque::new(),
+            hidden: HashMap::new(),
+            hidden_turn: 0,
+            last_round: None,
+            quiet_logged: false,
+            speed: 0.0,
             cleared_at: None,
             lead: 0.05,
             rtt_at: None,
@@ -1329,6 +1398,11 @@ impl Crowd {
             self.thinned = true;
             self.thinned_at = Some(now);
         }
+        self.suppress_this_frame(m);
+        self.speed = f.me_state.map_or(0.0, |s| {
+            let [x, y, z] = s.vel;
+            (x * x + y * y + z * z).sqrt()
+        });
         if self
             .rtt_at
             .is_none_or(|t| now.saturating_duration_since(t) > RTT_EVERY)
@@ -1341,9 +1415,30 @@ impl Crowd {
                 .map_or(0.05, |ms| (ms / 2000.0).clamp(0.0, 0.5));
         }
 
+        if !rounds.is_empty() {
+            self.last_round = Some(now);
+        }
         self.take(m, rounds, now);
-        for id in stale_ids(self.copies.iter().map(|(id, c)| (*id, c.heard)), now) {
-            self.drop_copy(m, id, "not heard of");
+        // When the whole host goes quiet (a loading screen there), the copies
+        // wait as they are; only ones the host stopped sending are dropped.
+        // Quiet means the host sends nothing at all, its player states too: an
+        // empty street (no rounds, as the host sends none then) is not quiet.
+        let host_quiet = self.last_round.is_some_and(|t| now.saturating_duration_since(t) > HOST_QUIET)
+            && f.partner.state_age.is_none_or(|a| a > HOST_QUIET);
+        if host_quiet && !self.quiet_logged {
+            self.quiet_logged = true;
+            dlog!(Info, "crowd", "nothing from the host for {} s: its street waits as it is", HOST_QUIET.as_secs());
+        } else if !host_quiet && self.quiet_logged {
+            self.quiet_logged = false;
+            dlog!(Info, "crowd", "the host's street is coming again");
+            for c in self.copies.values_mut() {
+                c.heard = now;
+            }
+        }
+        if !host_quiet {
+            for id in stale_ids(self.copies.iter().map(|(id, c)| (*id, c.heard)), now) {
+                self.drop_copy(m, id, "not heard of");
+            }
         }
 
         let my_car = world::vehicle_of(m, me);
@@ -1351,7 +1446,7 @@ impl Crowd {
             .me_state
             .map(|s| v3(s.pos))
             .or_else(|| world::coords(m, me));
-        if let Some(me_at) = me_at {
+        if let Some(me_at) = me_at.filter(|_| !host_quiet) {
             self.spawn_next(m, me_at, now);
         }
         self.find_orphans(m, Some(me));
@@ -1364,7 +1459,7 @@ impl Crowd {
         };
         let mut ids: Vec<u16> = self.copies.keys().copied().collect();
         ids.sort_unstable();
-        if !ids.is_empty() {
+        if !ids.is_empty() && !host_quiet {
             let start = self.turn % ids.len();
             let take = ids.len().min(MOVE_BUDGET);
             self.turn = start + take;
@@ -1413,9 +1508,18 @@ impl Crowd {
             self.find_asked(m, id, at, since, vehicle, model, now);
             return;
         }
+        let fast = self.speed > FAST_MPS;
+        let gap = if fast {
+            SPAWN_GAP_FAST
+        } else if crate::vicehook::active() {
+            SPAWN_GAP_VICEHOOK
+        } else {
+            SPAWN_GAP
+        };
+        let range = if fast { SPAWN_RANGE_FAST } else { SPAWN_RANGE };
         if self
             .last_spawn
-            .is_some_and(|t| now.saturating_duration_since(t) < SPAWN_GAP)
+            .is_some_and(|t| now.saturating_duration_since(t) < gap)
         {
             return;
         }
@@ -1432,8 +1536,11 @@ impl Crowd {
                 !c.ent.has(ent::DEAD) && now.saturating_duration_since(c.heard) < FRESH
             })
             .filter(|(_, c)| c.ent.car.is_none_or(|cid| have(cid).is_some()))
+            // Moving fast, people on foot are passed in a moment: only
+            // vehicles (and the people in them) are made.
+            .filter(|(_, c)| !fast || c.vehicle() || c.ent.car.is_some())
             .map(|(id, c)| (*id, world::flat_distance(v3(c.ent.pos), me_at)))
-            .filter(|(_, d)| *d <= SPAWN_RANGE)
+            .filter(|(_, d)| *d <= range)
             .collect();
         for id in spawn_order(cands).into_iter().take(LOAD_AHEAD) {
             let Some(c) = self.copies.get(&id) else {
@@ -1613,8 +1720,11 @@ impl Crowd {
         }
     }
 
-    /// Deletes what is left of this game's own street near this player, a
-    /// few a frame.
+    /// Hides what is left of this game's own street near this player, a
+    /// few a frame: out of sight and without collision. Nothing the game's
+    /// population owns is deleted; with the density at 0 the game lets
+    /// those go by itself, and anything still here is shown again when this
+    /// player leaves the host's street.
     fn thin(&mut self, m: &Mod, me: Guid, now: Instant) {
         let ours: HashSet<Guid> = self.copies.values().filter_map(Mirror::have).collect();
         if self
@@ -1622,6 +1732,28 @@ impl Crowd {
             .is_none_or(|t| now.saturating_duration_since(t) > CLEAR_EVERY)
         {
             self.cleared_at = Some(now);
+            // Forget the hidden ones the game has let go, a few per look.
+            let check: Vec<Guid> = self.hidden.keys().copied().skip(self.hidden_turn % self.hidden.len().max(1)).take(HIDDEN_CHECKS).collect();
+            self.hidden_turn = self.hidden_turn.wrapping_add(HIDDEN_CHECKS);
+            for g in check {
+                if !world::exists(m, g) {
+                    self.hidden.remove(&g);
+                }
+            }
+            // A hidden car this player got into is shown again.
+            if let Some(car) = world::vehicle_of(m, me)
+                && self.hidden.remove(&car).is_some()
+            {
+                hide(m, car, false);
+                for s in -1..world::passenger_seats(m, car) {
+                    if let Some(p) = world::ped_in_seat(m, car, s)
+                        && self.hidden.remove(&p).is_some()
+                    {
+                        hide(m, p, false);
+                    }
+                }
+                dlog!(Info, "crowd", "this player got into a hidden car {car}: shown again");
+            }
             for vehicles in [false, true] {
                 let (bit, name) = if vehicles {
                     (NEARBY_VEHICLES, "GET_PED_NEARBY_VEHICLES")
@@ -1641,6 +1773,7 @@ impl Crowd {
                 };
                 for g in list {
                     if !ours.contains(&g)
+                        && !self.hidden.contains_key(&g)
                         && !self.reaper.spared(g)
                         && !self.doomed.iter().any(|(d, _)| *d == g)
                         && self.doomed.len() < NEARBY_MAX as usize
@@ -1651,11 +1784,16 @@ impl Crowd {
             }
         }
         let mut done = 0;
-        while done < DELETE_PER_FRAME {
+        while done < HIDE_PER_FRAME && self.hidden.len() < HIDE_MAX {
             let Some((g, vehicle)) = self.doomed.pop_front() else {
                 break;
             };
-            if ours.contains(&g) || self.reaper.spared(g) || !world::exists(m, g) {
+            if ours.contains(&g)
+                || self.hidden.contains_key(&g)
+                || self.reaper.spared(g)
+                || g == me
+                || !world::exists(m, g)
+            {
                 continue;
             }
             done += 1;
@@ -1678,15 +1816,31 @@ impl Crowd {
                 dlog!(
                     Debug,
                     "crowd",
-                    "deleting ambient {} {g}: population type {kind:?}",
+                    "hiding this game's own {} {g}: population type {kind:?}",
                     if vehicle { "vehicle" } else { "ped" }
                 );
             }
             if vehicle {
-                let seats = world::passenger_seats(m, g);
-                if (-1..seats).any(|s| world::ped_in_seat(m, g, s).is_some()) {
-                    // Its people go first; the vehicle on a later look.
+                // The player's own car, or one a copy or the stand-in sits
+                // in, stays.
+                if self.reaper.me.is_some_and(|p| world::vehicle_of(m, p) == Some(g)) {
                     continue;
+                }
+                let seats = world::passenger_seats(m, g);
+                let people: Vec<Guid> = (-1..seats)
+                    .filter_map(|s| world::ped_in_seat(m, g, s))
+                    .collect();
+                if people
+                    .iter()
+                    .any(|p| *p == me || ours.contains(p) || self.reaper.spared(*p))
+                {
+                    continue;
+                }
+                for p in people {
+                    if let std::collections::hash_map::Entry::Vacant(e) = self.hidden.entry(p) {
+                        hide(m, p, true);
+                        e.insert(false);
+                    }
                 }
             } else {
                 let player = nat!(m, IS_PED_A_PLAYER, &Args::new().guid(g)).map(|r| r.bool());
@@ -1696,15 +1850,69 @@ impl Crowd {
                     continue;
                 }
                 if let Some(car) = world::vehicle_of(m, g)
-                    && (ours.contains(&car) || self.reaper.protect.contains(&car))
+                    && (ours.contains(&car) || self.reaper.spared(car))
                 {
                     continue;
                 }
             }
-            if self.reaper.delete(m, g, vehicle) {
-                self.counts.cleared += 1;
+            hide(m, g, true);
+            self.hidden.insert(g, vehicle);
+            self.counts.cleared += 1;
+        }
+    }
+
+    /// Shows again every one of this game's own entities hidden here.
+    fn unhide_all(&mut self, m: &Mod) {
+        if self.hidden.is_empty() {
+            return;
+        }
+        let mut shown = 0;
+        for (g, _) in self.hidden.drain() {
+            if world::exists(m, g) {
+                hide(m, g, false);
+                shown += 1;
             }
         }
+        dlog!(
+            Info,
+            "crowd",
+            "showed {shown} of this game's own people and vehicles again"
+        );
+    }
+
+    /// The density multipliers the game resets each frame: 0 while this
+    /// player is in the host's street.
+    fn suppress_this_frame(&mut self, m: &Mod) {
+        let a = nat!(
+            m,
+            _SET_PED_DENSITY_MULTIPLIER_THIS_FRAME,
+            &Args::new().float(0.0)
+        );
+        nat!(
+            m,
+            SET_SCENARIO_PED_DENSITY_MULTIPLIER_THIS_FRAME,
+            &Args::new().float(0.0)
+        );
+        nat!(
+            m,
+            SET_VEHICLE_DENSITY_MULTIPLIER_THIS_FRAME,
+            &Args::new().float(0.0)
+        );
+        nat!(
+            m,
+            SET_RANDOM_VEHICLE_DENSITY_MULTIPLIER_THIS_FRAME,
+            &Args::new().float(0.0)
+        );
+        nat!(
+            m,
+            SET_PARKED_VEHICLE_DENSITY_MULTIPLIER_THIS_FRAME,
+            &Args::new().float(0.0)
+        );
+        self.firsts.log(
+            THIS_FRAME,
+            "the *_DENSITY_MULTIPLIER_THIS_FRAME natives",
+            || if a.is_some() { "called".into() } else { "could not be called".into() },
+        );
     }
 
     /// The population switches: off (`false`) near the host, back on after.
@@ -1805,6 +2013,7 @@ impl Crowd {
         self.counts.removed += self.copies.len() as u64;
         self.copies.clear();
         self.doomed.clear();
+        self.unhide_all(m);
         if self.thinned {
             dlog!(Info, "crowd", "turning this game's own street back on");
             self.set_population(m, true);
@@ -2186,7 +2395,7 @@ impl Feature for Crowd {
             .filter(|c| c.vehicle() && c.have().is_some())
             .count();
         format!(
-            "sharing {}; host: {} sent in {} rounds (last {}, {} followed), hits taken {}; guest: copies {peds} peds {cars} vehicles of {} heard, made {}, failed {}, removed {}, remodelled {}, remade {}, lost {}, killed {}, snaps {}, hits sent {}, own street deleted {}, street entered {} left {}{}",
+            "sharing {}; host: {} sent in {} rounds (last {}, {} followed), hits taken {}; guest: copies {peds} peds {cars} vehicles of {} heard, made {}, failed {}, removed {}, remodelled {}, remade {}, lost {}, killed {}, snaps {}, hits sent {}, own street hidden {}, street entered {} left {}{}",
             if self.on { "on" } else { "off" },
             c.sent,
             c.rounds,

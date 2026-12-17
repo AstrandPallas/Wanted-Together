@@ -26,7 +26,8 @@ pub const MAX_TEST_TEXT: usize = 120;
 
 /// Bumped whenever a message changes shape. Host and guest must match.
 /// 5: the host-authoritative world (entities, scripts, the save).
-pub const PROTOCOL: u32 = 5;
+/// 6: logs sent to the partner (`LogPart`)
+pub const PROTOCOL: u32 = 6;
 /// The UDP port a host listens on unless told otherwise.
 pub const DEFAULT_PORT: u16 = 30140;
 /// The largest packet sent or read. Well under a typical path MTU.
@@ -499,6 +500,11 @@ pub struct SaveOffer {
 pub const MAX_SAVE: u32 = 16 * 1024 * 1024;
 /// Bytes of a save in one [`Msg::SaveChunk`] (base64 makes them 1024).
 pub const SAVE_CHUNK: usize = 768;
+/// Bytes of a log in one [`Msg::LogPart`], and the most sent at once.
+pub const LOG_CHUNK: usize = 768;
+pub const MAX_LOG: usize = 256 * 1024;
+/// The longest log name sent.
+pub const MAX_LOG_NAME: usize = 64;
 /// The longest save container or file name kept.
 pub const MAX_SAVE_NAME: usize = 64;
 
@@ -693,6 +699,9 @@ pub enum Msg {
     SaveChunk { id: u32, at: u32, data: String },
     /// Guest to host: save `id` arrived whole and checked (`ok`), or not.
     SaveDone { id: u32, ok: bool },
+    /// Either way: part `part` of `parts` of a log file `name` this player
+    /// chose to send (`id` new for each sending), base64.
+    LogPart { id: u32, part: u16, parts: u16, name: String, data: String },
     /// Hole punching: sent to the other side's address before the link is
     /// up, so each router lets the other's packets in. Ignored on arrival.
     Punch,
@@ -921,6 +930,7 @@ mod tests {
                 data: b64_encode(&[0xff; SAVE_CHUNK]),
             },
             Msg::SaveDone { id: 18, ok: true },
+            Msg::LogPart { id: 4, part: 341, parts: 342, name: "coop-20261217-142648.log".into(), data: b64_encode(&[b'x'; LOG_CHUNK]) },
             Msg::Punch,
             Msg::Bye,
         ] {

@@ -36,13 +36,23 @@ const RETRY_AFTER: Duration = Duration::from_secs(3);
 const FIND_RADIUS: f32 = 4.0;
 /// States older than this: the stand-in stands still.
 const STALE: Duration = Duration::from_secs(2);
-/// States older than this: the stand-in is removed.
+/// States older than this: the stand-in is held where it is.
 const GONE: Duration = Duration::from_secs(15);
 /// On foot, further than this from where it should be: put it there (m).
 const SNAP_M: f32 = 6.0;
 const SNAP_Z_M: f32 = 3.0;
-/// A car further than this from where it should be: put it there (m).
+/// A car further than this from where it should be: put it there (m), or
+/// further at speed: [`CAR_SNAP_S`] seconds of their travel.
 const CAR_SNAP_M: f32 = 10.0;
+const CAR_SNAP_S: f32 = 0.6;
+/// The most a car copy is pushed beyond their velocity to close a gap (m/s).
+const CAR_PULL_MAX: f32 = 8.0;
+/// Their state is played this far ahead at most (s): an older one is not
+/// guessed further.
+const PREDICT_MAX_S: f32 = 0.5;
+/// A state is sampled up to this long before it is sent (half the 50 ms
+/// sampling gap).
+const SAMPLE_DELAY_S: f32 = 0.025;
 /// How far ahead (s) the stand-in aims along the player's velocity.
 const LEAD_S: f32 = 0.6;
 /// Above this horizontal speed the player counts as moving (m/s).
@@ -319,6 +329,9 @@ struct Looks {
 }
 
 pub struct Partner {
+    /// Half the round trip to the partner (s): with a state's age since it
+    /// arrived, how old it really is.
+    one_way_s: f32,
     ped: Slot,
     car: Slot,
     last_order: Option<(Instant, Order)>,
@@ -365,6 +378,7 @@ pub struct Partner {
 impl Default for Partner {
     fn default() -> Self {
         Partner {
+            one_way_s: 0.0,
             ped: Slot::Empty,
             car: Slot::Empty,
             last_order: None,
@@ -393,6 +407,11 @@ impl Default for Partner {
 }
 
 impl Partner {
+    /// The link's round trip, for how old their states really are.
+    pub fn set_round_trip(&mut self, rtt_ms: Option<f32>) {
+        self.one_way_s = rtt_ms.map_or(0.0, |ms| (ms / 2000.0).clamp(0.0, 0.3));
+    }
+
     /// The stand-in, once there is one.
     pub fn ped(&self) -> Option<Guid> {
         self.ped.guid()
@@ -407,6 +426,10 @@ impl Partner {
     #[allow(clippy::too_many_arguments)]
     pub fn step(&mut self, m: &Mod, me: Option<Guid>, state: Option<&PlayerState>, age: Option<Duration>, role: Option<Role>, local_scene: bool, rules: Rules) {
         let (Some(s), Some(age)) = (state, age) else { return };
+        // Where they are now, not where they were when the state left: moved
+        // on along their velocity by its real age.
+        let ahead = predicted(s, (age.as_secs_f32() + self.one_way_s + SAMPLE_DELAY_S).min(PREDICT_MAX_S));
+        let s = &ahead;
         if self.held {
             if age > STALE {
                 // Still nothing new: everything waits where it is (`GONE`
@@ -417,9 +440,13 @@ impl Partner {
             self.resume(m, age);
         }
         if age > GONE {
+            // Usually a loading screen: under ViceHook their game sends
+            // nothing then. The stand-in waits where it is, as through a
+            // dropped link, rather than being deleted and made again (which
+            // holds this game for a moment); the link's own timeout ends it.
             if !matches!((&self.ped, &self.car), (Slot::Empty, Slot::Empty)) {
-                dlog!(Info, "partner", "nothing new from them for {:.1} s: removing the stand-in", age.as_secs_f32());
-                self.remove(m, me);
+                dlog!(Info, "partner", "nothing new from them for {:.1} s (a loading screen?): the stand-in waits where it is", age.as_secs_f32());
+                self.hold(m);
             }
             return;
         }
@@ -1146,7 +1173,8 @@ impl Partner {
         };
         let vel = v3(v.vel);
         let gap = world::flat_distance(car_at, at);
-        if gap > CAR_SNAP_M || (car_at.z - at.z).abs() > SNAP_Z_M {
+        let speed = (vel.x * vel.x + vel.y * vel.y).sqrt();
+        if gap > car_snap_m(speed) || (car_at.z - at.z).abs() > SNAP_Z_M {
             self.counts.car_snaps += 1;
             dlog!(Debug, "partner", "car snap: the copy was {gap:.2} m away ({:.2} m up/down), their speed {:.1} m/s", car_at.z - at.z, (vel.x * vel.x + vel.y * vel.y).sqrt());
             world::place(m, car, at, v.rot[2]);
@@ -1156,8 +1184,8 @@ impl Partner {
         }
         // Their velocity, plus a pull toward where they are now: the copy
         // keeps pace and closes small gaps without jumping.
-        let pull = 1.5;
-        let corrected = Vector3::new(vel.x + (at.x - car_at.x) * pull, vel.y + (at.y - car_at.y) * pull, vel.z + (at.z - car_at.z) * pull);
+        let (px, py, pz) = pull_toward(car_at, at);
+        let corrected = Vector3::new(vel.x + px, vel.y + py, vel.z + pz);
         dlog!(Trace, "partner", "car: gap {gap:.2} m, velocity {} -> {}", debug::v(vel), debug::v(corrected));
         world::set_rotation(m, car, v3(v.rot));
         world::set_velocity(m, car, corrected);
@@ -1320,8 +1348,66 @@ fn ped_out(m: &Mod, ped: Guid, car: Guid) -> Guid {
     car
 }
 
+/// Their state moved `lead_s` seconds on along their velocity (on foot
+/// and in a vehicle).
+pub fn predicted(s: &PlayerState, lead_s: f32) -> PlayerState {
+    let mut p = s.clone();
+    let step = |pos: &mut [f32; 3], vel: [f32; 3]| {
+        for k in 0..3 {
+            pos[k] += vel[k] * lead_s;
+        }
+    };
+    step(&mut p.pos, s.vel);
+    if let Some(v) = &mut p.vehicle {
+        step(&mut v.pos, v.vel);
+    }
+    p
+}
+
+/// How far a car copy may be from where it should be before it is put
+/// there: more at speed, where a state's age is many metres.
+pub fn car_snap_m(speed: f32) -> f32 {
+    CAR_SNAP_M.max(speed * CAR_SNAP_S)
+}
+
+/// The push (m/s) that closes the gap from `from` to `to`, at most
+/// [`CAR_PULL_MAX`] across and half that up and down.
+pub fn pull_toward(from: Vector3, to: Vector3) -> (f32, f32, f32) {
+    let pull = 1.5;
+    let (mut x, mut y) = ((to.x - from.x) * pull, (to.y - from.y) * pull);
+    let flat = (x * x + y * y).sqrt();
+    if flat > CAR_PULL_MAX {
+        x *= CAR_PULL_MAX / flat;
+        y *= CAR_PULL_MAX / flat;
+    }
+    let z = ((to.z - from.z) * pull).clamp(-CAR_PULL_MAX / 2.0, CAR_PULL_MAX / 2.0);
+    (x, y, z)
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_state_is_played_ahead_by_its_age() {
+        let mut st = PlayerState { pos: [0.0, 0.0, 10.0], vel: [40.0, 0.0, 0.0], ..PlayerState::default() };
+        st.vehicle = Some(Vehicle { pos: [1.0, 2.0, 3.0], vel: [0.0, -20.0, 0.0], ..Vehicle::default() });
+        let p = predicted(&st, 0.25);
+        assert_eq!(p.pos, [10.0, 0.0, 10.0]);
+        assert_eq!(p.vehicle.unwrap().pos, [1.0, -3.0, 3.0]);
+        assert_eq!(predicted(&st, 0.0), st);
+    }
+
+    #[test]
+    fn a_fast_car_is_snapped_only_when_far_off_and_pulled_gently() {
+        assert_eq!(car_snap_m(0.0), CAR_SNAP_M);
+        assert_eq!(car_snap_m(40.0), 24.0);
+        let (x, y, z) = pull_toward(Vector3::new(0.0, 0.0, 0.0), Vector3::new(30.0, 40.0, 20.0));
+        assert!(((x * x + y * y).sqrt() - CAR_PULL_MAX).abs() < 1e-3);
+        assert!((x / y - 0.75).abs() < 1e-3, "keeps its direction");
+        assert_eq!(z, CAR_PULL_MAX / 2.0);
+        let (x, y, _) = pull_toward(Vector3::new(0.0, 0.0, 0.0), Vector3::new(1.0, 0.0, 0.0));
+        assert_eq!((x, y), (1.5, 0.0), "a small gap is closed as before");
+    }
+
     use super::*;
 
     fn standing(x: f32, y: f32, heading: f32) -> PlayerState {

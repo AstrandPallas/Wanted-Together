@@ -99,10 +99,11 @@ pub struct Features {
     pub crowd: crate::crowd::Crowd,
     pub savesync: crate::savesync::SaveSync,
     pub follow: crate::follow::Follow,
+    pub logshare: crate::logshare::LogShare,
 }
 
 impl Features {
-    pub fn all(&mut self) -> [&mut dyn Feature; 9] {
+    pub fn all(&mut self) -> [&mut dyn Feature; 10] {
         [
             &mut self.together,
             &mut self.spectate,
@@ -113,10 +114,11 @@ impl Features {
             &mut self.crowd,
             &mut self.savesync,
             &mut self.follow,
+            &mut self.logshare,
         ]
     }
 
-    pub fn all_ref(&self) -> [&dyn Feature; 9] {
+    pub fn all_ref(&self) -> [&dyn Feature; 10] {
         [
             &self.together,
             &self.spectate,
@@ -127,6 +129,7 @@ impl Features {
             &self.crowd,
             &self.savesync,
             &self.follow,
+            &self.logshare,
         ]
     }
 }

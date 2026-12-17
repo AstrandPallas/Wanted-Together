@@ -22,7 +22,11 @@ use std::path::PathBuf;
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
-use coop_net::{Ask, DEFAULT_PORT, Drive, Event, Gift, LINES, Me, PROTOCOL, PlayerState, Role, Rules, Session, Signal, Status, Test, Timing, Vehicle, WorldState, activity, clean_code, clean_name, clean_note, flags, wall_ms};
+mod crowd;
+
+use crowd::{Crowd, Who};
+
+use coop_net::{Ask, DEFAULT_PORT, LOG_CHUNK, MAX_LOG, Drive, Event, Gift, LINES, Me, PROTOCOL, PlayerState, Role, Rules, Session, Signal, Status, Test, Timing, Vehicle, WorldState, activity, clean_code, clean_name, clean_note, flags, wall_ms};
 
 /// Story protagonist model hashes, as the mod has them (`world.rs`).
 const JASON: u64 = 0xfbf1_dae4_1545_b75d;
@@ -55,6 +59,13 @@ const GIFT_AMMO: i32 = 60;
 const BRING_AFTER: Duration = Duration::from_secs(2);
 /// How far ahead of the bot `ping` marks a spot.
 const PING_AHEAD: f32 = 10.0;
+/// `sendlog`: parts sent per round, and how often a round goes.
+const LOG_PARTS_PER_ROUND: usize = 20;
+const LOG_ROUND_EVERY: Duration = Duration::from_millis(50);
+/// A log from the game that stopped coming for this long is taken as it is.
+const LOG_QUIET: Duration = Duration::from_secs(5);
+/// How often the crowd's sending goes in the log.
+const CROWD_LOG_EVERY: Duration = Duration::from_secs(1);
 
 /// One step of the `tour`: the commands it runs, how long it lasts, and
 /// what the player should see.
@@ -83,10 +94,32 @@ const TOUR: &[Step] = &[
     Step { name: "ping", cmds: &["ping"], secs: 10, see: "a marker on a spot 10 m ahead of it" },
     Step { name: "gift", cmds: &["give health 50"], secs: 8, see: "it gives you 50 health (shown even when you are full)" },
     Step { name: "bring", cmds: &["still", "bring"], secs: 20, see: "it asks you to come to it: walk off a little, then say yes: you are moved to where it stands" },
+    Step { name: "fast car", cmds: &["fast on"], secs: 30, see: "it drives a car at 35 m/s in a wide circle round where you stood: the copy glides along, no jumps (needs a car model: get in a car once first)" },
+    Step { name: "loading screen", cmds: &["fast off", "follow", "quiet 25"], secs: 32, see: "it goes silent for 25 s as on a loading screen: it stands frozen where it was and is NOT deleted and made again; then it carries on" },
     Step { name: "mission", cmds: &["follow", "activity mission"], secs: 8, see: "its label says it is in a mission" },
     Step { name: "free roam", cmds: &["activity free"], secs: 6, see: "its label is back to free roaming" },
     Step { name: "done", cmds: &["follow"], secs: 1, see: "back to following. Send both logs" },
 ];
+
+/// The host's street on the guest, when the bot hosts: run before the
+/// tour's last step.
+const CROWD_TOUR: &[Step] = &[
+    Step { name: "crowd", cmds: &["crowd 12"], secs: 30, see: "12 people and cars (6 cars with drivers, 6 walking) appear 30-80 m round you, and none of your own street: your own peds and traffic go" },
+    Step { name: "crowd dead", cmds: &["crowd kill"], secs: 10, see: "one of the walking people drops dead" },
+    Step { name: "crowd police", cmds: &["crowd cops"], secs: 12, see: "one of the cars becomes a police car, siren on" },
+    Step { name: "crowd off", cmds: &["crowd off"], secs: 15, see: "the copies go and your own street comes back" },
+];
+
+/// The tour's steps: with the crowd ones when the bot hosts.
+fn tour_steps(hosting: bool) -> Vec<&'static Step> {
+    let (last, rest) = TOUR.split_last().expect("the tour has steps");
+    let mut steps: Vec<&Step> = rest.iter().collect();
+    if hosting {
+        steps.extend(CROWD_TOUR);
+    }
+    steps.push(last);
+    steps
+}
 
 fn model_of(role: Role) -> u64 {
     match role {
@@ -182,6 +215,8 @@ enum Cmd {
     Calm,
     Freeze(f32),
     Quiet(f32),
+    /// Drive mode at road speed in a wide circle (on), or slow (off).
+    Fast(bool),
     Scene(Option<bool>),
     Dead(Option<bool>),
     Role(Role),
@@ -217,8 +252,42 @@ enum Cmd {
     /// An [`activity`] value to send.
     Activity(u8),
     Armour(i32),
+    Crowd(CrowdCmd),
+    /// Send a file (the bot's own log without a path) to the game.
+    SendLog(Option<String>),
     Rejoin,
     Quit,
+}
+
+/// `crowd ...`: the host's street, when the bot hosts.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum CrowdCmd {
+    /// Start, with this many (or as many as before).
+    On(Option<usize>),
+    Off,
+    Kill,
+    Cops,
+    Car(u64),
+    Ped(u64),
+}
+
+fn parse_crowd(arg: &str) -> Result<CrowdCmd, String> {
+    const HOW: &str = "crowd [N], crowd off, crowd kill, crowd cops, crowd car HEX or crowd ped HEX";
+    let (what, rest) = arg.split_once(char::is_whitespace).map_or((arg, ""), |(w, r)| (w, r.trim()));
+    let hex = || parse_hex(rest).filter(|h| *h != 0).ok_or_else(|| format!("crowd {what} needs a hex model hash"));
+    Ok(match what.to_ascii_lowercase().as_str() {
+        "" | "on" => CrowdCmd::On(None),
+        "off" | "stop" => CrowdCmd::Off,
+        "kill" | "dead" => CrowdCmd::Kill,
+        "cops" | "cop" | "police" => CrowdCmd::Cops,
+        "car" => CrowdCmd::Car(hex()?),
+        "ped" => CrowdCmd::Ped(hex()?),
+        n => match n.parse::<usize>() {
+            Ok(0) => CrowdCmd::Off,
+            Ok(n) => CrowdCmd::On(Some(n.min(crowd::MAX))),
+            Err(_) => return Err(HOW.into()),
+        },
+    })
 }
 
 /// What `give` sends. Ammo and weapons use the bot's weapon, read when sent.
@@ -249,11 +318,16 @@ commands:
   wheel                                      ask to drive the car you are both in
   activity free|mission|cutscene|paused|loading   what the bot says it is doing
   armour N                                   have N armour of 100
+  crowd [N] / crowd off                      when hosting: N (12, up to 48) fake people and cars round you, as the host's street
+  crowd kill / crowd cops                    one of them drops dead / one car turns police, siren on
+  crowd car HEX / crowd ped HEX              the models they use (default: your last car, the other protagonist)
+  sendlog [PATH]                             send a file to the game (default: the bot's own log)
   tour [off]                                 every co-op feature in turn (about 3 minutes), marked in both logs
   lag MS / jitter MS / loss PCT              slow, uneven or lost position updates
   calm                                       lag, jitter and loss back to 0
   freeze SECS                                the bot's PC hangs: nothing sent or answered
   quiet SECS                                 no positions, but still answers (a loading screen)
+  fast [off]                                 drive at 35 m/s in a wide circle (the car copy should glide)
   scene [on|off] / dead [on|off]             in a cutscene / dead
   role jason|lucia                           play the other one
   model HEX / car HEX                        send this model hash / drive this car (0 for none)
@@ -339,6 +413,7 @@ fn parse_cmd(line: &str) -> Result<Cmd, String> {
         "calm" => Cmd::Calm,
         "freeze" => Cmd::Freeze(secs()?),
         "quiet" => Cmd::Quiet(secs()?),
+        "fast" => Cmd::Fast(!arg.eq_ignore_ascii_case("off")),
         "scene" => Cmd::Scene(parse_switch(arg)?),
         "dead" => Cmd::Dead(parse_switch(arg)?),
         "role" => Cmd::Role(Role::parse(arg).ok_or("role jason or role lucia")?),
@@ -388,6 +463,8 @@ fn parse_cmd(line: &str) -> Result<Cmd, String> {
         "wheel" => Cmd::Wheel,
         "activity" => Cmd::Activity(parse_activity(arg).ok_or("activity free, mission, cutscene, paused or loading")?),
         "armour" | "armor" => Cmd::Armour(num("armour, 0 to 100")?.min(MAX_ARMOUR as u32) as i32),
+        "crowd" | "street" => Cmd::Crowd(parse_crowd(arg)?),
+        "sendlog" => Cmd::SendLog((!arg.is_empty()).then(|| arg.to_owned())),
         "rejoin" | "reconnect" => Cmd::Rejoin,
         "quit" | "exit" | "bye" | "q" => Cmd::Quit,
         _ => return Err(format!("unknown command \"{word}\" (help lists them)")),
@@ -477,6 +554,18 @@ struct Settings {
     /// No port forwarding: hosting, punch this address; joining, bind
     /// [`DEFAULT_PORT`] so the host's punches arrive.
     punch: Option<IpAddr>,
+    /// When hosting: start with a crowd of this many.
+    crowd: Option<usize>,
+}
+
+/// A file going to the game with `sendlog`.
+struct LogOut {
+    id: u32,
+    name: String,
+    data: Vec<u8>,
+    next: usize,
+    parts: usize,
+    last: Option<Instant>,
 }
 
 struct Bot {
@@ -499,6 +588,8 @@ struct Bot {
     away: Option<(Instant, [f32; 3])>,
     car: Option<u64>,
     told_no_car: bool,
+    /// Drive mode fast: 35 m/s in a 120 m circle, for the car copy's smoothing.
+    drive_fast: bool,
     scene: bool,
     dead: bool,
     aiming: bool,
@@ -541,6 +632,15 @@ struct Bot {
     told_closed: bool,
     sent: u64,
     dropped: u64,
+
+    /// The host's street (`crowd`), and when its last round went.
+    crowd: Crowd,
+    last_crowd: Instant,
+    last_crowd_log: Option<Instant>,
+    /// Said once each: the crowd waits for the player, or for a car model.
+    told_crowd_wait: bool,
+    told_crowd_no_car: bool,
+    log_out: Option<LogOut>,
 }
 
 fn timing() -> Timing {
@@ -574,6 +674,7 @@ impl Bot {
             still_at: None,
             away: None,
             told_no_car: false,
+            drive_fast: false,
             scene: false,
             dead: false,
             aiming: false,
@@ -608,7 +709,16 @@ impl Bot {
             told_closed: false,
             sent: 0,
             dropped: 0,
+            crowd: Crowd::default(),
+            last_crowd: now,
+            last_crowd_log: None,
+            told_crowd_wait: false,
+            told_crowd_no_car: false,
+            log_out: None,
         };
+        if let Some(n) = bot.set.crowd {
+            bot.command(Cmd::Crowd(CrowdCmd::On(Some(n))), now);
+        }
         bot.connect();
         bot
     }
@@ -685,8 +795,9 @@ impl Bot {
                 Event::Left { name, reason } => {
                     self.log.say("net", &format!("{name} left: {reason}"))
                 }
-                e @ (Event::Impact { .. }
-                | Event::SaveAsked
+                Event::Impact { ent, amount, weapon } => self.impact(ent, amount, weapon),
+                Event::LogReceived { name, bytes, missing } => self.log_received(&name, &bytes, missing),
+                e @ (Event::SaveAsked
                 | Event::SaveOffered(_)
                 | Event::SaveWanted { .. }
                 | Event::SaveDone { .. }) => self.log.say(
@@ -745,6 +856,210 @@ impl Bot {
                 }
                 Event::Payout { amount } => self.log.say("team", &format!("you shared ${amount} with the bot")),
             }
+        }
+    }
+
+    /// The game hit its copy of one of the bot's entities (the crowd).
+    fn impact(&mut self, id: u16, amount: i32, weapon: u32) {
+        let ped = self.crowd_ped().unwrap_or(0);
+        let msg = match self.crowd.impact(id, amount, ped) {
+            Some((Who::Car(i), left, _)) => format!("IMPACT: you hit crowd car #{id} (car {}) for {amount} (weapon {weapon:08x}): body {left} of {}", i + 1, crowd::CAR_BODY),
+            Some((Who::Driver(i), left, _)) => format!("IMPACT: you hit crowd driver #{id} (of car {}) for {amount} (weapon {weapon:08x}): health {left} of {}", i + 1, crowd::PED_HEALTH),
+            Some((Who::Walker(_), left, died)) => format!("IMPACT: you hit crowd ped #{id} for {amount} (weapon {weapon:08x}): health {left} of {}{}", crowd::PED_HEALTH, if died { ": it is DEAD now" } else { "" }),
+            None => format!("IMPACT: you hit entity #{id} for {amount} (weapon {weapon:08x}), which is not one of the bot's crowd"),
+        };
+        self.log.say("crowd", &msg);
+    }
+
+    /// The game sent its log: saved beside the bot's.
+    fn log_received(&mut self, name: &str, bytes: &[u8], missing: u16) {
+        let who = self.session.as_ref().and_then(|s| s.view().partner).map_or_else(|| "the game".to_owned(), |p| p.name);
+        // The link checked the name; checked again, as it names a file.
+        let safe = !name.is_empty() && name.len() <= coop_net::MAX_LOG_NAME && !name.starts_with('.') && name.chars().all(|c| c.is_ascii_alphanumeric() || "-_.".contains(c));
+        if !safe {
+            self.log.say("log", &format!("{who} sent a log named {name:?} ({} bytes): not a name the bot saves as a file", bytes.len()));
+            return;
+        }
+        let path = self.set.log_dir.join(format!("partner-{name}"));
+        match std::fs::create_dir_all(&self.set.log_dir).and_then(|()| std::fs::write(&path, bytes)) {
+            Ok(()) => self.log.say("log", &format!("{who} sent their log {name} ({} bytes, {missing} parts missing): saved to {}", bytes.len(), path.display())),
+            Err(e) => self.log.say("log", &format!("{who} sent their log {name} ({} bytes, {missing} parts missing), but it could not be saved to {}: {e}", bytes.len(), path.display())),
+        }
+    }
+
+    /// The model the crowd's peds use: `crowd ped HEX`, else the protagonist
+    /// the player is not (a ped of the player's own model would not show).
+    fn crowd_ped(&self) -> Option<u64> {
+        if let Some(m) = self.crowd.ped_model {
+            return Some(m);
+        }
+        let mine = self.anchor.as_ref()?.model;
+        Some(match mine {
+            JASON => LUCIA,
+            LUCIA => JASON,
+            _ if model_of(self.role) != mine => model_of(self.role),
+            _ => return None,
+        })
+    }
+
+    /// The model the crowd's cars use: `crowd car HEX`, else the last car
+    /// the player was in (or `car HEX`).
+    fn crowd_car(&self) -> Option<u64> {
+        self.crowd.car_model.or(self.car)
+    }
+
+    fn crowd_command(&mut self, c: CrowdCmd) {
+        if self.set.host_port.is_none() && c != CrowdCmd::Off {
+            self.log.say("crowd", "the crowd is the host's street: it works only when the bot hosts (coop-bot host)");
+            return;
+        }
+        let ped = self.crowd_ped().unwrap_or(0);
+        match c {
+            CrowdCmd::On(n) => {
+                self.crowd.start(n.unwrap_or(self.crowd.n));
+                self.told_crowd_wait = false;
+                self.told_crowd_no_car = false;
+                let (cars, walkers) = crowd::split(self.crowd.n);
+                let car = self.crowd_car().map_or_else(|| "none known yet: get in a car once, or crowd car HEX".to_owned(), |m| format!("{m:016x}"));
+                let ped = self.crowd_ped().map_or_else(|| "known once your game sends its player".to_owned(), |m| format!("{m:016x}"));
+                self.log.say(
+                    "crowd",
+                    &format!(
+                        "crowd on: {cars} cars with drivers and {walkers} people walking, 30-80 m round you, a round every {} ms (car model {car}; ped model {ped}). Your game should hide its own street near you and show these",
+                        crowd::ROUND_EVERY.as_millis()
+                    ),
+                );
+            }
+            CrowdCmd::Off => {
+                let was = self.crowd.on;
+                self.crowd.stop();
+                self.log.say("crowd", if was { "crowd off: the copies should go and your own street come back" } else { "the crowd is off" });
+            }
+            CrowdCmd::Kill => match self.crowd.on.then(|| self.crowd.kill(ped)).flatten() {
+                Some(id) => self.log.say("crowd", &format!("crowd ped #{id} is DEAD now: it should drop where it walks")),
+                None => self.log.say("crowd", "nobody to mark dead: the crowd is off, not round you yet, or every walker is dead"),
+            },
+            CrowdCmd::Cops => match self.crowd.on.then(|| self.crowd.cop()).flatten() {
+                Some(id) => self.log.say("crowd", &format!("crowd car #{id} is a police car now, siren on (its driver too)")),
+                None => self.log.say("crowd", "no car left to make police (or the crowd is off)"),
+            },
+            CrowdCmd::Car(m) => {
+                self.crowd.car_model = Some(m);
+                self.told_crowd_no_car = false;
+                self.log.say("crowd", &format!("crowd cars are {m:016x} now"));
+            }
+            CrowdCmd::Ped(m) => {
+                self.crowd.ped_model = Some(m);
+                self.log.say("crowd", &format!("crowd peds are {m:016x} now"));
+            }
+        }
+    }
+
+    /// A round of the crowd, when it is due and the game has joined.
+    fn crowd_tick(&mut self, s: &Session, now: Instant, connected: bool) {
+        if !self.crowd.on || !s.hosting() || !connected || now.duration_since(self.last_crowd) < crowd::ROUND_EVERY {
+            return;
+        }
+        let dt = now.duration_since(self.last_crowd).as_secs_f32().min(0.5);
+        self.last_crowd = now;
+        let (Some(at), Some(ped)) = (self.anchor.as_ref().map(|a| a.pos), self.crowd_ped()) else {
+            if !self.told_crowd_wait {
+                self.told_crowd_wait = true;
+                self.log.say("crowd", "the crowd waits for your game's position (and a ped model: crowd ped HEX)");
+            }
+            return;
+        };
+        let car = self.crowd_car();
+        if car.is_none() && !self.told_crowd_no_car {
+            self.told_crowd_no_car = true;
+            self.log.say("crowd", "no car model known yet: only the walkers go out. Get in a car once (the bot remembers it) or type crowd car HEX");
+        }
+        let first = self.crowd.centre.is_none();
+        if self.crowd.follow(at) {
+            self.log.say("crowd", &format!("you went over {:.0} m from the crowd: it moves to you at ({:.1}, {:.1}, {:.1})", crowd::RECENTRE, at[0], at[1], at[2]));
+        }
+        self.crowd.t += dt;
+        self.crowd.round = self.crowd.round.wrapping_add(1);
+        let ents = self.crowd.ents(car, ped);
+        let packets = s.send_ents(self.crowd.round, &ents);
+        self.crowd.sent += ents.len() as u64;
+        self.crowd.packets += packets as u64;
+        if first {
+            let list: Vec<String> = ents
+                .iter()
+                .map(|e| format!("#{} {} {:x}{}", e.id, if e.kind == coop_net::ent::VEHICLE { "car" } else { "ped" }, e.model, e.car.map_or(String::new(), |c| format!(" in #{c}"))))
+                .collect();
+            self.log.info("crowd", &format!("first round, round ({:.1}, {:.1}, {:.1}): {}", at[0], at[1], at[2], list.join(", ")));
+        }
+        if self.last_crowd_log.is_none_or(|t| now.duration_since(t) >= CROWD_LOG_EVERY) {
+            self.last_crowd_log = Some(now);
+            let cars = ents.iter().filter(|e| e.kind == coop_net::ent::VEHICLE).count();
+            let dead = ents.iter().filter(|e| e.has(coop_net::ent::DEAD)).count();
+            let c = self.crowd.centre.unwrap_or(at);
+            self.log.debug(
+                "crowd",
+                &format!(
+                    "round {}: {} entities ({cars} cars, {} peds, {dead} dead, {} police cars) in {packets} packet(s) round ({:.1}, {:.1}, {:.1}); {} sent in {} packets in all",
+                    self.crowd.round,
+                    ents.len(),
+                    ents.len() - cars,
+                    self.crowd.cops.len(),
+                    c[0],
+                    c[1],
+                    c[2],
+                    self.crowd.sent,
+                    self.crowd.packets
+                ),
+            );
+        }
+    }
+
+    /// Starts sending a file to the game in parts.
+    fn send_log(&mut self, path: Option<String>) {
+        let Some(path) = path.map(PathBuf::from).or_else(|| self.log.path.clone()) else {
+            self.log.say("log", "the bot has no log file to send: sendlog PATH");
+            return;
+        };
+        let data = match std::fs::read(&path) {
+            Ok(d) => d,
+            Err(e) => {
+                self.log.say("log", &format!("could not read {}: {e}", path.display()));
+                return;
+            }
+        };
+        // The newest end of it, when it is longer than a log may be.
+        let data = data[data.len().saturating_sub(MAX_LOG)..].to_vec();
+        let raw = path.file_name().map_or_else(|| "log".to_owned(), |n| n.to_string_lossy().into_owned());
+        let mut name: String = raw.chars().map(|c| if c.is_ascii_alphanumeric() || "-_.".contains(c) { c } else { '_' }).collect();
+        name.truncate(coop_net::MAX_LOG_NAME);
+        let parts = data.len().div_ceil(LOG_CHUNK).max(1);
+        let id = (wall_ms() as u32) | 1;
+        self.log.say("log", &format!("sending {} ({} bytes) as {name} in {parts} parts", path.display(), data.len()));
+        self.log_out = Some(LogOut { id, name, data, next: 0, parts, last: None });
+    }
+
+    /// The next parts of a file going to the game.
+    fn send_log_tick(&mut self, s: &Session, now: Instant) {
+        let Some(out) = &mut self.log_out else { return };
+        if out.last.is_some_and(|t| now.duration_since(t) < LOG_ROUND_EVERY) {
+            return;
+        }
+        out.last = Some(now);
+        let end = (out.next + LOG_PARTS_PER_ROUND).min(out.parts);
+        for part in out.next..end {
+            let chunk = &out.data[(part * LOG_CHUNK).min(out.data.len())..((part + 1) * LOG_CHUNK).min(out.data.len())];
+            if !s.send_log_part(out.id, part as u16, out.parts as u16, &out.name, chunk) {
+                let msg = format!("sendlog stopped at part {part} of {}: nobody connected", out.parts);
+                self.log_out = None;
+                self.log.say("log", &msg);
+                return;
+            }
+        }
+        out.next = end;
+        if end >= out.parts {
+            let msg = format!("sent {} in {} parts", out.name, out.parts);
+            self.log_out = None;
+            self.log.say("log", &msg);
         }
     }
 
@@ -875,6 +1190,11 @@ impl Bot {
                 self.frozen_until = Some(now + Duration::from_secs_f32(secs));
                 self.log.say("bot", &format!("frozen for {secs} s: nothing sent or answered (the game gives up after 60 s)"));
             }
+            Cmd::Fast(on) => {
+                self.drive_fast = on;
+                self.mode = Mode::Drive;
+                self.log.say("bot", if on { "driving fast: 35 m/s in a 120 m circle. Watch the car copy: it should glide, not jump (the log counts car snaps)" } else { "driving slowly again" });
+            }
             Cmd::Quiet(secs) => {
                 self.quiet_until = Some(now + Duration::from_secs_f32(secs));
                 self.log.say("bot", &format!("no positions for {secs} s; pings still answered"));
@@ -995,9 +1315,10 @@ impl Bot {
             }
             Cmd::Tour(on) => {
                 if on {
-                    let total: u64 = TOUR.iter().map(|s| s.secs).sum();
+                    let steps = tour_steps(self.set.host_port.is_some());
+                    let total: u64 = steps.iter().map(|s| s.secs).sum();
                     self.tour = Some((0, now));
-                    self.log.say("tour", &format!("starting: {} steps, about {} s. Watch the bot; press the mark key (Home on VODKA) when something looks wrong", TOUR.len(), total));
+                    self.log.say("tour", &format!("starting: {} steps, about {} s. Watch the bot; press the mark key (Home on VODKA) when something looks wrong", steps.len(), total));
                 } else if self.tour.take().is_some() {
                     self.log.say("tour", "stopped");
                 }
@@ -1022,6 +1343,8 @@ impl Bot {
                 self.armour = n;
                 self.log.say("bot", &format!("armour {n} of {MAX_ARMOUR}"));
             }
+            Cmd::Crowd(c) => self.crowd_command(c),
+            Cmd::SendLog(path) => self.send_log(path),
             Cmd::Rejoin => {
                 self.close();
                 self.log.say("net", "starting the link again");
@@ -1052,6 +1375,7 @@ impl Bot {
             "status: {:?} with {who} | round trip {rtt} | sent {} positions, {} lost on purpose, got {} | bot {} at ({:.1}, {:.1}, {:.1}) | lag {} ms, jitter {} ms, loss {}%",
             view.status, self.sent, self.dropped, st.states, self.mode.name(), self.pos[0], self.pos[1], self.pos[2], self.lag_ms, self.jitter_ms, self.loss_pct
         );
+        let line = if self.crowd.on { format!("{line} | crowd {} ({} entities sent in {} rounds)", self.crowd.n, self.crowd.sent, self.crowd.round) } else { line };
         self.log.info("status", &line);
         println!("{line}");
     }
@@ -1131,6 +1455,7 @@ impl Bot {
                 second: (t % 60) as u8,
                 weather: None,
                 rules: self.rules,
+                crowd: self.crowd.on,
                 ..WorldState::default()
             });
         } else if !s.hosting()
@@ -1140,6 +1465,11 @@ impl Bot {
             self.rules = r;
             self.log.info("bot", &format!("the game's rules: {r:?}"));
         }
+
+        let connected = view.status == Status::Connected;
+        self.crowd_tick(&s, now, connected);
+        self.send_log_tick(&s, now);
+        s.end_quiet_log(LOG_QUIET);
 
         if now.duration_since(self.last_step) >= SEND_EVERY {
             let step_dt = now.duration_since(self.last_step).as_secs_f32().min(0.5);
@@ -1185,7 +1515,8 @@ impl Bot {
         if now < due {
             return;
         }
-        let Some(step) = TOUR.get(i) else {
+        let steps = tour_steps(self.set.host_port.is_some());
+        let Some(step) = steps.get(i) else {
             self.tour = None;
             self.log.say("tour", "over");
             return;
@@ -1198,8 +1529,8 @@ impl Bot {
                 Err(e) => self.log.warn("tour", &format!("step {:?}: {e}", step.name)),
             }
         }
-        self.command(Cmd::Mark(format!("tour {}/{}: {}", i + 1, TOUR.len(), step.name)), now);
-        self.log.say("tour", &format!("{}/{} {} ({} s): {}", i + 1, TOUR.len(), step.name.to_uppercase(), step.secs, step.see));
+        self.command(Cmd::Mark(format!("tour {}/{}: {}", i + 1, steps.len(), step.name)), now);
+        self.log.say("tour", &format!("{}/{} {} ({} s): {}", i + 1, steps.len(), step.name.to_uppercase(), step.secs, step.see));
         self.tour = Some((i + 1, now + Duration::from_secs(step.secs)));
     }
 
@@ -1276,9 +1607,12 @@ impl Bot {
                 let centre = *self.centre.get_or_insert(a.pos);
                 match self.car {
                     Some(model) => {
-                        self.circle(centre, 20.0, 12.0, dt);
+                        let (radius, speed) = if self.drive_fast { (120.0, 35.0) } else { (20.0, 12.0) };
+                        self.circle(centre, radius, speed, dt);
+                        // Its velocity along the circle, as a real car's state has.
+                        let (fx, fy) = forward(self.heading);
                         // Engine running, driver's door shut, a light dent.
-                        vehicle = Some(Vehicle { model, seat: -1, pos: self.pos, rot: [0.0, 0.0, self.heading], vel: [0.0; 3], doors: 0, engine: true, body: Some(0.9), siren: false });
+                        vehicle = Some(Vehicle { model, seat: -1, pos: self.pos, rot: [0.0, 0.0, self.heading], vel: [fx * speed, fy * speed, 0.0], doors: 0, engine: true, body: Some(0.9), siren: false });
                     }
                     None => {
                         if !self.told_no_car {
@@ -1408,6 +1742,7 @@ options:
   --mode follow|circle|drive|mirror|still   how it moves (default follow)
   --car HEX                 the car drive mode uses (default: the last one you were in)
   --time HH:MM              when hosting: the game clock it starts at (default 12:00)
+  --crowd N                 when hosting: send N (1 to 48) fake people and cars as the host's street
   --log DIR                 where its log goes (default bot-logs, beside where it runs)
   --punch IP                no port forwarding: hosting, punch towards IP (the game joins from
                             port 30140); joining, join from port 30140 (the host punches it) and,
@@ -1445,6 +1780,7 @@ fn parse_args(args: &[String]) -> Result<Settings, String> {
         time: (12, 0),
         log_dir: PathBuf::from("bot-logs"),
         punch: None,
+        crowd: None,
     };
     let mut target_given = false;
     while let Some(arg) = it.next() {
@@ -1457,6 +1793,11 @@ fn parse_args(args: &[String]) -> Result<Settings, String> {
             "--car" => set.car = Some(parse_hex(&value()?).ok_or("--car needs a hex hash")?),
             "--time" => set.time = parse_time(&value()?).ok_or("--time HH:MM")?,
             "--log" => set.log_dir = PathBuf::from(value()?),
+            "--crowd" => {
+                let v = value()?;
+                let n = v.trim().parse::<usize>().ok().filter(|n| *n > 0).ok_or_else(|| format!("--crowd needs a number from 1 to {}, not \"{v}\"", crowd::MAX))?;
+                set.crowd = Some(n.min(crowd::MAX));
+            }
             "--punch" => {
                 let v = value()?;
                 set.punch = Some(v.trim().parse::<IpAddr>().map_err(|_| format!("--punch needs an IP address, not \"{v}\""))?);
@@ -1474,6 +1815,9 @@ fn parse_args(args: &[String]) -> Result<Settings, String> {
         && !target_given
     {
         set.target = SocketAddr::new(ip, DEFAULT_PORT);
+    }
+    if set.crowd.is_some() && !hosting {
+        return Err("--crowd works only with host: the crowd is the host's street".into());
     }
     if set.name.is_empty() {
         set.name = format!("{} bot", set.role.name());
@@ -1668,6 +2012,7 @@ mod tests {
             time: (12, 0),
             log_dir: std::env::temp_dir().join(format!("coop-bot-test-{dir}-{}", std::process::id())),
             punch: None,
+            crowd: None,
         }
     }
 
@@ -1836,6 +2181,109 @@ mod tests {
         assert!(text.contains("settings: name \"Lucia bot\""));
         assert!(text.contains("MARK #1 by Lucia bot (here): test"));
         assert!(text.contains("connected, session "));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn crowd_commands_parse() {
+        assert_eq!(parse_cmd("crowd"), Ok(Cmd::Crowd(CrowdCmd::On(None))));
+        assert_eq!(parse_cmd("crowd 20"), Ok(Cmd::Crowd(CrowdCmd::On(Some(20)))));
+        assert_eq!(parse_cmd("crowd 500"), Ok(Cmd::Crowd(CrowdCmd::On(Some(crowd::MAX)))));
+        assert_eq!(parse_cmd("crowd 0"), Ok(Cmd::Crowd(CrowdCmd::Off)));
+        assert_eq!(parse_cmd("crowd off"), Ok(Cmd::Crowd(CrowdCmd::Off)));
+        assert_eq!(parse_cmd("crowd kill"), Ok(Cmd::Crowd(CrowdCmd::Kill)));
+        assert_eq!(parse_cmd("crowd cops"), Ok(Cmd::Crowd(CrowdCmd::Cops)));
+        assert_eq!(parse_cmd("crowd car 0xABCD"), Ok(Cmd::Crowd(CrowdCmd::Car(0xabcd))));
+        assert_eq!(parse_cmd("crowd ped 1234"), Ok(Cmd::Crowd(CrowdCmd::Ped(0x1234))));
+        assert!(parse_cmd("crowd car").is_err());
+        assert!(parse_cmd("crowd dance").is_err());
+        assert_eq!(parse_cmd("sendlog"), Ok(Cmd::SendLog(None)));
+        assert_eq!(parse_cmd("sendlog C:\\x.log"), Ok(Cmd::SendLog(Some("C:\\x.log".into()))));
+        let a = |s: &str| parse_args(&s.split_whitespace().map(String::from).collect::<Vec<_>>());
+        assert_eq!(a("host --crowd 12").unwrap().crowd, Some(12));
+        assert_eq!(a("host --crowd 99").unwrap().crowd, Some(crowd::MAX));
+        assert!(a("host --crowd 0").is_err());
+        assert!(a("join --crowd 12").is_err(), "only the host has a street");
+    }
+
+    #[test]
+    fn the_hosting_tour_shows_the_crowd() {
+        let join = tour_steps(false);
+        let host = tour_steps(true);
+        assert_eq!(join.len(), TOUR.len());
+        assert_eq!(host.len(), TOUR.len() + CROWD_TOUR.len());
+        assert_eq!(host.last().map(|s| s.name), Some("done"));
+        assert!(host.iter().any(|s| s.name == "crowd"));
+        for step in CROWD_TOUR {
+            for line in step.cmds {
+                assert!(parse_cmd(line).is_ok(), "step {:?}: {line:?}", step.name);
+            }
+        }
+    }
+
+    #[test]
+    fn a_hosting_bot_sends_a_crowd_takes_hits_and_sends_its_log() {
+        let mut set = settings("crowd");
+        set.host_port = Some(0);
+        set.crowd = Some(4);
+        let dir = set.log_dir.clone();
+        let mut bot = Bot::new(set);
+        assert!(bot.crowd.on, "--crowd starts it");
+        bot.command(Cmd::Crowd(CrowdCmd::Car(0xabcd)), Instant::now());
+        let port = bot.session.as_ref().unwrap().port();
+        let guest = Session::join_on(SocketAddr::from(([127, 0, 0, 1], port)), Me { name: "Jason".into(), role: Some(Role::Jason), code: String::new(), version: String::new() }, quick(), Drive::Thread).unwrap();
+
+        let mut last = Instant::now();
+        let mut tick = |bot: &mut Bot| {
+            guest.send_state(&PlayerState { pos: [50.0, 60.0, 7.0], model: JASON, ..Default::default() });
+            let now = Instant::now();
+            bot.tick(now, now.duration_since(last).as_secs_f32());
+            last = now;
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        let start = Instant::now();
+        let mut got = Vec::new();
+        while start.elapsed() < Duration::from_secs(5) && !(got.len() == 6 && guest.view().partner.and_then(|p| p.world).is_some_and(|w| w.crowd)) {
+            tick(&mut bot);
+            if let Some((_, ents)) = guest.take_ents().pop() {
+                got = ents;
+            }
+        }
+        assert_eq!(got.len(), 6, "2 cars, 2 drivers, 2 walkers: {got:?}");
+        assert!(got.iter().all(|e| e.is_sane() && (e.kind == coop_net::ent::VEHICLE) == (e.model == 0xabcd)));
+        assert!(got.iter().filter(|e| e.kind == coop_net::ent::PED).all(|e| e.model == LUCIA), "never the player's own model");
+
+        // The guest shoots a walker dead; the next rounds say so.
+        let walker = crowd::walker_id(0);
+        assert!(guest.send_impact(walker, 500, PISTOL));
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_secs(5) && !bot.crowd.dead.contains_key(&walker) {
+            tick(&mut bot);
+        }
+        assert!(bot.crowd.dead.contains_key(&walker), "the impact never arrived");
+
+        // Its own log goes to the game whole.
+        bot.command(Cmd::SendLog(None), Instant::now());
+        let start = Instant::now();
+        let mut received = None;
+        while start.elapsed() < Duration::from_secs(5) && received.is_none() {
+            tick(&mut bot);
+            received = guest.events().into_iter().find_map(|e| match e {
+                Event::LogReceived { name, bytes, missing } => Some((name, bytes, missing)),
+                _ => None,
+            });
+        }
+        let (name, bytes, missing) = received.expect("the log never arrived");
+        assert!(name.starts_with("coop-bot-") && missing == 0, "{name} {missing}");
+        assert!(String::from_utf8_lossy(&bytes).contains("IMPACT: you hit crowd ped #200"));
+
+        bot.command(Cmd::Crowd(CrowdCmd::Off), Instant::now());
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_secs(3) && guest.view().partner.and_then(|p| p.world).is_some_and(|w| w.crowd) {
+            tick(&mut bot);
+        }
+        assert!(!guest.view().partner.and_then(|p| p.world).unwrap().crowd, "crowd off reaches the guest");
+        bot.command(Cmd::Quit, Instant::now());
         let _ = std::fs::remove_dir_all(dir);
     }
 

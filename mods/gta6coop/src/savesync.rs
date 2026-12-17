@@ -391,7 +391,7 @@ pub fn pick_data(candidates: &[(PathBuf, String)]) -> Option<(PathBuf, String)> 
 /// Where the data folder may be, in order: the `save dir` command,
 /// `LARP_DATA_DIR`, a `data` folder beside the game's exe, its parent or
 /// its grandparent, `%LOCALAPPDATA%\larp\data`.
-fn candidates(over: Option<&Path>) -> Vec<(PathBuf, String)> {
+pub fn candidates(over: Option<&Path>) -> Vec<(PathBuf, String)> {
     let mut c = Vec::new();
     if let Some(p) = over {
         c.push((p.to_path_buf(), "set with `mod coop save dir`".to_owned()));
@@ -1072,6 +1072,9 @@ pub struct SaveSync {
     followed: Option<u64>,
     ask_now: bool,
     load_now: bool,
+    /// The first load ask, told what it means: a second within
+    /// [`CONFIRM_FOR`] loads.
+    load_armed: Option<Instant>,
     undo_now: bool,
     last_error: Option<String>,
 
@@ -1300,6 +1303,7 @@ impl SaveSync {
         self.received += 1;
         self.last_error = None;
         m.notify(&format!("co-op: {}'s save arrived", f.partner.name), 4000);
+        self.load_armed = None;
         self.state = Guest::Ready(Got {
             offer,
             files,
@@ -1325,6 +1329,16 @@ impl SaveSync {
         }
         if f.me_state.is_some_and(|s| s.vehicle.is_some()) {
             m.notify("co-op: get out of the vehicle to load the save", 5000);
+            return;
+        }
+        // The host's save plays the host's character: after it this player
+        // is the same one as the host. Said once, and loaded on a second ask.
+        if matches!(self.state, Guest::Ready(_)) && self.load_armed.take().is_none_or(|t| t.elapsed() > CONFIRM_FOR) {
+            let who = f.partner.role.map_or("the host's character".to_owned(), |r| r.name().to_owned());
+            let text = same_character_warning(&f.partner.name, &who);
+            dlog!(Info, "save", "load asked: told first: {text}");
+            m.notify(&format!("co-op: {text}"), 12_000);
+            self.load_armed = Some(Instant::now());
             return;
         }
         let from = match &self.state {
@@ -1649,9 +1663,14 @@ impl Feature for SaveSync {
             if connected && ui.button("Get the host's save now") {
                 self.ask_now = true;
             }
+            let armed = self.load_armed.is_some_and(|t| t.elapsed() <= CONFIRM_FOR);
             if connected
                 && matches!(self.state, Guest::Ready(_) | Guest::Restored { .. })
-                && ui.button("Load it now (unsaved progress is lost)")
+                && ui.button(if armed {
+                    "Yes, load it (you'll play the host's character)"
+                } else {
+                    "Load it now (unsaved progress is lost)"
+                })
             {
                 self.load_now = true;
             }
@@ -1688,7 +1707,12 @@ impl Feature for SaveSync {
             }
             ["load"] => {
                 self.load_now = true;
-                Ok("loading the received save (while connected, out of cutscenes and vehicles; unsaved progress is lost)".into())
+                let armed = self.load_armed.is_some_and(|t| t.elapsed() <= CONFIRM_FOR);
+                Ok(if matches!(self.state, Guest::Ready(_)) && !armed {
+                    format!("you'd play the host's character after loading: ask again within {} s to load (unsaved progress is lost)", CONFIRM_FOR.as_secs())
+                } else {
+                    "loading the save (while connected, out of cutscenes and vehicles; unsaved progress is lost)".into()
+                })
             }
             ["undo"] => {
                 self.undo_now = true;
@@ -1717,6 +1741,7 @@ impl Feature for SaveSync {
         self.serving = None;
         self.ask_now = false;
         self.load_now = false;
+        self.load_armed = None;
         self.undo_now = false;
         if matches!(self.state, Guest::Asking { .. } | Guest::Receiving(_)) {
             self.state = Guest::Idle;
@@ -1738,8 +1763,25 @@ impl Feature for SaveSync {
     }
 }
 
+/// A second load ask within this long loads.
+const CONFIRM_FOR: Duration = Duration::from_secs(15);
+
+/// What loading the host's save does to who this player plays.
+pub fn same_character_warning(host: &str, who: &str) -> String {
+    format!(
+        "after loading {host}'s save you play {who}, the same character as {host} (the game can't switch you back yet). Load again within {} s to go ahead",
+        CONFIRM_FOR.as_secs()
+    )
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_same_character_warning_names_both() {
+        let w = same_character_warning("Hana", "Lucia");
+        assert!(w.contains("Hana's save") && w.contains("you play Lucia") && w.contains("within 15 s"));
+    }
+
     use super::*;
 
     /// A fresh temporary folder, taken away when dropped.
