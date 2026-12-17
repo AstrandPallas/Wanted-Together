@@ -659,6 +659,8 @@ struct Coop {
     field: fieldtest::FieldTest,
     /// The field test pressed the interact key: counts next frame.
     press_interact: bool,
+    /// Last look for a police car to save for the field test.
+    police_look: Option<Instant>,
 }
 
 static COOP: Mutex<Option<Coop>> = Mutex::new(None);
@@ -743,6 +745,7 @@ fn main(m: Mod) {
         held_since: None,
         field: fieldtest::FieldTest::default(),
         press_interact: false,
+        police_look: None,
     };
     header(&m, &c);
     let menu_key = c.settings.menu_key;
@@ -1392,6 +1395,25 @@ fn check_natives(m: &Mod, c: &Coop) {
     }
 }
 
+/// With no police car saved for the field test: the first car this player
+/// drives with its siren on (only police cars have one) is saved as it.
+/// Looked at once a second, and never once one is saved.
+fn learn_police_car(m: &Mod, c: &mut Coop, me: larp_mod_api::Guid) {
+    if c.settings.test_police != 0 || c.police_look.is_some_and(|t| t.elapsed() < Duration::from_secs(1)) {
+        return;
+    }
+    c.police_look = Some(Instant::now());
+    let Some(car) = world::vehicle_of(m, me) else { return };
+    if world::seat_of(m, me, car) != Some(-1) || !world::siren_on(m, car) {
+        return;
+    }
+    let Some(model) = world::model_of(m, car).filter(|v| *v != 0) else { return };
+    c.settings.test_police = model;
+    c.settings.save(m);
+    dlog!(Info, "fieldtest", "you drive with a siren on: saved {model:016x} as the field test's police car");
+    m.notify("co-op: saved this police car for the field test", 4000);
+}
+
 fn frame(m: &Mod, c: &mut Coop) {
     if !c.natives_checked {
         c.natives_checked = true;
@@ -1430,6 +1452,7 @@ fn frame(m: &Mod, c: &mut Coop) {
     // point are caught every frame.
     if let Some(p) = me {
         c.latch.frame(m, p);
+        learn_police_car(m, c, p);
     }
     let mut sent_now = false;
     if c.last_send.is_none_or(|t| t.elapsed() >= SEND_EVERY) {

@@ -185,6 +185,8 @@ struct Mem {
     them_weapon_seen: bool,
     stand_weapon_seen: bool,
     shots_seen: bool,
+    /// The game counted a shot of this player's (host, weapon step).
+    i_shot: bool,
     them_health_start: Option<i32>,
     them_health_low: Option<i32>,
     downed_seen: bool,
@@ -609,7 +611,8 @@ impl FieldTest {
         match id {
             Id::GuestDown | Id::HostDown if goes_down => self.mem.downed_seen |= look.downed,
             Id::GuestDown | Id::HostDown => self.mem.downed_seen |= look.them.is_some_and(|s| s.flags & flags::DOWNED != 0),
-            Id::Weapon if !self.host => {
+            Id::Weapon if self.host => self.mem.i_shot |= look.me.is_some_and(|g| world::shooting(m, g)),
+            Id::Weapon => {
                 if let Some(s) = look.them {
                     self.mem.them_weapon_seen |= s.weapon == world::PISTOL;
                     self.mem.shots_seen |= s.shots > 0 || s.flags & flags::SHOOTING != 0;
@@ -679,13 +682,11 @@ impl FieldTest {
                 if (0.4..2.4).contains(&t) && world::equip(m, me, world::PISTOL, false) {
                     self.mem.my_weapon_ok = true;
                 }
-                for (i, at) in [2.5, 3.2, 3.9].into_iter().enumerate() {
-                    if self.once(t, at, 1 + i as u32)
-                        && let Some(p) = my_pos
-                    {
-                        let aim = offset(p, my_heading, 8.0, 0.0);
-                        world::shoot(m, me, Vector3::new(aim.x, aim.y, aim.z - 0.8), world::PISTOL);
-                    }
+                // The trigger pulled as the player would, so the shots go
+                // the way real ones do (an effect bullet is not counted as
+                // the player's shot): three short pulls.
+                if [(2.5, 2.7), (3.2, 3.4), (3.9, 4.1)].iter().any(|&(a, b)| (a..b).contains(&t)) {
+                    world::press_attack(m);
                 }
                 if self.once(t, 5.6, 5) {
                     world::equip(m, me, world::UNARMED, false);
@@ -959,10 +960,19 @@ impl FieldTest {
             Id::Weapon => {
                 if host {
                     out.push(check("a pistol in your hand", mem.my_weapon_ok, ""));
+                    if mem.i_shot {
+                        out.push(check("the game counted your shots", true, ""));
+                    } else {
+                        out.push(skip("the game counted your shots", "the test could not pull the trigger for you: fire a few shots by hand to check"));
+                    }
                 } else {
                     out.push(check("their pistol reported", mem.them_weapon_seen, ""));
                     out.push(check("their stand-in holds it", mem.stand_weapon_seen, ""));
-                    out.push(check("their shots reported", mem.shots_seen, "a fail here may mean the shoot task doesn't work on a player"));
+                    if mem.shots_seen {
+                        out.push(check("their shots reported", true, ""));
+                    } else {
+                        out.push(skip("their shots reported", "none arrived: a real fault only if the host's 'the game counted your shots' passed"));
+                    }
                 }
             }
             Id::Health => {

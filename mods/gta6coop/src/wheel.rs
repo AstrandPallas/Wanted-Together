@@ -33,6 +33,12 @@ const MOVE_EVERY: Duration = Duration::from_millis(700);
 const MOVE_FOR: Duration = Duration::from_secs(3);
 /// A short line (an answer, a refusal) shows this long.
 const NOTE_FOR: Duration = Duration::from_secs(5);
+/// After a swap, the new seat is kept this long: a player the game takes
+/// out of the car meanwhile is put back, at most `KEEP_TRIES` times. (In a
+/// field test the host was out of the car 2.4 s after moving over, with
+/// nothing from this mod in between.)
+const KEEP_FOR: Duration = Duration::from_secs(6);
+const KEEP_TRIES: u8 = 3;
 
 /// Whether this player may ask for the wheel: riding (not driving) in the
 /// copy of their car.
@@ -71,6 +77,17 @@ struct Counts {
     offered: u64,
     gave: u64,
     declined: u64,
+    /// Put back into the seat after the game took this player out.
+    kept: u64,
+}
+
+/// The seat a swap just put this player in, kept for a while.
+#[derive(Clone, Copy, Debug)]
+struct Kept {
+    car: Guid,
+    seat: i32,
+    since: Instant,
+    tries: u8,
 }
 
 /// A player being moved into a seat: which car, which seat, since when,
@@ -96,6 +113,8 @@ pub struct Wheel {
     offer: Option<(u32, Instant)>,
     /// This player being moved over (to the wheel, or out of it).
     moving: Option<Moving>,
+    /// The seat a finished swap put this player in.
+    kept: Option<Kept>,
     /// A line to show for a while.
     note: Option<(String, Instant)>,
     counts: Counts,
@@ -207,6 +226,7 @@ impl Wheel {
         let seat = world::seat_of(m, me, mv.car);
         if seat.is_some() && seat.map(i32::from) == Some(mv.seat) {
             self.moving = None;
+            self.kept = Some(Kept { car: mv.car, seat: mv.seat, since: Instant::now(), tries: 0 });
             dlog!(Info, "wheel", "you sit in seat {} of {} after {:.2} s", mv.seat, mv.car, mv.since.elapsed().as_secs_f32());
             if let Some(id) = mv.answer {
                 let sent = f.session.send_answer(id, true);
@@ -245,6 +265,40 @@ impl Wheel {
     }
 }
 
+impl Wheel {
+    /// Just after a swap: a player the game took out of the car is put
+    /// back in the seat the swap gave them (not once they chose to leave
+    /// it for another seat, or the window passed).
+    fn keep(&mut self, m: &Mod, f: &Frame) {
+        let Some(k) = self.kept else { return };
+        let Some(me) = f.me else { return };
+        if k.since.elapsed() >= KEEP_FOR || f.downed {
+            self.kept = None;
+            return;
+        }
+        match world::vehicle_of(m, me) {
+            Some(car) if car == k.car => {}
+            Some(other) => {
+                dlog!(Info, "wheel", "you are in another car ({other}) after the swap: no longer keeping seat {} of {}", k.seat, k.car);
+                self.kept = None;
+            }
+            None => {
+                let taken = world::ped_in_seat(m, k.car, k.seat);
+                if !world::exists(m, k.car) || taken.is_some() || k.tries >= KEEP_TRIES {
+                    dlog!(Warn, "wheel", "out of {} {:.1} s after the swap, and not put back: car there {}, seat {} taken by {taken:?}, tries {}", k.car, k.since.elapsed().as_secs_f32(), world::exists(m, k.car), k.seat, k.tries);
+                    self.kept = None;
+                    return;
+                }
+                let driver = world::ped_in_seat(m, k.car, -1);
+                dlog!(Warn, "wheel", "the game took you out of {} {:.1} s after the swap (driver now {driver:?}, stand-in {:?}): back into seat {}", k.car, k.since.elapsed().as_secs_f32(), f.stand_in, k.seat);
+                world::put_in(m, me, k.car, k.seat);
+                self.counts.kept += 1;
+                self.kept = Some(Kept { tries: k.tries + 1, ..k });
+            }
+        }
+    }
+}
+
 /// Takes `ped` out of its car, beside it (as `partner.rs` does before a
 /// copy is deleted).
 fn step_out(m: &Mod, ped: Guid) {
@@ -266,6 +320,7 @@ impl Feature for Wheel {
         if std::mem::take(&mut self.want) {
             self.ask(m, f);
         }
+        self.keep(m, f);
         if self.moving.is_some() {
             self.moved(m, f);
             if self.moving.is_some() {
@@ -397,7 +452,7 @@ impl Feature for Wheel {
 
     fn describe(&self) -> String {
         let c = &self.counts;
-        let mut out = format!("asked {} (took the wheel {}, told no {}, unanswered {}); asked {} (gave the wheel {}, said no {})", c.asked, c.took, c.refused, c.unanswered, c.offered, c.gave, c.declined);
+        let mut out = format!("asked {} (took the wheel {}, told no {}, unanswered {}); asked {} (gave the wheel {}, said no {}); put back in the seat {}", c.asked, c.took, c.refused, c.unanswered, c.offered, c.gave, c.declined, c.kept);
         if let Some((id, since, _)) = self.waiting {
             out.push_str(&format!("; waiting on ask #{id} for {:.0} s", since.elapsed().as_secs_f32()));
         }

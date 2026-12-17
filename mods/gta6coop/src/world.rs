@@ -98,6 +98,7 @@ pub const NATIVES: &[(&str, u64)] = &[
     ("GET_FINAL_RENDERED_CAM_COORD", n::GET_FINAL_RENDERED_CAM_COORD),
     ("GET_FINAL_RENDERED_CAM_ROT", n::GET_FINAL_RENDERED_CAM_ROT),
     ("SHOOT_SINGLE_BULLET_BETWEEN_COORDS", n::SHOOT_SINGLE_BULLET_BETWEEN_COORDS),
+    ("SET_CONTROL_VALUE_NEXT_FRAME", n::SET_CONTROL_VALUE_NEXT_FRAME),
     ("TASK_GO_TO_COORD_WHILE_AIMING_AT_COORD", n::TASK_GO_TO_COORD_WHILE_AIMING_AT_COORD),
     ("TASK_JUMP", n::TASK_JUMP),
     ("TASK_CLIMB", n::TASK_CLIMB),
@@ -605,6 +606,13 @@ pub fn shoot(m: &Mod, ped: Guid, at: Vector3, weapon: u32) {
     let from = Vector3::new(p.x + dx / flat * 0.7, p.y + dy / flat * 0.7, p.z + 0.45);
     let weapon = if weapon == 0 || weapon == UNARMED { PISTOL } else { weapon };
     nat!(m, SHOOT_SINGLE_BULLET_BETWEEN_COORDS, &Args::new().vector(from).vector(at).int(0).bool(true).int(weapon as i32).guid(ped).bool(true).float(-1.0).bool(false));
+}
+
+/// The attack control held down for the next frame, as if the player
+/// pulled the trigger (control 24 in GTA V's numbering, untested in this
+/// build: the field test checks whether the game then counts a shot).
+pub fn press_attack(m: &Mod) -> bool {
+    nat!(m, SET_CONTROL_VALUE_NEXT_FRAME, &Args::new().int(0).int(24).float(1.0)).is_some()
 }
 
 /// How far above a standing ped its unreachable go-to is, so an aiming

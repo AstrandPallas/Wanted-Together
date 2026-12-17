@@ -212,7 +212,7 @@ An automatic run through the co-op features, about 2 minutes. You don't have to 
 
 Either player can stop it with **Stop the field test** in the same menu, or `mod coop fieldtest stop`. The cars it spawned are deleted.
 
-**Cars.** The test spawns the model of the nearest car around the host. To choose it, sit in a car and press **Save the car I'm in as the test car** (`mod coop fieldtest learn car`). The police step needs a police car's model. Find one once, sit in it and press **Save the car I'm in as the police car** (`learn police`). Until then that step is skipped. The models are kept in `settings.txt`.
+**Cars.** The test spawns the model of the nearest car around the host. To choose it, sit in a car and press **Save the car I'm in as the test car** (`mod coop fieldtest learn car`). The police step needs a police car's model. It's saved by itself the first time you drive any car with its siren on, or you can sit in one and press **Save the car I'm in as the police car** (`learn police`). Until then that step is skipped. The models are kept in `settings.txt`.
 
 **Not in it:** the shared wanted level (no native gives police stars in this build), money, friendly fire, catch-up after a cutscene, and a dropped link. Try those by hand.
 
