@@ -3,14 +3,112 @@
 //! The clock and weather follow SixM's way (`mods/sixm/src/combat.rs`,
 //! `world.rs`, GPL-3.0-or-later): stop the guest's clock and set it to the
 //! host's once a second, and hold the weather at the host's blend.
+//!
+//! The calendar date goes along too (`GET_CLOCK_DAY_OF_MONTH`,
+//! `GET_CLOCK_MONTH`, `GET_CLOCK_YEAR`, `SET_CLOCK_DATE`). None of those is
+//! confirmed in this build yet: the first answers are logged, a date that
+//! makes no sense is never sent or set, and the guest stops setting it if
+//! three tries in a row do not take.
 
 use std::time::{Duration, Instant};
 
 use coop_net::{PlayerState, Role, Rules, Session, Vehicle, WorldState};
-use larp_mod_api::{Guid, Mod, Vector3};
+use larp_mod_api::natives as n;
+use larp_mod_api::{Args, Guid, Mod, Result4, Vector3};
 
 use crate::debug::dlog;
 use crate::world;
+
+/// Calls native `NAME` and counts the call, and any failure, in the log.
+macro_rules! nat {
+    ($m:expr, $name:ident, $args:expr) => {
+        call($m, n::$name, stringify!($name), $args)
+    };
+}
+
+fn call(m: &Mod, hash: u64, name: &'static str, args: &Args) -> Option<Result4> {
+    let r = m.call(hash, args);
+    crate::debug::native(name, r.is_some());
+    r
+}
+
+/// The natives this module calls itself (the rest go through `world.rs`),
+/// to check against the game at load.
+pub const NATIVES: &[(&str, u64)] = &[
+    ("GET_CLOCK_DAY_OF_MONTH", n::GET_CLOCK_DAY_OF_MONTH),
+    ("GET_CLOCK_MONTH", n::GET_CLOCK_MONTH),
+    ("GET_CLOCK_YEAR", n::GET_CLOCK_YEAR),
+    ("SET_CLOCK_DATE", n::SET_CLOCK_DATE),
+];
+
+/// A calendar date as the game counts it: day of month (1-31), month (0-11),
+/// year.
+pub type Date = (u8, u8, u16);
+
+/// The years a date may have and still be taken for real.
+const YEARS: std::ops::RangeInclusive<i32> = 1900..=2200;
+/// Failed tries in a row after which the guest stops setting the date.
+const DATE_TRIES: u8 = 3;
+
+/// Days in month `month` (0-11) of `year`.
+fn days_in(month: u8, year: u16) -> u8 {
+    match month {
+        1 if (year.is_multiple_of(4) && !year.is_multiple_of(100)) || year.is_multiple_of(400) => {
+            29
+        }
+        1 => 28,
+        3 | 5 | 8 | 10 => 30,
+        _ => 31,
+    }
+}
+
+/// The date the three clock reads add up to, if it is a real one.
+fn date_of(day: i32, month: i32, year: i32) -> Option<Date> {
+    if !(0..12).contains(&month) || !YEARS.contains(&year) {
+        return None;
+    }
+    let (month, year) = (month as u8, year as u16);
+    (1..=i32::from(days_in(month, year)))
+        .contains(&day)
+        .then_some((day as u8, month, year))
+}
+
+/// Whether a date from the other game is one to set.
+fn date_sane(d: Date) -> bool {
+    date_of(i32::from(d.0), i32::from(d.1), i32::from(d.2)).is_some()
+}
+
+/// This game's calendar date; `None` when it cannot be read or makes no sense.
+/// `raw` gets what the natives said, for the log.
+fn read_date(m: &Mod, raw: &mut Option<(i32, i32, i32)>) -> Option<Date> {
+    let day = nat!(m, GET_CLOCK_DAY_OF_MONTH, &Args::new())?.int();
+    let month = nat!(m, GET_CLOCK_MONTH, &Args::new())?.int();
+    let year = nat!(m, GET_CLOCK_YEAR, &Args::new())?.int();
+    *raw = Some((day, month, year));
+    date_of(day, month, year)
+}
+
+/// What the host's game sends with its world besides the clock and weather,
+/// from other features (`savesync.rs`, `crowd.rs`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct HostExtras {
+    /// [`WorldState::save`].
+    pub save: Option<u64>,
+    /// [`WorldState::crowd`].
+    pub crowd: bool,
+}
+
+/// What the guest knows about setting the host's date.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum DateApply {
+    /// Not tried yet.
+    #[default]
+    Untried,
+    /// Set to this; whether it took is looked at next time.
+    Set { to: Date, misses: u8 },
+    /// Given up: the game does not keep the date set.
+    Off,
+}
 
 /// How often the host sends, and the guest applies, the world.
 const WORLD_EVERY: Duration = Duration::from_secs(1);
@@ -118,6 +216,11 @@ pub struct WorldSync {
     last: Option<Instant>,
     /// What was last applied (guest) or sent (host), to log changes.
     applied: Option<WorldState>,
+    /// The first date answer has been logged (host: the read; guest: the
+    /// set taking).
+    date_told: bool,
+    /// The guest's setting of the host's date.
+    date: DateApply,
 }
 
 /// Seconds between two times of day, the short way round.
@@ -134,18 +237,40 @@ fn kinds(w: Option<(u32, u32, f32)>) -> Option<(u32, u32)> {
 }
 
 impl WorldSync {
-    /// On the host: sends the world and the rules once a second.
-    pub fn host_tick(&mut self, m: &Mod, session: &Session, rules: Rules) {
+    /// On the host: sends the world (clock, weather, date), the rules and
+    /// `extras` once a second.
+    pub fn host_tick_with(&mut self, m: &Mod, session: &Session, rules: Rules, extras: HostExtras) {
         if self.last.is_some_and(|t| t.elapsed() < WORLD_EVERY) {
             return;
         }
         self.last = Some(Instant::now());
         match world::clock(m) {
             Some((hour, minute, second)) => {
-                let w = WorldState { hour, minute, second, weather: world::weather(m), rules };
+                let date = self.host_date(m);
+                let w = WorldState {
+                    hour,
+                    minute,
+                    second,
+                    weather: world::weather(m),
+                    rules,
+                    date,
+                    save: extras.save,
+                    crowd: extras.crowd,
+                };
                 // Only a change of weather, not each step of a transition between two.
                 if self.applied.is_none_or(|was| kinds(was.weather) != kinds(w.weather)) {
                     dlog!(Info, "world", "host weather now {:?} at {hour:02}:{minute:02}:{second:02}", w.weather);
+                }
+                if let Some(was) = self.applied
+                    && was.date != w.date
+                {
+                    dlog!(
+                        Info,
+                        "world",
+                        "host date now {:?} (was {:?})",
+                        w.date,
+                        was.date
+                    );
                 }
                 dlog!(Trace, "world", "sending {w:?}");
                 session.send_world(&w);
@@ -153,6 +278,122 @@ impl WorldSync {
             }
             None => dlog!(Debug, "world", "could not read this game's clock to send"),
         }
+    }
+
+    /// The host's date to send, logging the first answer of the natives.
+    fn host_date(&mut self, m: &Mod) -> Option<Date> {
+        let mut raw = None;
+        let date = read_date(m, &mut raw);
+        if !self.date_told {
+            self.date_told = true;
+            match (date, raw) {
+                (Some(d), _) => dlog!(
+                    Info,
+                    "world",
+                    "GET_CLOCK_DAY_OF_MONTH/MONTH/YEAR answer {d:?} (day, month 0-11, year; not yet confirmed in this build)"
+                ),
+                (None, Some(r)) => dlog!(
+                    Warn,
+                    "world",
+                    "the clock date natives answer {r:?}, which is not a date: no date is sent while that lasts"
+                ),
+                (None, None) => dlog!(
+                    Warn,
+                    "world",
+                    "the clock date natives could not be called: no date is sent"
+                ),
+            }
+        }
+        date
+    }
+
+    /// On the guest: sets the host's date when this game's differs, and
+    /// gives up after [`DATE_TRIES`] tries in a row that do not take.
+    fn guest_date(&mut self, m: &Mod, host: Option<Date>) {
+        let Some(want) = host.filter(|&d| date_sane(d)) else {
+            if let Some(d) = host {
+                dlog!(
+                    Debug,
+                    "world",
+                    "the host sent a date that makes no sense, not set: {d:?}"
+                );
+            }
+            return;
+        };
+        if self.date == DateApply::Off {
+            return;
+        }
+        let mut raw = None;
+        let mine = read_date(m, &mut raw);
+        if mine == Some(want) {
+            if let DateApply::Set { to, misses } = self.date
+                && to == want
+                && misses == 0
+                && !self.date_told
+            {
+                self.date_told = true;
+                dlog!(
+                    Info,
+                    "world",
+                    "SET_CLOCK_DATE took: this game's date is the host's {want:?}"
+                );
+            }
+            self.date = match self.date {
+                DateApply::Set { to, .. } if to == want => DateApply::Set { to, misses: 0 },
+                other => other,
+            };
+            return;
+        }
+        // Set before and still not the host's: count a miss.
+        let misses = match self.date {
+            DateApply::Set { to, misses } if to == want => misses + 1,
+            _ => 0,
+        };
+        if misses >= DATE_TRIES {
+            dlog!(
+                Warn,
+                "world",
+                "SET_CLOCK_DATE{want:?} did not take {DATE_TRIES} times (this game reads {raw:?}): no longer setting the date"
+            );
+            self.date = DateApply::Off;
+            return;
+        }
+        let r = nat!(
+            m,
+            SET_CLOCK_DATE,
+            &Args::new()
+                .int(i32::from(want.0))
+                .int(i32::from(want.1))
+                .int(i32::from(want.2))
+        );
+        if self.date == DateApply::Untried {
+            dlog!(
+                Info,
+                "world",
+                "SET_CLOCK_DATE{want:?} (day, month 0-11, year) {}; this game had {raw:?} (untested in this build)",
+                if r.is_some() {
+                    "called"
+                } else {
+                    "could not be called"
+                }
+            );
+        } else if misses == 0 {
+            dlog!(
+                Info,
+                "world",
+                "host date changed: setting {want:?}; this game had {raw:?}"
+            );
+        }
+        if r.is_none() {
+            dlog!(
+                Warn,
+                "world",
+                "SET_CLOCK_DATE could not be called: the date is not followed"
+            );
+            self.date = DateApply::Off;
+            return;
+        }
+        self.date = DateApply::Set { to: want, misses };
     }
 
     /// On the guest: applies the host's world once a second, unless this
@@ -163,7 +404,14 @@ impl WorldSync {
             return;
         }
         self.last = Some(Instant::now());
-        let mine = world::clock(m).map(|(hour, minute, second)| WorldState { hour, minute, second, weather: world::weather(m), rules: w.rules });
+        let mine = world::clock(m).map(|(hour, minute, second)| WorldState {
+            hour,
+            minute,
+            second,
+            weather: world::weather(m),
+            rules: w.rules,
+            ..WorldState::default()
+        });
         world::pause_clock(m, true);
         world::set_clock(m, w.hour, w.minute, w.second);
         if let Some((a, b, f)) = w.weather
@@ -171,6 +419,7 @@ impl WorldSync {
         {
             dlog!(Debug, "world", "SET_CURR_WEATHER_STATE refused {:?}", w.weather);
         }
+        self.guest_date(m, w.date);
         if !self.held {
             self.held = true;
             dlog!(Info, "world", "following the host's time and weather: {w:?}; this game had {mine:?}");
@@ -216,8 +465,62 @@ mod tests {
 
     #[test]
     fn clock_gaps_go_the_short_way_round() {
-        let at = |hour, minute| WorldState { hour, minute, second: 0, weather: None, rules: Rules::default() };
+        let at = |hour, minute| WorldState {
+            hour,
+            minute,
+            second: 0,
+            weather: None,
+            rules: Rules::default(),
+            ..WorldState::default()
+        };
         assert_eq!(clock_gap(&at(23, 59), &at(0, 1)), 120);
         assert_eq!(clock_gap(&at(12, 0), &at(12, 30)), 1800);
+    }
+
+    #[test]
+    fn only_real_dates_are_taken() {
+        assert_eq!(date_of(17, 11, 2026), Some((17, 11, 2026)));
+        assert_eq!(date_of(1, 0, 2026), Some((1, 0, 2026)));
+        assert_eq!(date_of(31, 0, 2026), Some((31, 0, 2026)));
+        // Months count from 0: 12 is no month, and April (3) has 30 days.
+        assert_eq!(date_of(1, 12, 2026), None);
+        assert_eq!(date_of(31, 3, 2026), None);
+        assert_eq!(date_of(30, 3, 2026), Some((30, 3, 2026)));
+        assert_eq!(date_of(0, 5, 2026), None);
+        assert_eq!(date_of(-1, -1, -1), None);
+        assert_eq!(
+            date_of(1, 1, 0),
+            None,
+            "a year of 0 is a native that answered nothing"
+        );
+        assert_eq!(date_of(15, 6, 100_000), None);
+    }
+
+    #[test]
+    fn february_follows_leap_years() {
+        assert_eq!(date_of(29, 1, 2024), Some((29, 1, 2024)));
+        assert_eq!(date_of(29, 1, 2026), None);
+        assert_eq!(date_of(29, 1, 2000), Some((29, 1, 2000)));
+        assert_eq!(date_of(29, 1, 2100), None);
+    }
+
+    #[test]
+    fn a_nonsense_date_from_the_host_is_never_set() {
+        assert!(date_sane((17, 11, 2026)));
+        assert!(!date_sane((32, 0, 2026)));
+        assert!(!date_sane((31, 1, 2026)));
+        assert!(!date_sane((1, 12, 2026)));
+        assert!(!date_sane((1, 0, 0)));
+    }
+
+    #[test]
+    fn the_extras_default_to_nothing() {
+        assert_eq!(
+            HostExtras::default(),
+            HostExtras {
+                save: None,
+                crowd: false
+            }
+        );
     }
 }

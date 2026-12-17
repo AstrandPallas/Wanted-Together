@@ -19,7 +19,11 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use crate::{Ask, Gift, MAX_PACKET, Msg, PROTOCOL, PlayerState, Role, Signal, Test, WorldState, clean_code, clean_name, clean_note, clean_version, decode, encode, newer, wall_ms};
+use crate::{
+    Ask, Ent, Gift, MAX_ENTS, MAX_PACKET, MAX_SCRIPTS, Msg, PROTOCOL, PlayerState, Role,
+    SAVE_CHUNK, SCRIPTS_PER_MSG, SaveOffer, Signal, Test, WorldState, b64_decode, b64_encode,
+    clean_code, clean_name, clean_note, clean_version, decode, encode, newer, wall_ms,
+};
 
 /// Who this end is.
 #[derive(Clone, Debug, PartialEq)]
@@ -109,6 +113,28 @@ pub enum Event {
     Gift(Gift),
     /// A field test message from the other player.
     Test(Test),
+    /// On the host: the guest hurt its copy of entity `ent` (see
+    /// [`Session::send_impact`]).
+    Impact {
+        ent: u16,
+        amount: i32,
+        weapon: u32,
+    },
+    /// On the host: the guest asks for the newest save.
+    SaveAsked,
+    /// On the guest: the host sends a save; ask for its bytes with
+    /// [`Session::send_save_want`].
+    SaveOffered(SaveOffer),
+    /// On the host: the guest wants save `id` from byte `at` on.
+    SaveWanted {
+        id: u32,
+        at: u32,
+    },
+    /// On the host: the guest has save `id` whole (`ok`), or gave up on it.
+    SaveDone {
+        id: u32,
+        ok: bool,
+    },
     /// The session ended without ever connecting, or was refused.
     Failed(String),
 }
@@ -217,7 +243,18 @@ struct Shared {
     /// "Port closed" answers (the other side is gone): traced one by one,
     /// then only every hundredth.
     closed_answers: u64,
+    /// On a guest: the host's entity rounds not yet taken, oldest first.
+    ents: VecDeque<(u32, Vec<Ent>)>,
+    /// On a guest: the script round being put together (round, parts, the
+    /// parts so far), and the last whole one.
+    scripts_building: Option<ScriptRound>,
+    scripts: Option<(u32, Vec<u32>)>,
+    /// On a guest: save bytes not yet taken: (save id, offset, bytes).
+    save_chunks: VecDeque<(u32, u32, Vec<u8>)>,
 }
+
+/// A script round being put together: round, parts, the parts so far.
+type ScriptRound = (u32, u16, Vec<Option<Vec<u32>>>);
 
 /// Events kept for a game that stops looking: the oldest go first.
 const MAX_EVENTS: usize = 64;
@@ -231,6 +268,27 @@ const MAX_PINGS: usize = 16;
 const OFFSET_SAMPLES: usize = 15;
 
 impl Shared {
+    fn new(me: Me) -> Shared {
+        Shared {
+            me,
+            status: Status::Waiting,
+            partner: None,
+            events: VecDeque::new(),
+            trace: VecDeque::new(),
+            trace_dropped: 0,
+            stats: NetStats::default(),
+            pings: VecDeque::new(),
+            offsets: VecDeque::new(),
+            marks_seen: VecDeque::new(),
+            once_seen: VecDeque::new(),
+            closed_answers: 0,
+            ents: VecDeque::new(),
+            scripts_building: None,
+            scripts: None,
+            save_chunks: VecDeque::new(),
+        }
+    }
+
     fn event(&mut self, e: Event) {
         if self.events.len() >= MAX_EVENTS {
             self.events.pop_front();
@@ -371,19 +429,11 @@ impl Session {
         let local = socket.local_addr()?;
         let port = local.port();
         let hosting = target.is_none();
-        let mut shared = Shared {
-            me,
-            status: if hosting { Status::Waiting } else { Status::Connecting },
-            partner: None,
-            events: VecDeque::new(),
-            trace: VecDeque::new(),
-            trace_dropped: 0,
-            stats: NetStats::default(),
-            pings: VecDeque::new(),
-            offsets: VecDeque::new(),
-            marks_seen: VecDeque::new(),
-            once_seen: VecDeque::new(),
-            closed_answers: 0,
+        let mut shared = Shared::new(me);
+        shared.status = if hosting {
+            Status::Waiting
+        } else {
+            Status::Connecting
         };
         if hosting {
             let id = random_u64();
@@ -538,6 +588,161 @@ impl Session {
         test.is_sane() && self.send_once(&Msg::Test { id: self.next_id(), test })
     }
 
+    /// The connected partner's address.
+    fn partner_addr(&self) -> Option<SocketAddr> {
+        let s = lock(&self.shared);
+        match (&s.status, &s.partner) {
+            (Status::Connected, Some(p)) => Some(p.addr),
+            _ => None,
+        }
+    }
+
+    /// On the host: one round of entities, split into as many packets as
+    /// it takes. Gives the packets sent.
+    pub fn send_ents(&self, round: u32, ents: &[Ent]) -> usize {
+        let Some(to) = self.partner_addr().filter(|_| self.hosting) else {
+            return 0;
+        };
+        let mut packets = 0;
+        let mut batch: Vec<Ent> = Vec::new();
+        for e in ents.iter().take(MAX_ENTS) {
+            batch.push(e.clone());
+            if encode(&Msg::Ents {
+                round,
+                ents: batch.clone(),
+            })
+            .len()
+                > MAX_PACKET
+            {
+                let last = batch.pop().expect("just pushed");
+                if !batch.is_empty() {
+                    send(
+                        &self.socket,
+                        &self.sent,
+                        to,
+                        &Msg::Ents {
+                            round,
+                            ents: std::mem::take(&mut batch),
+                        },
+                    );
+                    packets += 1;
+                }
+                batch.push(last);
+            }
+        }
+        if !batch.is_empty() {
+            send(
+                &self.socket,
+                &self.sent,
+                to,
+                &Msg::Ents { round, ents: batch },
+            );
+            packets += 1;
+        }
+        packets
+    }
+
+    /// On the guest: the host's entity rounds since the last call, oldest first.
+    pub fn take_ents(&self) -> Vec<(u32, Vec<Ent>)> {
+        lock(&self.shared).ents.drain(..).collect()
+    }
+
+    /// On the guest: this player hurt the copy of the host's entity `ent`.
+    pub fn send_impact(&self, ent: u16, amount: i32, weapon: u32) -> bool {
+        let amount = amount.clamp(1, crate::MAX_HIT);
+        ent != 0
+            && self.send_once(&Msg::Impact {
+                id: self.next_id(),
+                ent,
+                amount,
+                weapon,
+            })
+    }
+
+    /// On the host: the script hashes its game runs now, as round `round`.
+    pub fn send_scripts(&self, round: u32, hashes: &[u32]) {
+        let Some(to) = self.partner_addr().filter(|_| self.hosting) else {
+            return;
+        };
+        let hashes = &hashes[..hashes.len().min(MAX_SCRIPTS)];
+        let chunks: Vec<&[u32]> = if hashes.is_empty() {
+            vec![&[]]
+        } else {
+            hashes.chunks(SCRIPTS_PER_MSG).collect()
+        };
+        let parts = chunks.len() as u16;
+        for (i, chunk) in chunks.into_iter().enumerate() {
+            send(
+                &self.socket,
+                &self.sent,
+                to,
+                &Msg::Scripts {
+                    round,
+                    part: i as u16,
+                    parts,
+                    hashes: chunk.to_vec(),
+                },
+            );
+        }
+    }
+
+    /// On the guest: the host's last whole script round.
+    pub fn host_scripts(&self) -> Option<(u32, Vec<u32>)> {
+        lock(&self.shared).scripts.clone()
+    }
+
+    /// On the guest: asks the host for its newest save.
+    pub fn send_save_ask(&self) -> bool {
+        !self.hosting && self.send_once(&Msg::SaveAsk { id: self.next_id() })
+    }
+
+    /// On the host: offers a save. False if it is not a sane offer or nobody is there.
+    pub fn send_save_offer(&self, offer: &SaveOffer) -> bool {
+        self.hosting
+            && offer.is_sane()
+            && self.send_once(&Msg::SaveOffer {
+                offer: offer.clone(),
+            })
+    }
+
+    /// On the guest: asks for save `id`'s bytes from `at` on.
+    pub fn send_save_want(&self, id: u32, at: u32) {
+        if let Some(to) = self.partner_addr().filter(|_| !self.hosting) {
+            send(&self.socket, &self.sent, to, &Msg::SaveWant { id, at });
+        }
+    }
+
+    /// On the host: up to [`SAVE_CHUNK`] bytes of save `id` from `at`.
+    pub fn send_save_chunk(&self, id: u32, at: u32, bytes: &[u8]) -> bool {
+        let Some(to) = self.partner_addr().filter(|_| self.hosting) else {
+            return false;
+        };
+        if bytes.len() > SAVE_CHUNK {
+            return false;
+        }
+        send(
+            &self.socket,
+            &self.sent,
+            to,
+            &Msg::SaveChunk {
+                id,
+                at,
+                data: b64_encode(bytes),
+            },
+        );
+        true
+    }
+
+    /// On the guest: save bytes since the last call: (save id, offset, bytes).
+    pub fn take_save_chunks(&self) -> Vec<(u32, u32, Vec<u8>)> {
+        lock(&self.shared).save_chunks.drain(..).collect()
+    }
+
+    /// On the guest: save `id` arrived whole and checked, or not.
+    pub fn send_save_done(&self, id: u32, ok: bool) -> bool {
+        !self.hosting && self.send_once(&Msg::SaveDone { id, ok })
+    }
+
     /// From now on this player is `role`; the other side hears it with the
     /// next state.
     pub fn set_role(&self, role: Option<Role>) {
@@ -670,6 +875,14 @@ fn kind(msg: &Msg) -> &'static str {
         Msg::Signal { .. } => "signal",
         Msg::Give { .. } => "give",
         Msg::Test { .. } => "test",
+        Msg::Ents { .. } => "ents",
+        Msg::Impact { .. } => "impact",
+        Msg::Scripts { .. } => "scripts",
+        Msg::SaveAsk { .. } => "save ask",
+        Msg::SaveOffer { .. } => "save offer",
+        Msg::SaveWant { .. } => "save want",
+        Msg::SaveChunk { .. } => "save chunk",
+        Msg::SaveDone { .. } => "save done",
         Msg::Punch => "punch",
         Msg::Bye => "bye",
     }
@@ -1012,7 +1225,18 @@ impl Link {
             }
             Msg::Pong { id, wall } => take_pong(&mut s, id, wall),
             Msg::Mark { id, note } => take_mark(&mut s, id, note),
-            once @ (Msg::Hit { .. } | Msg::Revive { .. } | Msg::Payout { .. } | Msg::Ask { .. } | Msg::Answer { .. } | Msg::Signal { .. } | Msg::Give { .. } | Msg::Test { .. }) => take_once(&mut s, once),
+            once @ (Msg::Hit { .. }
+            | Msg::Revive { .. }
+            | Msg::Payout { .. }
+            | Msg::Ask { .. }
+            | Msg::Answer { .. }
+            | Msg::Signal { .. }
+            | Msg::Give { .. }
+            | Msg::Test { .. }) => take_once(&mut s, once),
+            once @ (Msg::Impact { .. } | Msg::SaveAsk { .. } | Msg::SaveDone { .. }) => {
+                take_once(&mut s, once)
+            }
+            Msg::SaveWant { id, at } => s.event(Event::SaveWanted { id, at }),
             Msg::Punch => {}
             Msg::Bye => {
                 if let Some(p) = s.partner.take() {
@@ -1022,8 +1246,18 @@ impl Link {
                 s.status = Status::Waiting;
             }
             // A guest has no say over the world, and hosts send the rest.
-            other @ (Msg::World { .. } | Msg::Welcome { .. } | Msg::Reject { .. } | Msg::Hello { .. }) => {
-                s.trace(format!("ignored a {} from the guest: only a host sends those", kind(&other)));
+            other @ (Msg::World { .. }
+            | Msg::Welcome { .. }
+            | Msg::Reject { .. }
+            | Msg::Hello { .. }
+            | Msg::Ents { .. }
+            | Msg::Scripts { .. }
+            | Msg::SaveOffer { .. }
+            | Msg::SaveChunk { .. }) => {
+                s.trace(format!(
+                    "ignored a {} from the guest: only a host sends those",
+                    kind(&other)
+                ));
             }
         }
     }
@@ -1091,7 +1325,40 @@ impl Link {
                     }
                     Msg::Pong { id, wall } => take_pong(&mut s, id, wall),
                     Msg::Mark { id, note } => take_mark(&mut s, id, note),
-                    once @ (Msg::Hit { .. } | Msg::Revive { .. } | Msg::Payout { .. } | Msg::Ask { .. } | Msg::Answer { .. } | Msg::Signal { .. } | Msg::Give { .. } | Msg::Test { .. }) => take_once(&mut s, once),
+                    once @ (Msg::Hit { .. }
+                    | Msg::Revive { .. }
+                    | Msg::Payout { .. }
+                    | Msg::Ask { .. }
+                    | Msg::Answer { .. }
+                    | Msg::Signal { .. }
+                    | Msg::Give { .. }
+                    | Msg::Test { .. }) => take_once(&mut s, once),
+                    once @ Msg::SaveOffer { .. } => take_once(&mut s, once),
+                    Msg::Ents { round, ents } => take_ents(&mut s, round, ents),
+                    Msg::Scripts {
+                        round,
+                        part,
+                        parts,
+                        hashes,
+                    } => take_scripts(&mut s, round, part, parts, hashes),
+                    Msg::SaveChunk { id, at, data } => match b64_decode(&data) {
+                        Some(bytes) if bytes.len() <= SAVE_CHUNK => {
+                            if s.save_chunks.len() >= 512 {
+                                s.save_chunks.pop_front();
+                            }
+                            s.save_chunks.push_back((id, at, bytes));
+                        }
+                        _ => s.trace(format!("dropped a bad save chunk of save {id} at {at}")),
+                    },
+                    other @ (Msg::Impact { .. }
+                    | Msg::SaveAsk { .. }
+                    | Msg::SaveWant { .. }
+                    | Msg::SaveDone { .. }) => {
+                        let k = kind(&other);
+                        s.trace(format!(
+                            "ignored a {k} from the host: only a guest sends those"
+                        ));
+                    }
                     Msg::Hello { .. } => s.trace("ignored a hello from the host".into()),
                     Msg::Welcome { .. } | Msg::Reject { .. } | Msg::Bye | Msg::Punch => {}
                 }
@@ -1130,6 +1397,56 @@ fn take_state(s: &mut Shared, seq: u32, role: Option<Role>, state: PlayerState) 
     }
 }
 
+/// A round (or part of one) of the host's entities; impossible ones are dropped.
+fn take_ents(s: &mut Shared, round: u32, mut ents: Vec<Ent>) {
+    let before = ents.len();
+    ents.retain(Ent::is_sane);
+    ents.truncate(MAX_ENTS);
+    if ents.len() != before {
+        s.trace(format!(
+            "dropped {} impossible entities of round {round}",
+            before - ents.len()
+        ));
+    }
+    if s.ents.len() >= 64 {
+        s.ents.pop_front();
+    }
+    s.ents.push_back((round, ents));
+}
+
+/// A part of the host's script list. The round counts once every part has
+/// come; a newer round drops an unfinished older one, and an older round is
+/// ignored.
+fn take_scripts(s: &mut Shared, round: u32, part: u16, parts: u16, hashes: Vec<u32>) {
+    let max_parts = MAX_SCRIPTS.div_ceil(SCRIPTS_PER_MSG) as u16;
+    if parts == 0 || parts > max_parts || part >= parts || hashes.len() > SCRIPTS_PER_MSG {
+        s.trace(format!(
+            "dropped an impossible script part {part}/{parts} of round {round}"
+        ));
+        return;
+    }
+    if s.scripts.as_ref().is_some_and(|(r, _)| !newer(round, *r)) {
+        return;
+    }
+    match &s.scripts_building {
+        Some((r, n, _)) if *r == round && *n == parts => {}
+        Some((r, _, _)) if !newer(round, *r) => return,
+        _ => s.scripts_building = Some((round, parts, vec![None; usize::from(parts)])),
+    }
+    let Some((_, _, got)) = &mut s.scripts_building else {
+        return;
+    };
+    got[usize::from(part)] = Some(hashes);
+    if got.iter().all(Option::is_some) {
+        let list: Vec<u32> = got
+            .iter_mut()
+            .flat_map(|p| p.take().unwrap_or_default())
+            .collect();
+        s.scripts = Some((round, list));
+        s.scripts_building = None;
+    }
+}
+
 fn take_pong(s: &mut Shared, id: u32, their_wall: u64) {
     let Some(i) = s.pings.iter().position(|(pid, _, _)| *pid == id) else { return };
     let (_, sent_at, our_wall) = s.pings.remove(i).expect("a found index");
@@ -1164,6 +1481,23 @@ fn take_once(s: &mut Shared, msg: Msg) {
         Msg::Signal { id, signal } if signal.is_sane() => (5, id, Event::Signal(signal)),
         Msg::Give { id, gift } if gift.is_sane() => (6, id, Event::Gift(gift)),
         Msg::Test { id, test } if test.is_sane() => (7, id, Event::Test(test)),
+        Msg::Impact {
+            id,
+            ent,
+            amount,
+            weapon,
+        } if ent != 0 && (1..=crate::MAX_HIT).contains(&amount) => (
+            8,
+            id,
+            Event::Impact {
+                ent,
+                amount,
+                weapon,
+            },
+        ),
+        Msg::SaveAsk { id } => (9, id, Event::SaveAsked),
+        Msg::SaveOffer { offer } if offer.is_sane() => (10, offer.id, Event::SaveOffered(offer)),
+        Msg::SaveDone { id, ok } => (11, id, Event::SaveDone { id, ok }),
         other => {
             s.trace(format!("dropped an impossible {}: {other:?}", kind(&other)));
             return;
@@ -1199,6 +1533,37 @@ fn take_mark(s: &mut Shared, id: u32, note: String) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn me() -> Me {
+        Me {
+            name: "T".into(),
+            role: None,
+            code: String::new(),
+            version: String::new(),
+        }
+    }
+
+    #[test]
+    fn a_script_round_counts_only_once_whole_in_any_order() {
+        let mut s = Shared::new(me());
+        take_scripts(&mut s, 5, 1, 2, vec![3, 4]);
+        assert_eq!(s.scripts, None, "half a round");
+        take_scripts(&mut s, 5, 0, 2, vec![1, 2]);
+        assert_eq!(s.scripts, Some((5, vec![1, 2, 3, 4])), "in part order");
+        // A newer round with a part lost never replaces the whole one.
+        take_scripts(&mut s, 6, 0, 2, vec![9]);
+        take_scripts(&mut s, 7, 1, 2, vec![8]);
+        assert_eq!(s.scripts, Some((5, vec![1, 2, 3, 4])));
+        // Late parts of an old round are ignored, and impossible parts dropped.
+        take_scripts(&mut s, 7, 0, 2, vec![7]);
+        assert_eq!(s.scripts, Some((7, vec![7, 8])));
+        take_scripts(&mut s, 6, 1, 2, vec![10]);
+        take_scripts(&mut s, 8, 2, 2, vec![1]);
+        take_scripts(&mut s, 8, 0, 0, vec![]);
+        assert_eq!(s.scripts, Some((7, vec![7, 8])));
+        take_scripts(&mut s, 8, 0, 1, vec![]);
+        assert_eq!(s.scripts, Some((8, vec![])));
+    }
 
     #[test]
     fn a_version_refusal_names_both_builds() {

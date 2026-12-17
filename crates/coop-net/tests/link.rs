@@ -73,13 +73,35 @@ fn states_go_both_ways_and_the_world_only_from_the_host() {
     assert!(until(|| host.view().partner.and_then(|p| p.state) == Some(walking.clone())));
     let driving = PlayerState { pos: [1.0, 2.0, 3.0], model: 0xfbf1_dae4_1545_b75d, ..Default::default() };
     host.send_state(&driving);
-    assert!(until(|| guest.view().partner.and_then(|p| p.state) == Some(driving.clone())));
+    assert!(until(
+        || guest.view().partner.and_then(|p| p.state) == Some(driving.clone())
+    ));
 
-    let rules = Rules { friendly_fire: true, share_money: true, ..Rules::default() };
-    let noon = WorldState { hour: 12, minute: 0, second: 0, weather: Some((1, 2, 0.25)), rules };
+    let rules = Rules {
+        friendly_fire: true,
+        share_money: true,
+        ..Rules::default()
+    };
+    let noon = WorldState {
+        hour: 12,
+        minute: 0,
+        second: 0,
+        weather: Some((1, 2, 0.25)),
+        rules,
+        ..WorldState::default()
+    };
     host.send_world(&noon);
-    assert!(until(|| guest.view().partner.and_then(|p| p.world) == Some(noon)));
-    guest.send_world(&WorldState { hour: 3, minute: 0, second: 0, weather: None, rules: Rules::default() });
+    assert!(until(
+        || guest.view().partner.and_then(|p| p.world) == Some(noon)
+    ));
+    guest.send_world(&WorldState {
+        hour: 3,
+        minute: 0,
+        second: 0,
+        weather: None,
+        rules: Rules::default(),
+        ..WorldState::default()
+    });
     std::thread::sleep(Duration::from_millis(150));
     assert_eq!(host.view().partner.unwrap().world, None);
 }
@@ -473,4 +495,122 @@ fn an_older_build_is_told_both_versions() {
     let (n, _) = raw.recv_from(&mut buf).unwrap();
     let Some(Msg::Reject { reason }) = decode(&buf[..n]) else { panic!("no reject") };
     assert_eq!(reason, format!("the host runs gta6coop 0.1.0+123 (protocol {PROTOCOL}), you run an older build (protocol 3): use the same version"));
+}
+
+fn connected() -> (Session, Session) {
+    let (host, guest) = pair("", "");
+    assert!(until(
+        || host.view().status == Status::Connected && guest.view().status == Status::Connected
+    ));
+    host.events();
+    guest.events();
+    (host, guest)
+}
+
+#[test]
+fn a_round_of_many_entities_arrives_whole_and_only_from_the_host() {
+    use coop_net::{Ent, ent};
+    let (host, guest) = connected();
+    let ents: Vec<Ent> = (1..=60u16)
+        .map(|id| Ent {
+            id,
+            kind: if id % 3 == 0 { ent::VEHICLE } else { ent::PED },
+            model: 0x1234_5678_9abc_def0,
+            pos: [f32::from(id) * 1.5, -2000.25, 30.0],
+            ..Ent::default()
+        })
+        .collect();
+    let packets = host.send_ents(7, &ents);
+    assert!(packets > 1, "60 entities take several packets");
+    let mut got: Vec<Ent> = Vec::new();
+    assert!(until(|| {
+        for (round, batch) in guest.take_ents() {
+            assert_eq!(round, 7);
+            got.extend(batch);
+        }
+        got.len() >= ents.len()
+    }));
+    got.sort_by_key(|e| e.id);
+    assert_eq!(got, ents);
+    // A guest's entities are not taken by the host, and a guest cannot send any.
+    assert_eq!(guest.send_ents(1, &ents), 0);
+}
+
+#[test]
+fn impacts_and_save_messages_go_to_the_right_side_once() {
+    use coop_net::SaveOffer;
+    let (host, guest) = connected();
+    assert!(guest.send_impact(9, 25, 1));
+    assert!(guest.send_save_ask());
+    assert!(!host.send_save_ask(), "only a guest asks");
+    let offer = SaveOffer {
+        id: 4,
+        name: "SARC0015~f3ad35e1a05a7da0".into(),
+        version: 2254,
+        files: vec![("0".into(), 1000), ("blobs".into(), 4)],
+        crc: 1,
+        stamp: 2,
+    };
+    assert!(host.send_save_offer(&offer));
+    let mut at_host = Vec::new();
+    let mut at_guest = Vec::new();
+    assert!(until(|| {
+        at_host.extend(host.events());
+        at_guest.extend(guest.events());
+        at_host.len() >= 2 && !at_guest.is_empty()
+    }));
+    std::thread::sleep(Duration::from_millis(200));
+    at_host.extend(host.events());
+    at_guest.extend(guest.events());
+    assert_eq!(
+        at_host,
+        vec![
+            Event::Impact {
+                ent: 9,
+                amount: 25,
+                weapon: 1
+            },
+            Event::SaveAsked
+        ]
+    );
+    assert_eq!(at_guest, vec![Event::SaveOffered(offer)]);
+
+    // The bytes: wanted by the guest, sent by the host, taken in order.
+    guest.send_save_want(4, 0);
+    assert!(until(|| host
+        .events()
+        .contains(&Event::SaveWanted { id: 4, at: 0 })));
+    let bytes: Vec<u8> = (0..1000u32).map(|i| (i * 7) as u8).collect();
+    for (i, part) in bytes.chunks(coop_net::SAVE_CHUNK).enumerate() {
+        assert!(host.send_save_chunk(4, (i * coop_net::SAVE_CHUNK) as u32, part));
+    }
+    let mut got = vec![0u8; 1000];
+    let mut have = 0;
+    assert!(until(|| {
+        for (id, at, part) in guest.take_save_chunks() {
+            assert_eq!(id, 4);
+            got[at as usize..at as usize + part.len()].copy_from_slice(&part);
+            have += part.len();
+        }
+        have >= 1000
+    }));
+    assert_eq!(got, bytes);
+    assert!(guest.send_save_done(4, true));
+    assert!(until(|| host
+        .events()
+        .contains(&Event::SaveDone { id: 4, ok: true })));
+}
+
+#[test]
+fn the_host_script_list_arrives_whole_across_parts() {
+    let (host, guest) = connected();
+    let hashes: Vec<u32> = (0..250).map(|i| 0x1000_0000 + i).collect();
+    host.send_scripts(3, &hashes);
+    assert!(until(|| guest
+        .host_scripts()
+        .is_some_and(|(r, h)| r == 3 && h == hashes)));
+    host.send_scripts(4, &[]);
+    assert!(until(|| guest
+        .host_scripts()
+        .is_some_and(|(r, h)| r == 4 && h.is_empty())));
 }

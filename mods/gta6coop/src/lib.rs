@@ -14,11 +14,14 @@
 //! F8 (or `mod coop mark <note>`) marks a moment in both players' logs, and
 //! `mod coop dump` writes everything the mod knows into it.
 
+mod crowd;
 mod debug;
 mod feature;
+mod fieldtest;
+mod follow;
 mod hud;
 mod partner;
-mod fieldtest;
+mod savesync;
 mod selftest;
 mod share;
 mod signals;
@@ -1380,6 +1383,7 @@ fn done_is_private(f: Field) -> bool {
 /// holds the lock (taking it again here would hang the game).
 fn check_natives(m: &Mod, c: &Coop) {
     let mut all: Vec<(&str, u64)> = world::NATIVES.to_vec();
+    all.extend_from_slice(sync::NATIVES);
     for f in c.features.all_ref() {
         all.extend_from_slice(f.natives());
     }
@@ -1539,7 +1543,15 @@ fn frame(m: &Mod, c: &mut Coop) {
                 debug::flush();
             }
             e @ Event::Test(_) => for_features.push(e),
-            e @ (Event::Asked { .. } | Event::Answered { .. } | Event::Signal(_) | Event::Gift(_)) => {
+            e @ (Event::Asked { .. }
+            | Event::Answered { .. }
+            | Event::Signal(_)
+            | Event::Gift(_)
+            | Event::Impact { .. }
+            | Event::SaveAsked
+            | Event::SaveOffered(_)
+            | Event::SaveWanted { .. }
+            | Event::SaveDone { .. }) => {
                 dlog!(Debug, "net", "for the features: {e:?}");
                 for_features.push(e);
             }
@@ -1626,7 +1638,12 @@ fn frame(m: &Mod, c: &mut Coop) {
     }
 
     if view.hosting {
-        c.world.host_tick(m, session, rules);
+        // The save and crowd the guest should follow: see savesync.rs and crowd.rs.
+        let extras = sync::HostExtras {
+            save: c.features.savesync.stamp(m),
+            crowd: c.features.crowd.sharing(),
+        };
+        c.world.host_tick_with(m, session, rules, extras);
     } else if c.settings.world_sync {
         c.world.guest_tick(m, partner.and_then(|p| p.world.as_ref()), local_scene);
     }

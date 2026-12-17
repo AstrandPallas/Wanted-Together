@@ -20,7 +20,10 @@ A standalone native mod: no SixM server and no SixM DLLs needed. It is built fro
   - **Friendly fire:** optional.
   - **Shared money:** optional; it splits what you earn.
 - **Cutscenes:** the stand-in hides while either of you is in a cutscene or a fade.
-- **Time and weather:** the guest follows the host's clock and weather (this can be turned off). They go back to normal when the session ends.
+- **Time and weather:** the guest follows the host's clock, date and weather (this can be turned off). They go back to normal when the session ends.
+- **The host's world on the guest:** the host is in charge. Within about 250 m of the host, the guest's own street people and traffic are switched off. The guest then sees copies of the host's peds and cars, where the host's game has them, doing what they do there. When the guest hurts one, the hit goes to the host's real one, and the host decides whether it lives. Past about 320 m the guest gets its own street back. `mod coop crowd on|off|status`.
+- **The host's save:** the guest can take the host's newest story save and load it, so both play from the host's progress. The guest's own saves are backed up first, in VODKA's own backup format (`saves-backup-v1-…`), and `mod coop save undo` puts them back. It's off until you turn it on: `mod coop save follow on` fetches the save whenever the host saves, and `mod coop save get` fetches it once. Loading only happens from the menu or `mod coop save load`, because unsaved progress is lost. It finds the saves itself on VODKA (`LARP_DATA_DIR`, a `data` folder beside `vodka.exe`, or `%LOCALAPPDATA%\larp\data`) and on Larp (`Larp\data`); `mod coop save dir <path>` sets the folder by hand.
+- **The host's story:** both games list the scripts they run. When the host starts something the guest isn't running (usually a mission), the guest is told, and the guest is warned when it starts something of its own. `mod coop follow status|list`. On Larp, `mod coop follow strict on` also stops the guest's game from starting scripts the host isn't running. It's experimental, and not available on VODKA (ViceHook can't refuse a script start).
 - **Go to partner:** teleports you to two metres behind them.
 - **Reconnects:** a guest whose game restarted can join again straight away. If the link drops, the guest keeps trying for 2 minutes, and your partner's stand-in waits frozen where it was until they're back.
 - **No port forwarding (hole punching):** both players type each other's public IP and start at the same time. It works with most home routers, not all.
@@ -36,7 +39,7 @@ A standalone native mod: no SixM server and no SixM DLLs needed. It is built fro
 
 ## Not yet
 
-- Shared missions, enemies, traffic and pickups (each game has its own; that's Tier 2).
+- Shared missions: the guest sees the host's mission peds and cars, and gets the host's save, but its game doesn't run the host's mission script. Pickups, objects, doors, fires and explosions aren't copied yet.
 - Melee and swimming are not copied: the stand-in walks through those.
 - **Not possible in this game build:**
   - Car colours, headlights, the horn and armour: this game has no natives for them that the mod can use. The "give armour" button says so.
@@ -57,7 +60,10 @@ All of this builds and passes its tests. These features use natives nobody has c
 - the character switch (`SET_PLAYER_MODEL`): its arguments are a guess, so save first;
 - the pause and loading checks (`GET_IS_LOADING_SCREEN_ACTIVE`, `IS_SCREEN_FADED_OUT`, `IS_PLAYER_SWITCH_IN_PROGRESS`);
 - the driver swap's seat moves and `SET_VEHICLE_EXCLUSIVE_DRIVER` being cleared;
-- hole punching across real routers.
+- hole punching across real routers;
+- the host's world on the guest (`crowd.rs`): `GET_PED_NEARBY_VEHICLES` (whose result is read in either of two possible forms; anything odd switches it off), `GET_ENTITY_POPULATION_TYPE`, `IS_ENTITY_A_MISSION_ENTITY`, `IS_PED_A_PLAYER`, `SET_CREATE_RANDOM_COPS`, `SET_RANDOM_TRAINS`, `SET_RANDOM_BOATS`, and the door locks;
+- the host's save (`savesync.rs`): whether `_REQUEST_STORY_RESUME` picks up a save written while the game runs, and whether it loads the host's one and not a newer save of the guest's. If not, quit to the main menu and use Load Game, or restart the game;
+- the date (`GET_CLOCK_DAY_OF_MONTH`, `GET_CLOCK_MONTH`, `GET_CLOCK_YEAR`, `SET_CLOCK_DATE`) and the script list (`SCRIPT_THREAD_ITERATOR_*`, `_GET_HASH_OF_THREAD`). Each turns itself off if the game gives nonsense.
 
 The log notes each of these as it happens. Please send it after trying them.
 

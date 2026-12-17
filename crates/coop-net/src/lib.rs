@@ -25,7 +25,8 @@ pub const MAX_GIFT: i32 = 10_000;
 pub const MAX_TEST_TEXT: usize = 120;
 
 /// Bumped whenever a message changes shape. Host and guest must match.
-pub const PROTOCOL: u32 = 4;
+/// 5: the host-authoritative world (entities, scripts, the save).
+pub const PROTOCOL: u32 = 5;
 /// The UDP port a host listens on unless told otherwise.
 pub const DEFAULT_PORT: u16 = 30140;
 /// The largest packet sent or read. Well under a typical path MTU.
@@ -335,6 +336,34 @@ pub struct WorldState {
     pub weather: Option<(u32, u32, f32)>,
     #[serde(default)]
     pub rules: Rules,
+    /// The host's calendar date: day of month (1-31), month (0-11 as the
+    /// game counts), year. `None` when it could not be read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub date: Option<(u8, u8, u16)>,
+    /// Names the host's newest save (it changes whenever the host's game
+    /// saves); `None` when the host has none to share. A guest following the
+    /// host's save asks for it ([`Msg::SaveAsk`]) when this changes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub save: Option<u64>,
+    /// The host's ambient population is wanted on the guest: the guest
+    /// turns its own off near the host and shows the host's ([`Ent`]).
+    #[serde(default)]
+    pub crowd: bool,
+}
+
+impl Default for WorldState {
+    fn default() -> Self {
+        WorldState {
+            hour: 12,
+            minute: 0,
+            second: 0,
+            weather: None,
+            rules: Rules::default(),
+            date: None,
+            save: None,
+            crowd: false,
+        }
+    }
 }
 
 impl WorldState {
@@ -342,8 +371,239 @@ impl WorldState {
         self.hour < 24
             && self.minute < 60
             && self.second < 60
-            && self.weather.is_none_or(|(_, _, f)| f.is_finite() && (0.0..=1.0).contains(&f))
+            && self
+                .weather
+                .is_none_or(|(_, _, f)| f.is_finite() && (0.0..=1.0).contains(&f))
+            && self
+                .date
+                .is_none_or(|(d, mo, _)| (1..=31).contains(&d) && mo < 12)
     }
+}
+
+/// What an [`Ent`] is.
+pub mod ent {
+    pub const PED: u8 = 0;
+    pub const VEHICLE: u8 = 1;
+
+    /// [`super::Ent::flags`] bits.
+    pub const DEAD: u16 = 1;
+    /// A ped of the story's (a mission entity), not of the street.
+    pub const MISSION: u16 = 1 << 1;
+    pub const RAGDOLL: u16 = 1 << 2;
+    /// A ped in combat, or shooting.
+    pub const COMBAT: u16 = 1 << 3;
+    pub const SHOOTING: u16 = 1 << 4;
+    /// A vehicle's engine runs.
+    pub const ENGINE: u16 = 1 << 5;
+    pub const SIREN: u16 = 1 << 6;
+    /// A ped is the police (a cop's model or a police car's crew).
+    pub const POLICE: u16 = 1 << 7;
+    /// A vehicle with its doors locked.
+    pub const LOCKED: u16 = 1 << 8;
+}
+
+/// One of the host's peds or vehicles, as the host's game has it now. The
+/// guest draws a copy of each ([`Msg::Ents`]) and keeps it where the host
+/// says. Short field names: dozens go in each packet.
+#[derive(Clone, Debug, PartialEq, Default, Serialize, Deserialize)]
+pub struct Ent {
+    /// The host's number for it, kept while it lives (never 0).
+    #[serde(rename = "i")]
+    pub id: u16,
+    /// An [`ent`] kind.
+    #[serde(rename = "k")]
+    pub kind: u8,
+    /// 64-bit model hash.
+    #[serde(rename = "m")]
+    pub model: u64,
+    #[serde(rename = "p")]
+    pub pos: [f32; 3],
+    /// Pitch, roll, yaw in degrees (a ped's heading is the yaw).
+    #[serde(rename = "r")]
+    pub rot: [f32; 3],
+    /// Metres a second, world axes.
+    #[serde(rename = "v")]
+    pub vel: [f32; 3],
+    /// A ped's health (0 unread); a vehicle's body, 0 to 1000.
+    #[serde(rename = "h", default)]
+    pub health: i32,
+    /// [`ent`] flag bits.
+    #[serde(rename = "f", default)]
+    pub flags: u16,
+    /// For a ped in a vehicle: the vehicle's id.
+    #[serde(rename = "c", default, skip_serializing_if = "Option::is_none")]
+    pub car: Option<u16>,
+    /// And its seat (-1 the driver's).
+    #[serde(rename = "s", default)]
+    pub seat: i8,
+    /// A ped's weapon in hand (0 none or unknown).
+    #[serde(rename = "w", default, skip_serializing_if = "is_zero")]
+    pub weapon: u32,
+}
+
+fn is_zero(v: &u32) -> bool {
+    *v == 0
+}
+
+/// Two decimals are plenty for a place or a speed, and shorter on the wire.
+pub fn round2(v: [f32; 3]) -> [f32; 3] {
+    v.map(|c| (c * 100.0).round() / 100.0)
+}
+
+impl Ent {
+    pub fn has(&self, flag: u16) -> bool {
+        self.flags & flag != 0
+    }
+
+    pub fn is_sane(&self) -> bool {
+        let ok = |v: &[f32; 3], limit: f32| v.iter().all(|c| c.is_finite() && c.abs() < limit);
+        self.id != 0
+            && self.kind <= ent::VEHICLE
+            && self.model != 0
+            && ok(&self.pos, 100_000.0)
+            && ok(&self.rot, 100_000.0)
+            && ok(&self.vel, 1_000.0)
+            && (-100_000..=100_000).contains(&self.health)
+            && self.car.is_none_or(|c| c != 0 && c != self.id)
+            && (-1..16).contains(&self.seat)
+    }
+}
+
+/// The most entities one [`Msg::Ents`] round may carry in all.
+pub const MAX_ENTS: usize = 128;
+/// The most script hashes one [`Msg::Scripts`] message carries.
+pub const SCRIPTS_PER_MSG: usize = 80;
+/// The most script hashes a round may add up to.
+pub const MAX_SCRIPTS: usize = 2048;
+
+/// A save the host offers ([`Msg::SaveOffer`]): one save container, its
+/// files sent one after the other as a single run of bytes.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SaveOffer {
+    /// Names this transfer.
+    pub id: u32,
+    /// The container's folder, as the host's game named it
+    /// (`SARC0015~f3ad35e1a05a7da0`).
+    pub name: String,
+    /// The container's version (its `v230` folder: 230).
+    pub version: u32,
+    /// Each file of the version folder and its size, in the order sent.
+    pub files: Vec<(String, u32)>,
+    /// [`crc32`] of all the bytes.
+    pub crc: u32,
+    /// [`WorldState::save`] for this save.
+    pub stamp: u64,
+}
+
+/// The most bytes one save may have in all.
+pub const MAX_SAVE: u32 = 16 * 1024 * 1024;
+/// Bytes of a save in one [`Msg::SaveChunk`] (base64 makes them 1024).
+pub const SAVE_CHUNK: usize = 768;
+/// The longest save container or file name kept.
+pub const MAX_SAVE_NAME: usize = 64;
+
+impl SaveOffer {
+    /// Names only of letters, digits, `~`, `_`, `-` and `.` (no path), at
+    /// most 16 files, and sizes that add up to at most [`MAX_SAVE`].
+    pub fn is_sane(&self) -> bool {
+        let name_ok = |n: &str| {
+            !n.is_empty()
+                && n.len() <= MAX_SAVE_NAME
+                && n != "."
+                && n != ".."
+                && n.chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '~' | '_' | '-' | '.'))
+        };
+        let total: u64 = self.files.iter().map(|(_, s)| u64::from(*s)).sum();
+        name_ok(&self.name)
+            && !self.files.is_empty()
+            && self.files.len() <= 16
+            && self.files.iter().all(|(n, _)| name_ok(n))
+            && total <= u64::from(MAX_SAVE)
+            // It must go in one packet.
+            && encode(&Msg::SaveOffer { offer: self.clone() }).len() <= MAX_PACKET
+    }
+
+    pub fn total(&self) -> u32 {
+        self.files.iter().map(|(_, s)| *s).sum()
+    }
+}
+
+/// CRC-32 (IEEE), to check a save arrived whole.
+pub fn crc32(bytes: &[u8]) -> u32 {
+    let mut crc = 0xffff_ffffu32;
+    for &b in bytes {
+        crc = (crc >> 8) ^ CRC_TABLE[((crc ^ u32::from(b)) & 0xff) as usize];
+    }
+    !crc
+}
+
+const CRC_TABLE: [u32; 256] = {
+    let mut t = [0u32; 256];
+    let mut i = 0;
+    while i < 256 {
+        let mut c = i as u32;
+        let mut k = 0;
+        while k < 8 {
+            c = if c & 1 != 0 {
+                (c >> 1) ^ 0xedb8_8320
+            } else {
+                c >> 1
+            };
+            k += 1;
+        }
+        t[i] = c;
+        i += 1;
+    }
+    t
+};
+
+const B64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+/// Standard base64, with padding.
+pub fn b64_encode(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let b = [
+            chunk[0],
+            chunk.get(1).copied().unwrap_or(0),
+            chunk.get(2).copied().unwrap_or(0),
+        ];
+        let n = u32::from(b[0]) << 16 | u32::from(b[1]) << 8 | u32::from(b[2]);
+        for i in 0..4 {
+            if i <= chunk.len() {
+                out.push(B64[(n >> (18 - 6 * i) & 63) as usize] as char);
+            } else {
+                out.push('=');
+            }
+        }
+    }
+    out
+}
+
+/// `None` for anything that is not standard padded base64.
+pub fn b64_decode(text: &str) -> Option<Vec<u8>> {
+    let t = text.as_bytes();
+    if !t.len().is_multiple_of(4) {
+        return None;
+    }
+    let val = |c: u8| B64.iter().position(|&x| x == c).map(|p| p as u32);
+    let mut out = Vec::with_capacity(t.len() / 4 * 3);
+    for (i, q) in t.chunks(4).enumerate() {
+        let last = i + 1 == t.len() / 4;
+        let pad = q.iter().rev().take_while(|&&c| c == b'=').count();
+        if pad > 2 || (pad > 0 && !last) {
+            return None;
+        }
+        let mut n = 0u32;
+        for &c in &q[..4 - pad] {
+            n = n << 6 | val(c)?;
+        }
+        n <<= 6 * pad as u32;
+        let bytes = [(n >> 16) as u8, (n >> 8) as u8, n as u8];
+        out.extend_from_slice(&bytes[..3 - pad]);
+    }
+    Some(out)
 }
 
 /// Everything sent over the link.
@@ -402,6 +662,37 @@ pub enum Msg {
     Give { id: u32, gift: Gift },
     /// The field test (see [`Test`]).
     Test { id: u32, test: Test },
+    /// Host to guest, about 10 rounds a second: some of the host's peds and
+    /// vehicles near either player. One round (`round`) may take several
+    /// messages; an entity missing from rounds for a while is gone.
+    Ents { round: u32, ents: Vec<Ent> },
+    /// Guest to host: this player hurt the copy of the host's entity `ent`
+    /// by `amount` with `weapon`. The host applies it to the real one.
+    Impact {
+        id: u32,
+        ent: u16,
+        amount: i32,
+        weapon: u32,
+    },
+    /// Host to guest every few seconds: the script hashes the host's game
+    /// runs, in `parts` parts; the round counts only once all have come.
+    Scripts {
+        round: u32,
+        part: u16,
+        parts: u16,
+        hashes: Vec<u32>,
+    },
+    /// Guest to host: send me your newest save ([`Msg::SaveOffer`] answers).
+    SaveAsk { id: u32 },
+    /// Host to guest: a save on its way.
+    SaveOffer { offer: SaveOffer },
+    /// Guest to host: send save `id` from byte `at` on (repeated until the
+    /// bytes come).
+    SaveWant { id: u32, at: u32 },
+    /// Host to guest: bytes of save `id` from `at`, base64.
+    SaveChunk { id: u32, at: u32, data: String },
+    /// Guest to host: save `id` arrived whole and checked (`ok`), or not.
+    SaveDone { id: u32, ok: bool },
     /// Hole punching: sent to the other side's address before the link is
     /// up, so each router lets the other's packets in. Ignored on arrival.
     Punch,
@@ -485,26 +776,151 @@ mod tests {
             armour: 50,
         };
         for msg in [
-            Msg::Hello { protocol: PROTOCOL, name: "A".into(), role: Some(Role::Jason), code: "x".into(), version: "0.2.0+1765000000".into() },
-            Msg::Welcome { name: "B".into(), role: None, session: u64::MAX, version: "0.2.0".into() },
-            Msg::Reject { reason: "no".into() },
-            Msg::State { seq: 7, role: Some(Role::Lucia), state },
-            Msg::World { world: WorldState { hour: 23, minute: 59, second: 1, weather: Some((1, 2, 0.5)), rules: Rules { friendly_fire: true, ..Rules::default() } } },
-            Msg::Ping { id: 3, wall: 1_765_000_000_000 },
-            Msg::Pong { id: 3, wall: 1_765_000_000_123 },
-            Msg::Mark { id: 1, note: "x".repeat(MAX_NOTE) },
-            Msg::Hit { id: 4, amount: 25, weapon: 0x362c_337e },
+            Msg::Hello {
+                protocol: PROTOCOL,
+                name: "A".into(),
+                role: Some(Role::Jason),
+                code: "x".into(),
+                version: "0.2.0+1765000000".into(),
+            },
+            Msg::Welcome {
+                name: "B".into(),
+                role: None,
+                session: u64::MAX,
+                version: "0.2.0".into(),
+            },
+            Msg::Reject {
+                reason: "no".into(),
+            },
+            Msg::State {
+                seq: 7,
+                role: Some(Role::Lucia),
+                state,
+            },
+            Msg::World {
+                world: WorldState {
+                    hour: 23,
+                    minute: 59,
+                    second: 1,
+                    weather: Some((1, 2, 0.5)),
+                    rules: Rules {
+                        friendly_fire: true,
+                        ..Rules::default()
+                    },
+                    date: Some((31, 11, 2026)),
+                    save: Some(u64::MAX),
+                    crowd: true,
+                },
+            },
+            Msg::Ping {
+                id: 3,
+                wall: 1_765_000_000_000,
+            },
+            Msg::Pong {
+                id: 3,
+                wall: 1_765_000_000_123,
+            },
+            Msg::Mark {
+                id: 1,
+                note: "x".repeat(MAX_NOTE),
+            },
+            Msg::Hit {
+                id: 4,
+                amount: 25,
+                weapon: 0x362c_337e,
+            },
             Msg::Revive { id: 5 },
-            Msg::Payout { id: 6, amount: 1500 },
-            Msg::Ask { id: 7, ask: Ask::BringYou { pos: [1.0, 2.0, 3.0] } },
-            Msg::Ask { id: 8, ask: Ask::TakeWheel },
-            Msg::Answer { id: 9, to: 7, yes: true },
-            Msg::Signal { id: 10, signal: Signal::Spot { pos: [-1000.0, 2000.0, 30.5] } },
-            Msg::Signal { id: 11, signal: Signal::Line { line: 2 } },
-            Msg::Give { id: 12, gift: Gift::Health { amount: 50 } },
-            Msg::Give { id: 13, gift: Gift::Weapon { weapon: 0x362c_337e, ammo: 60 } },
-            Msg::Test { id: 14, test: Test::Start { steps: 16 } },
-            Msg::Test { id: 15, test: Test::Result { n: 3, check: "stand-in moved".into(), outcome: 1, note: "2.1 m of 10".into() } },
+            Msg::Payout {
+                id: 6,
+                amount: 1500,
+            },
+            Msg::Ask {
+                id: 7,
+                ask: Ask::BringYou {
+                    pos: [1.0, 2.0, 3.0],
+                },
+            },
+            Msg::Ask {
+                id: 8,
+                ask: Ask::TakeWheel,
+            },
+            Msg::Answer {
+                id: 9,
+                to: 7,
+                yes: true,
+            },
+            Msg::Signal {
+                id: 10,
+                signal: Signal::Spot {
+                    pos: [-1000.0, 2000.0, 30.5],
+                },
+            },
+            Msg::Signal {
+                id: 11,
+                signal: Signal::Line { line: 2 },
+            },
+            Msg::Give {
+                id: 12,
+                gift: Gift::Health { amount: 50 },
+            },
+            Msg::Give {
+                id: 13,
+                gift: Gift::Weapon {
+                    weapon: 0x362c_337e,
+                    ammo: 60,
+                },
+            },
+            Msg::Test {
+                id: 14,
+                test: Test::Start { steps: 16 },
+            },
+            Msg::Test {
+                id: 15,
+                test: Test::Result {
+                    n: 3,
+                    check: "stand-in moved".into(),
+                    outcome: 1,
+                    note: "2.1 m of 10".into(),
+                },
+            },
+            Msg::Ents {
+                round: 9,
+                ents: vec![
+                    busy_ent(1),
+                    Ent {
+                        id: 2,
+                        kind: ent::VEHICLE,
+                        model: 5,
+                        ..Ent::default()
+                    },
+                ],
+            },
+            Msg::Impact {
+                id: 16,
+                ent: 7,
+                amount: 40,
+                weapon: 0x362c_337e,
+            },
+            Msg::Scripts {
+                round: 3,
+                part: 25,
+                parts: 26,
+                hashes: vec![u32::MAX; SCRIPTS_PER_MSG],
+            },
+            Msg::SaveAsk { id: 17 },
+            Msg::SaveOffer {
+                offer: test_offer(),
+            },
+            Msg::SaveWant {
+                id: 18,
+                at: 1_000_000,
+            },
+            Msg::SaveChunk {
+                id: 18,
+                at: 768,
+                data: b64_encode(&[0xff; SAVE_CHUNK]),
+            },
+            Msg::SaveDone { id: 18, ok: true },
             Msg::Punch,
             Msg::Bye,
         ] {
@@ -512,6 +928,172 @@ mod tests {
             assert!(bytes.len() <= MAX_PACKET, "{msg:?} is too big");
             assert_eq!(decode(&bytes), Some(msg));
         }
+    }
+
+    /// An entity with every field long, for size checks.
+    fn busy_ent(id: u16) -> Ent {
+        Ent {
+            id,
+            kind: ent::PED,
+            model: u64::MAX - 1,
+            pos: round2([-12_345.68, 23_456.79, -123.456]),
+            rot: round2([-179.99, 179.99, 359.99]),
+            vel: round2([-99.99, 99.99, -9.99]),
+            health: 10_000,
+            flags: u16::MAX,
+            car: Some(65_535),
+            seat: 15,
+            weapon: u32::MAX,
+        }
+    }
+
+    fn test_offer() -> SaveOffer {
+        SaveOffer {
+            id: 18,
+            name: "SARC0015~f3ad35e1a05a7da0".into(),
+            version: 230,
+            files: vec![
+                ("0".into(), 369_568),
+                ("1".into(), 296),
+                ("manifest".into(), 62),
+            ],
+            crc: 0xdead_beef,
+            stamp: u64::MAX,
+        }
+    }
+
+    #[test]
+    fn five_busy_entities_fit_in_one_packet() {
+        let msg = Msg::Ents {
+            round: u32::MAX,
+            ents: (1..=5).map(busy_ent).collect(),
+        };
+        let len = encode(&msg).len();
+        assert!(len <= MAX_PACKET, "{len} bytes");
+        assert!(busy_ent(1).is_sane());
+    }
+
+    #[test]
+    fn insane_entities_and_offers_are_caught() {
+        assert!(
+            !Ent {
+                id: 0,
+                ..busy_ent(1)
+            }
+            .is_sane()
+        );
+        assert!(
+            !Ent {
+                pos: [f32::NAN, 0.0, 0.0],
+                ..busy_ent(1)
+            }
+            .is_sane()
+        );
+        assert!(
+            !Ent {
+                kind: 9,
+                ..busy_ent(1)
+            }
+            .is_sane()
+        );
+        assert!(
+            !Ent {
+                car: Some(1),
+                ..busy_ent(1)
+            }
+            .is_sane(),
+            "a ped in itself"
+        );
+        assert!(test_offer().is_sane());
+        assert!(
+            !SaveOffer {
+                name: "..".into(),
+                ..test_offer()
+            }
+            .is_sane()
+        );
+        assert!(
+            !SaveOffer {
+                name: "a/b".into(),
+                ..test_offer()
+            }
+            .is_sane()
+        );
+        assert!(
+            !SaveOffer {
+                files: vec![("..\\x".into(), 1)],
+                ..test_offer()
+            }
+            .is_sane()
+        );
+        assert!(
+            !SaveOffer {
+                files: vec![("0".into(), MAX_SAVE), ("1".into(), 1)],
+                ..test_offer()
+            }
+            .is_sane()
+        );
+        assert!(
+            !SaveOffer {
+                files: vec![],
+                ..test_offer()
+            }
+            .is_sane()
+        );
+        assert_eq!(test_offer().total(), 369_568 + 296 + 62);
+        let worst = SaveOffer {
+            name: "x".repeat(MAX_SAVE_NAME),
+            files: (0..16).map(|i| (format!("{i:0>64}"), 1_000_000)).collect(),
+            ..test_offer()
+        };
+        assert!(!worst.is_sane(), "too big for one packet");
+    }
+
+    #[test]
+    fn base64_round_trips_and_refuses_junk() {
+        for len in 0..10 {
+            let bytes: Vec<u8> = (0..len).map(|i| (i * 37 + 11) as u8).collect();
+            assert_eq!(b64_decode(&b64_encode(&bytes)).as_deref(), Some(&bytes[..]));
+        }
+        assert_eq!(b64_encode(b"Man"), "TWFu");
+        assert_eq!(b64_encode(b"Ma"), "TWE=");
+        assert_eq!(b64_encode(b"M"), "TQ==");
+        assert_eq!(b64_decode("TQ=="), Some(b"M".to_vec()));
+        assert_eq!(b64_decode("TQ="), None);
+        assert_eq!(b64_decode("T!=="), None);
+        assert_eq!(b64_decode("TQ==TWFu"), None, "padding only at the end");
+        assert_eq!(b64_encode(&[0xff; SAVE_CHUNK]).len(), 1024);
+    }
+
+    #[test]
+    fn crc32_matches_the_standard_check_value() {
+        assert_eq!(crc32(b"123456789"), 0xcbf4_3926);
+        assert_eq!(crc32(b""), 0);
+    }
+
+    #[test]
+    fn a_world_date_must_be_a_date() {
+        assert!(
+            WorldState {
+                date: Some((31, 11, 2026)),
+                ..WorldState::default()
+            }
+            .is_sane()
+        );
+        assert!(
+            !WorldState {
+                date: Some((0, 1, 2026)),
+                ..WorldState::default()
+            }
+            .is_sane()
+        );
+        assert!(
+            !WorldState {
+                date: Some((1, 12, 2026)),
+                ..WorldState::default()
+            }
+            .is_sane()
+        );
     }
 
     #[test]
@@ -556,13 +1138,59 @@ mod tests {
     #[test]
     fn insane_states_are_caught() {
         assert!(PlayerState::default().is_sane());
-        assert!(!PlayerState { pos: [f32::NAN, 0.0, 0.0], ..Default::default() }.is_sane());
-        assert!(!PlayerState { pos: [1e9, 0.0, 0.0], ..Default::default() }.is_sane());
-        assert!(!PlayerState { aim: Some([f32::INFINITY, 0.0, 0.0]), ..Default::default() }.is_sane());
-        assert!(!PlayerState { waypoint: Some([0.0, 1e9, 0.0]), ..Default::default() }.is_sane());
-        assert!(!PlayerState { wanted: 200, ..Default::default() }.is_sane());
-        assert!(!PlayerState { vehicle: Some(Vehicle { body: Some(f32::NAN), ..Default::default() }), ..Default::default() }.is_sane());
-        let w = |hour, weather| WorldState { hour, minute: 0, second: 0, weather, rules: Rules::default() };
+        assert!(
+            !PlayerState {
+                pos: [f32::NAN, 0.0, 0.0],
+                ..Default::default()
+            }
+            .is_sane()
+        );
+        assert!(
+            !PlayerState {
+                pos: [1e9, 0.0, 0.0],
+                ..Default::default()
+            }
+            .is_sane()
+        );
+        assert!(
+            !PlayerState {
+                aim: Some([f32::INFINITY, 0.0, 0.0]),
+                ..Default::default()
+            }
+            .is_sane()
+        );
+        assert!(
+            !PlayerState {
+                waypoint: Some([0.0, 1e9, 0.0]),
+                ..Default::default()
+            }
+            .is_sane()
+        );
+        assert!(
+            !PlayerState {
+                wanted: 200,
+                ..Default::default()
+            }
+            .is_sane()
+        );
+        assert!(
+            !PlayerState {
+                vehicle: Some(Vehicle {
+                    body: Some(f32::NAN),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }
+            .is_sane()
+        );
+        let w = |hour, weather| WorldState {
+            hour,
+            minute: 0,
+            second: 0,
+            weather,
+            rules: Rules::default(),
+            ..WorldState::default()
+        };
         assert!(w(1, None).is_sane());
         assert!(!w(24, None).is_sane());
         assert!(!w(1, Some((1, 1, 2.0))).is_sane());

@@ -675,9 +675,28 @@ impl Bot {
         }
         for e in s.events() {
             match e {
-                Event::Joined { name, role } => self.log.say("net", &format!("{name} joined, playing {}", role.map_or("nobody yet", Role::name))),
-                Event::Left { name, reason } => self.log.say("net", &format!("{name} left: {reason}")),
-                Event::RoleChanged { name, role } => self.log.say("net", &format!("{name} now plays {}", role.map_or("nobody", Role::name))),
+                Event::Joined { name, role } => self.log.say(
+                    "net",
+                    &format!(
+                        "{name} joined, playing {}",
+                        role.map_or("nobody yet", Role::name)
+                    ),
+                ),
+                Event::Left { name, reason } => {
+                    self.log.say("net", &format!("{name} left: {reason}"))
+                }
+                e @ (Event::Impact { .. }
+                | Event::SaveAsked
+                | Event::SaveOffered(_)
+                | Event::SaveWanted { .. }
+                | Event::SaveDone { .. }) => self.log.say(
+                    "net",
+                    &format!("world sync (not handled by the bot): {e:?}"),
+                ),
+                Event::RoleChanged { name, role } => self.log.say(
+                    "net",
+                    &format!("{name} now plays {}", role.map_or("nobody", Role::name)),
+                ),
                 Event::Mark { name, id, note } => {
                     let note = if note.is_empty() { "(no note)".to_owned() } else { note };
                     self.log.say("mark", &format!("MARK #{id} by {name} (received): {note}"));
@@ -1106,7 +1125,14 @@ impl Bot {
         if s.hosting() && now.duration_since(self.last_world) >= Duration::from_secs(1) {
             self.last_world = now;
             let t = self.game_secs as u32;
-            s.send_world(&WorldState { hour: (t / 3600) as u8, minute: (t / 60 % 60) as u8, second: (t % 60) as u8, weather: None, rules: self.rules });
+            s.send_world(&WorldState {
+                hour: (t / 3600) as u8,
+                minute: (t / 60 % 60) as u8,
+                second: (t % 60) as u8,
+                weather: None,
+                rules: self.rules,
+                ..WorldState::default()
+            });
         } else if !s.hosting()
             && let Some(r) = view.partner.as_ref().and_then(|p| p.world.as_ref()).map(|w| w.rules)
             && r != self.rules

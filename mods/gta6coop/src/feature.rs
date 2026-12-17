@@ -96,14 +96,37 @@ pub struct Features {
     pub signals: crate::signals::Signals,
     pub share: crate::share::Share,
     pub wheel: crate::wheel::Wheel,
+    pub crowd: crate::crowd::Crowd,
+    pub savesync: crate::savesync::SaveSync,
+    pub follow: crate::follow::Follow,
 }
 
 impl Features {
-    pub fn all(&mut self) -> [&mut dyn Feature; 6] {
-        [&mut self.together, &mut self.spectate, &mut self.story, &mut self.signals, &mut self.share, &mut self.wheel]
+    pub fn all(&mut self) -> [&mut dyn Feature; 9] {
+        [
+            &mut self.together,
+            &mut self.spectate,
+            &mut self.story,
+            &mut self.signals,
+            &mut self.share,
+            &mut self.wheel,
+            &mut self.crowd,
+            &mut self.savesync,
+            &mut self.follow,
+        ]
     }
 
-    pub fn all_ref(&self) -> [&dyn Feature; 6] {
-        [&self.together, &self.spectate, &self.story, &self.signals, &self.share, &self.wheel]
+    pub fn all_ref(&self) -> [&dyn Feature; 9] {
+        [
+            &self.together,
+            &self.spectate,
+            &self.story,
+            &self.signals,
+            &self.share,
+            &self.wheel,
+            &self.crowd,
+            &self.savesync,
+            &self.follow,
+        ]
     }
 }
