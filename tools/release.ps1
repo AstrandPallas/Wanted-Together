@@ -1,0 +1,83 @@
+<#
+.SYNOPSIS
+Makes a new version of gta6coop: bumps the version, commits it, and (with
+-Push) pushes it, after which GitHub builds it and publishes the release.
+
+.DESCRIPTION
+The version lives in the root Cargo.toml ([workspace.package] version); the
+mod shows it in game and warns about a partner on a different build. When a
+push to main carries a version that has no release yet, the GitHub workflow
+(.github/workflows/build.yml) tags the commit v<version> and publishes a
+release with the zip and the commits since the previous release.
+
+Commit your changes first: this script only commits the version bump.
+
+.EXAMPLE
+tools\release.ps1            # 0.1.0 -> 0.1.1, committed, not pushed
+tools\release.ps1 minor      # 0.1.1 -> 0.2.0
+tools\release.ps1 1.0.0 -Push
+#>
+param(
+    # patch, minor, major, or a version such as 0.3.0.
+    [string]$Bump = "patch",
+    # Push the commit, which starts the release on GitHub.
+    [switch]$Push
+)
+
+$ErrorActionPreference = "Stop"
+Set-Location (Split-Path -Parent $PSScriptRoot)
+
+function Invoke-Git {
+    $out = & git @args 2>&1
+    if ($LASTEXITCODE -ne 0) { throw "git $($args -join ' ') failed: $out" }
+    $out
+}
+
+# Only the bump goes in the release commit.
+$dirty = Invoke-Git status --porcelain
+if ($dirty) {
+    throw "commit or stash your changes first:`n$($dirty -join "`n")"
+}
+$branch = "$(Invoke-Git rev-parse --abbrev-ref HEAD)".Trim()
+if ($branch -ne "main") {
+    throw "releases are made from main (you are on $branch)"
+}
+
+$toml = [IO.File]::ReadAllText("$PWD\Cargo.toml")
+$m = [regex]::Match($toml, '(?m)^version\s*=\s*"(\d+)\.(\d+)\.(\d+)"')
+if (-not $m.Success) { throw "no version = ""x.y.z"" in Cargo.toml" }
+[int]$major = $m.Groups[1].Value
+[int]$minor = $m.Groups[2].Value
+[int]$patch = $m.Groups[3].Value
+$old = "$major.$minor.$patch"
+
+switch -Regex ($Bump) {
+    '^patch$' { $new = "$major.$minor.$($patch + 1)" }
+    '^minor$' { $new = "$major.$($minor + 1).0" }
+    '^major$' { $new = "$($major + 1).0.0" }
+    '^\d+\.\d+\.\d+$' { $new = $Bump }
+    default { throw "say patch, minor, major or a version such as 0.3.0 (not $Bump)" }
+}
+if ([version]$new -le [version]$old) {
+    throw "$new is not newer than $old"
+}
+# GitHub makes the tags: fetch them before checking this one is new.
+Invoke-Git fetch --tags --quiet | Out-Null
+if (Invoke-Git tag --list "v$new") { throw "v$new already exists" }
+
+# The version line (kept byte for byte otherwise), then Cargo.lock's copies.
+$toml = $toml.Substring(0, $m.Index) + "version = ""$new""" + $toml.Substring($m.Index + $m.Length)
+[IO.File]::WriteAllText("$PWD\Cargo.toml", $toml)
+& cargo update --workspace --offline --quiet
+if ($LASTEXITCODE -ne 0) { throw "cargo update failed: put Cargo.toml back with: git checkout Cargo.toml" }
+
+Invoke-Git add Cargo.toml Cargo.lock | Out-Null
+Invoke-Git commit -m "Release v$new" | Out-Null
+Write-Host "gta6coop $old -> $new, committed as ""Release v$new""."
+
+if ($Push) {
+    Invoke-Git push | Out-Null
+    Write-Host "Pushed. GitHub now builds it and publishes release v$new (about 10 minutes): see the repo's Releases page."
+} else {
+    Write-Host "Push it to publish the release: git push"
+}

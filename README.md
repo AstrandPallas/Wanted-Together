@@ -153,7 +153,23 @@ In the game, press **F7** for the menu (**F1** on VODKA), or use the F9 console 
 
 **Over the internet:** the easiest way is **No port forwarding** in the menu (`punch host` / `punch join`). Each player types the other's public IP (find it by searching "what is my IP"), and both start within a few seconds of each other. If that doesn't connect, the host forwards UDP 30140 (or the port they chose) on their router to their PC and allows it in the Windows firewall, and the guest joins normally. A VPN like Tailscale or ZeroTier also works. On the same network, use the host's local IP.
 
-**Download instead of building:** every push to GitHub builds a zip (Actions tab, the latest run, Artifacts) with `gta6coop.asi`, `coop-bot.exe` and an `INSTALL.txt`. Pushing a tag like `v0.2.0` also publishes it as a Release.
+**Download instead of building:** every version is on the repo's **Releases** page as a zip with `gta6coop.asi`, `coop-bot.exe` and an `INSTALL.txt`. Both players need the same version. Every other push also builds a zip, under the Actions tab, the latest run, Artifacts.
+
+## Making a release
+
+Each version gets its own GitHub release. The version is `version` in the root `Cargo.toml`, and the mod shows it in game.
+
+1. Commit your changes.
+2. Run the release script. It bumps the version, commits "Release vX.Y.Z" and pushes:
+
+   ```powershell
+   tools\release.ps1 -Push
+   ```
+
+   That gives the next patch, `0.1.0` to `0.1.1`. Use `tools\release.ps1 minor -Push` for new features (`0.2.0`), `major` for a big step, or a version such as `tools\release.ps1 1.0.0 -Push`. Without `-Push` it only commits.
+3. GitHub builds it, tags the commit `vX.Y.Z` and publishes the release. The zip is named `gta6coop-vX.Y.Z.zip`, and the notes list the commits since the last release. This takes about 10 minutes.
+
+A push to main whose version already has a release only builds, and publishes nothing.
 
 Settings are kept in `settings.txt` in the mod's data folder.
 
