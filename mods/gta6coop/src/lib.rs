@@ -1372,13 +1372,13 @@ fn done_is_private(f: Field) -> bool {
     matches!(f, Field::Code | Field::Address | Field::PunchFriend | Field::PunchHost)
 }
 
-/// Every native this mod uses, looked up once in this game build.
-fn check_natives(m: &Mod) {
+/// Every native this mod uses, looked up once in this game build. Takes
+/// the mod's state from the caller: it runs inside a frame, which already
+/// holds the lock (taking it again here would hang the game).
+fn check_natives(m: &Mod, c: &Coop) {
     let mut all: Vec<(&str, u64)> = world::NATIVES.to_vec();
-    if let Some(c) = coop().as_ref() {
-        for f in c.features.all_ref() {
-            all.extend_from_slice(f.natives());
-        }
+    for f in c.features.all_ref() {
+        all.extend_from_slice(f.natives());
     }
     all.sort_unstable();
     all.dedup();
@@ -1395,7 +1395,7 @@ fn check_natives(m: &Mod) {
 fn frame(m: &Mod, c: &mut Coop) {
     if !c.natives_checked {
         c.natives_checked = true;
-        check_natives(m);
+        check_natives(m, c);
     }
     let me = game::player_ped(m);
     if c.had_player != Some(me.is_some()) {
