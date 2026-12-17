@@ -142,6 +142,7 @@ In the game, press **F7** for the menu (**F1** on VODKA), or use the F9 console 
 | `mod coop hud on\|off` | Your partner's blip, name tag and corner panel. |
 | `mod coop reset` | **Reset my player**: unfreezes you, makes you hurtable again and fills your health. Use it if you're ever stuck kneeling, frozen or unkillable, for example after a hot reload (Insert) while you were down. |
 | `mod coop selftest` | **Run the native self-test** (see [Before your first test](#before-your-first-test)). |
+| `mod coop fieldtest` | The host starts the automatic two-player test (see [The field test](#the-field-test-with-a-real-partner)). `fieldtest stop` stops it, and `fieldtest learn car\|police` saves the car you sit in for it. |
 | `mod coop tp` | Takes you to your partner. |
 | `mod coop mark [note]` | Marks this moment in both players' logs (same as **F8**). |
 | `mod coop dump` | Writes everything the mod knows right now into the log. |
@@ -173,6 +174,33 @@ The menu shows your live health and the health you'd go down at. To go down earl
 
 - `down_health=40`: go down at 40 health instead. `0` (the default) means at 1 health. Either way, a hit that would kill you puts you down instead.
 - `bleed_out=60`: how many seconds a downed player lasts (10 to 600, default 45).
+
+## The field test (with a real partner)
+
+An automatic run through the co-op features, about 2 minutes. You don't have to find a car or walk anywhere: the mod teleports you, spawns the cars and "presses" **H** for each prompt.
+
+1. Both of you load the same build, connect, and stand somewhere open on foot. Save first: the test sets your health and moves you around.
+2. The host opens **F1 > Field test > Run the field test** (or types `mod coop fieldtest`). Both screens count down 5 s. Let go of the controls.
+3. The 16 steps:
+   - getting together;
+   - each of you walking;
+   - the host's weapon and shots, and their health;
+   - each of you going down and being revived (including the camera on your partner);
+   - the host driving a spawned car, the guest riding along and taking the wheel, both getting out;
+   - a police car with its siren;
+   - the host bringing the guest over from 40 m;
+   - pings and quick lines both ways;
+   - gifts of health, ammo and a weapon;
+   - tidying up.
+4. Each game checks what it sees and sends it to the other. The top right shows the step and the latest results. At the end it shows every failed and skipped check from both sides. Then send both logs: every result is under `fieldtest`.
+
+Either player can stop it with **Stop the field test** in the same menu, or `mod coop fieldtest stop`. The cars it spawned are deleted.
+
+**Cars.** The test spawns the model of the nearest car around the host. To choose it, sit in a car and press **Save the car I'm in as the test car** (`mod coop fieldtest learn car`). The police step needs a police car's model. Find one once, sit in it and press **Save the car I'm in as the police car** (`learn police`). Until then that step is skipped. The models are kept in `settings.txt`.
+
+**Not in it:** the shared wanted level (no native gives police stars in this build), money, friendly fire, catch-up after a cutscene, and a dropped link. Try those by hand.
+
+The coop-bot can't run the field test, because it needs a second copy of the game. It says so and stops the test. Use its `tour` instead.
 
 ## Before your first test
 
@@ -290,7 +318,7 @@ It can't stand in for a second copy of the game, so the bot alone doesn't test t
 | Path | What |
 |---|---|
 | `crates/coop-net` | The two-player link: protocol, handshake, keep-alive, time-outs. No game code, tested on its own (`cargo test -p coop-net`). |
-| `mods/gta6coop` | The mod: commands and menu (`lib.rs`), the partner's stand-in (`partner.rs`), what is sent and the host's world on the guest (`sync.rs`), the shared rules (`team.rs`), the newer features (`feature.rs` is their common interface; `together.rs` bring and catch up, `spectate.rs`, `story.rs` activity and character switches, `signals.rs` pings and lines, `share.rs` gifts, `wheel.rs` driver swap), the session report (`summary.rs`), the native self-test (`selftest.rs`), blips, name tags and the corner panel (`hud.rs`), game natives (`world.rs`, ported from SixM), the log (`debug.rs`), and running as a ViceHook plugin (`vicehook.rs`). |
+| `mods/gta6coop` | The mod: commands and menu (`lib.rs`), the partner's stand-in (`partner.rs`), what is sent and the host's world on the guest (`sync.rs`), the shared rules (`team.rs`), the newer features (`feature.rs` is their common interface; `together.rs` bring and catch up, `spectate.rs`, `story.rs` activity and character switches, `signals.rs` pings and lines, `share.rs` gifts, `wheel.rs` driver swap), the session report (`summary.rs`), the two-player field test (`fieldtest.rs`), the native self-test (`selftest.rs`), blips, name tags and the corner panel (`hud.rs`), game natives (`world.rs`, ported from SixM), the log (`debug.rs`), and running as a ViceHook plugin (`vicehook.rs`). |
 | `crates/coop-bot` | A fake second player for testing alone (see Testing alone). |
 | `tools/merge_logs.py` | Merges the two players' logs into one timeline. |
 | `vendor/larp-mod-api` | Larp's mod API, copied unchanged from SixM. `TESTED.md` lists the natives known to work. |

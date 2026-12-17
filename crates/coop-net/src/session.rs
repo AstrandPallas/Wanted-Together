@@ -19,7 +19,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use crate::{Ask, Gift, MAX_PACKET, Msg, PROTOCOL, PlayerState, Role, Signal, WorldState, clean_code, clean_name, clean_note, clean_version, decode, encode, newer, wall_ms};
+use crate::{Ask, Gift, MAX_PACKET, Msg, PROTOCOL, PlayerState, Role, Signal, Test, WorldState, clean_code, clean_name, clean_note, clean_version, decode, encode, newer, wall_ms};
 
 /// Who this end is.
 #[derive(Clone, Debug, PartialEq)]
@@ -107,6 +107,8 @@ pub enum Event {
     Signal(Signal),
     /// The other player gave this one something.
     Gift(Gift),
+    /// A field test message from the other player.
+    Test(Test),
     /// The session ended without ever connecting, or was refused.
     Failed(String),
 }
@@ -531,6 +533,11 @@ impl Session {
         gift.is_sane() && self.send_once(&Msg::Give { id: self.next_id(), gift })
     }
 
+    /// Sends a field test message.
+    pub fn send_test(&self, test: Test) -> bool {
+        test.is_sane() && self.send_once(&Msg::Test { id: self.next_id(), test })
+    }
+
     /// From now on this player is `role`; the other side hears it with the
     /// next state.
     pub fn set_role(&self, role: Option<Role>) {
@@ -662,6 +669,7 @@ fn kind(msg: &Msg) -> &'static str {
         Msg::Answer { .. } => "answer",
         Msg::Signal { .. } => "signal",
         Msg::Give { .. } => "give",
+        Msg::Test { .. } => "test",
         Msg::Punch => "punch",
         Msg::Bye => "bye",
     }
@@ -1004,7 +1012,7 @@ impl Link {
             }
             Msg::Pong { id, wall } => take_pong(&mut s, id, wall),
             Msg::Mark { id, note } => take_mark(&mut s, id, note),
-            once @ (Msg::Hit { .. } | Msg::Revive { .. } | Msg::Payout { .. } | Msg::Ask { .. } | Msg::Answer { .. } | Msg::Signal { .. } | Msg::Give { .. }) => take_once(&mut s, once),
+            once @ (Msg::Hit { .. } | Msg::Revive { .. } | Msg::Payout { .. } | Msg::Ask { .. } | Msg::Answer { .. } | Msg::Signal { .. } | Msg::Give { .. } | Msg::Test { .. }) => take_once(&mut s, once),
             Msg::Punch => {}
             Msg::Bye => {
                 if let Some(p) = s.partner.take() {
@@ -1083,7 +1091,7 @@ impl Link {
                     }
                     Msg::Pong { id, wall } => take_pong(&mut s, id, wall),
                     Msg::Mark { id, note } => take_mark(&mut s, id, note),
-                    once @ (Msg::Hit { .. } | Msg::Revive { .. } | Msg::Payout { .. } | Msg::Ask { .. } | Msg::Answer { .. } | Msg::Signal { .. } | Msg::Give { .. }) => take_once(&mut s, once),
+                    once @ (Msg::Hit { .. } | Msg::Revive { .. } | Msg::Payout { .. } | Msg::Ask { .. } | Msg::Answer { .. } | Msg::Signal { .. } | Msg::Give { .. } | Msg::Test { .. }) => take_once(&mut s, once),
                     Msg::Hello { .. } => s.trace("ignored a hello from the host".into()),
                     Msg::Welcome { .. } | Msg::Reject { .. } | Msg::Bye | Msg::Punch => {}
                 }
@@ -1155,6 +1163,7 @@ fn take_once(s: &mut Shared, msg: Msg) {
         Msg::Answer { id, to, yes } => (4, id, Event::Answered { to, yes }),
         Msg::Signal { id, signal } if signal.is_sane() => (5, id, Event::Signal(signal)),
         Msg::Give { id, gift } if gift.is_sane() => (6, id, Event::Gift(gift)),
+        Msg::Test { id, test } if test.is_sane() => (7, id, Event::Test(test)),
         other => {
             s.trace(format!("dropped an impossible {}: {other:?}", kind(&other)));
             return;

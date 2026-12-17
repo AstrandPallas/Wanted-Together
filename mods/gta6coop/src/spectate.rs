@@ -163,6 +163,11 @@ pub struct Spectate {
 }
 
 impl Spectate {
+    /// The spectator camera is on now.
+    pub fn watching(&self) -> bool {
+        self.cam.is_some()
+    }
+
     /// Turns spectating off for the rest of the game, and the camera with it.
     fn fail(&mut self, m: &Mod, why: String) {
         dlog!(Warn, "spectate", "spectating is off for this game: {why}");

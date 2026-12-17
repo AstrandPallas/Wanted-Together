@@ -22,7 +22,7 @@ use std::path::PathBuf;
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
-use coop_net::{Ask, DEFAULT_PORT, Drive, Event, Gift, LINES, Me, PROTOCOL, PlayerState, Role, Rules, Session, Signal, Status, Timing, Vehicle, WorldState, activity, clean_code, clean_name, clean_note, flags, wall_ms};
+use coop_net::{Ask, DEFAULT_PORT, Drive, Event, Gift, LINES, Me, PROTOCOL, PlayerState, Role, Rules, Session, Signal, Status, Test, Timing, Vehicle, WorldState, activity, clean_code, clean_name, clean_note, flags, wall_ms};
 
 /// Story protagonist model hashes, as the mod has them (`world.rs`).
 const JASON: u64 = 0xfbf1_dae4_1545_b75d;
@@ -690,6 +690,13 @@ impl Bot {
                 }
                 Event::Signal(signal) => self.signalled(signal),
                 Event::Gift(gift) => self.gifted(gift),
+                // The field test needs a second real game: the bot can't
+                // teleport, drive or press keys, so it says no at once.
+                Event::Test(Test::Start { .. }) => {
+                    self.log.say("test", "the field test needs a second copy of the game: the bot can't run it (use `tour` instead)");
+                    s.send_test(Test::Stop { why: "the bot can't run the field test: it needs a second real game".into() });
+                }
+                Event::Test(t) => self.log.debug("test", &format!("{t:?}")),
                 Event::Hit { amount, weapon } => {
                     if self.down || self.dead {
                         self.log.say("team", &format!("you hit the bot for {amount} (weapon {weapon:08x}), but it is already down"));

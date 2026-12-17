@@ -21,6 +21,8 @@ pub use session::{Drive, Event, Me, NetStats, PartnerView, Session, Status, Timi
 pub const MAX_VERSION: usize = 48;
 /// The most health, armour or ammo one gift may carry.
 pub const MAX_GIFT: i32 = 10_000;
+/// The longest text in a [`Test`] message, in bytes.
+pub const MAX_TEST_TEXT: usize = 120;
 
 /// Bumped whenever a message changes shape. Host and guest must match.
 pub const PROTOCOL: u32 = 4;
@@ -146,6 +148,35 @@ pub enum Gift {
     Armour { amount: i32 },
     Ammo { weapon: u32, amount: i32 },
     Weapon { weapon: u32, ammo: i32 },
+}
+
+/// The two-player field test ([`Msg::Test`]). The host runs it: it says
+/// when each step starts, both games do their part of it, and each sends
+/// the other what it saw, so both show the whole report.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "k", rename_all = "snake_case")]
+pub enum Test {
+    /// The host starts the test, which has `steps` steps.
+    Start { steps: u16 },
+    /// Both games do step `n` now.
+    Step { n: u16 },
+    /// One check of step `n` on the sender's side: `outcome` 0 passed,
+    /// 1 failed, 2 skipped.
+    Result { n: u16, check: String, outcome: u8, note: String },
+    /// The test is over: stopped, or done (`why`).
+    Stop { why: String },
+}
+
+impl Test {
+    pub fn is_sane(&self) -> bool {
+        let ok = |t: &str| t.len() <= MAX_TEST_TEXT;
+        match self {
+            Test::Start { steps } => (1..=200).contains(steps),
+            Test::Step { n } => *n < 200,
+            Test::Result { n, check, outcome, note } => *n < 200 && *outcome <= 2 && ok(check) && ok(note),
+            Test::Stop { why } => ok(why),
+        }
+    }
 }
 
 impl Ask {
@@ -369,6 +400,8 @@ pub enum Msg {
     Signal { id: u32, signal: Signal },
     /// The sender gives the receiver something.
     Give { id: u32, gift: Gift },
+    /// The field test (see [`Test`]).
+    Test { id: u32, test: Test },
     /// Hole punching: sent to the other side's address before the link is
     /// up, so each router lets the other's packets in. Ignored on arrival.
     Punch,
@@ -470,6 +503,8 @@ mod tests {
             Msg::Signal { id: 11, signal: Signal::Line { line: 2 } },
             Msg::Give { id: 12, gift: Gift::Health { amount: 50 } },
             Msg::Give { id: 13, gift: Gift::Weapon { weapon: 0x362c_337e, ammo: 60 } },
+            Msg::Test { id: 14, test: Test::Start { steps: 16 } },
+            Msg::Test { id: 15, test: Test::Result { n: 3, check: "stand-in moved".into(), outcome: 1, note: "2.1 m of 10".into() } },
             Msg::Punch,
             Msg::Bye,
         ] {

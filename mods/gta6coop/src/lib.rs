@@ -18,6 +18,7 @@ mod debug;
 mod feature;
 mod hud;
 mod partner;
+mod fieldtest;
 mod selftest;
 mod share;
 mod signals;
@@ -247,6 +248,9 @@ struct Settings {
     spectate: bool,
     /// After a cutscene or mission start, offer to jump to the host.
     catch_up: bool,
+    /// The car and police car models the field test spawns (0: none saved).
+    test_car: u64,
+    test_police: u64,
 }
 
 /// A setting that can be changed in the game (Settings menu, `mod coop set`).
@@ -440,6 +444,8 @@ impl Settings {
             ping_key: s.get("ping_key").and_then(key_by_name).unwrap_or(vk::key('j')),
             spectate: s.get_parsed("spectate").unwrap_or(true),
             catch_up: s.get_parsed("catch_up").unwrap_or(true),
+            test_car: s.get("test_car").and_then(|v| u64::from_str_radix(v.trim_start_matches("0x"), 16).ok()).unwrap_or(0),
+            test_police: s.get("test_police").and_then(|v| u64::from_str_radix(v.trim_start_matches("0x"), 16).ok()).unwrap_or(0),
         }
     }
 
@@ -478,6 +484,8 @@ impl Settings {
         s.set("ping_key", key_name(self.ping_key));
         s.set("spectate", self.spectate);
         s.set("catch_up", self.catch_up);
+        s.set("test_car", format!("{:016x}", self.test_car));
+        s.set("test_police", format!("{:016x}", self.test_police));
         if let Err(e) = s.save() {
             dlog!(Warn, "mod", "settings not saved: {e}");
         }
@@ -648,6 +656,9 @@ struct Coop {
     counts_at_start: [u64; 5],
     /// When the link dropped with the stand-in kept waiting (see `HOLD_FOR`).
     held_since: Option<Instant>,
+    field: fieldtest::FieldTest,
+    /// The field test pressed the interact key: counts next frame.
+    press_interact: bool,
 }
 
 static COOP: Mutex<Option<Coop>> = Mutex::new(None);
@@ -675,6 +686,11 @@ enum Action {
     Hud(bool),
     ResetMe,
     SelfTest,
+    /// The two-player field test (see `fieldtest.rs`).
+    FieldTest,
+    FieldTestStop,
+    /// Saves the model of the car you sit in for the field test (police: true for the police car).
+    FieldTestLearn { police: bool },
     GoToPartner,
     /// Words for one of the features (see `feature.rs`).
     Feature(Vec<String>),
@@ -725,6 +741,8 @@ fn main(m: Mod) {
         partner_name: String::new(),
         counts_at_start: [0; 5],
         held_since: None,
+        field: fieldtest::FieldTest::default(),
+        press_interact: false,
     };
     header(&m, &c);
     let menu_key = c.settings.menu_key;
@@ -790,9 +808,9 @@ fn version() -> String {
 
 /// The first words of the built-in commands; any other first word goes to
 /// the features.
-const BUILT_IN: &[&str] = &["punch", "set", "status", "host", "join", "leave", "role", "name", "code", "sync", "rule", "hud", "reset", "unstick", "selftest", "self-test", "test", "tp", "mark", "dump", "log"];
+const BUILT_IN: &[&str] = &["fieldtest", "field-test", "punch", "set", "status", "host", "join", "leave", "role", "name", "code", "sync", "rule", "hud", "reset", "unstick", "selftest", "self-test", "test", "tp", "mark", "dump", "log"];
 
-const USAGE: &str = "mod coop [status | set <setting> <value> | punch host <friend ip> | punch join <host ip> | bring | accept | decline | catchup | ping | say <n> | give health|ammo|weapon | wheel | switch | spectate on|off | host [port] [code] | join <address[:port]> [code] | leave | role jason|lucia|auto | name <name> | code <code>|none | sync on|off | rule ff|wanted|revive|money on|off | hud on|off | reset | selftest | tp | mark [note] | dump | log [level <error|warn|info|debug|trace> | tail [lines] | new]]";
+const USAGE: &str = "mod coop [status | set <setting> <value> | punch host <friend ip> | punch join <host ip> | bring | accept | decline | catchup | ping | say <n> | give health|ammo|weapon | wheel | switch | spectate on|off | host [port] [code] | join <address[:port]> [code] | leave | role jason|lucia|auto | name <name> | code <code>|none | sync on|off | rule ff|wanted|revive|money on|off | hud on|off | reset | selftest | fieldtest [stop | learn car|police] | tp | mark [note] | dump | log [level <error|warn|info|debug|trace> | tail [lines] | new]]";
 
 fn parse_command(args: &str) -> Result<Action, String> {
     let words: Vec<&str> = args.split_whitespace().collect();
@@ -820,6 +838,11 @@ fn parse_command(args: &str) -> Result<Action, String> {
         ["hud", on @ ("on" | "off")] => Action::Hud(*on == "on"),
         ["reset" | "unstick"] => Action::ResetMe,
         ["selftest" | "self-test" | "test"] => Action::SelfTest,
+        ["fieldtest" | "field-test"] => Action::FieldTest,
+        ["fieldtest" | "field-test", "stop"] => Action::FieldTestStop,
+        ["fieldtest" | "field-test", "learn", "car"] => Action::FieldTestLearn { police: false },
+        ["fieldtest" | "field-test", "learn", "police"] => Action::FieldTestLearn { police: true },
+        ["fieldtest" | "field-test", ..] => return Err("fieldtest | fieldtest stop | fieldtest learn car|police".into()),
         ["tp"] => Action::GoToPartner,
         ["mark", rest @ ..] => Action::Mark(rest.join(" ")),
         ["dump"] => Action::Dump,
@@ -1012,6 +1035,42 @@ fn run(m: &Mod, action: Action) -> Result<String, String> {
             c.selftest = Some(selftest::SelfTest::default());
             dlog!(Info, "selftest", "asked for");
             Ok("self-test running: results top right in a few seconds".into())
+        }
+        Action::FieldTest => {
+            let session = c.session.as_ref().ok_or("start a session first: the field test needs your partner")?;
+            let view = session.view();
+            if !view.hosting {
+                return Err("the host starts the field test".into());
+            }
+            if view.status != Status::Connected || view.partner.as_ref().and_then(|p| p.state.as_ref()).is_none() {
+                return Err("your partner isn't connected yet".into());
+            }
+            let me = game::player_ped(m).ok_or("you are not in the world yet")?;
+            if world::vehicle_of(m, me).is_some() || c.team.downed() {
+                return Err("get out of the car and up on your feet first".into());
+            }
+            c.hud.clear(m);
+            c.field.start(m, session, me, c.settings.test_car, c.settings.test_police)
+        }
+        Action::FieldTestStop => {
+            if !c.field.running() {
+                return Err("the field test isn't running".into());
+            }
+            c.field.stop(m, c.session.as_ref(), "stopped by you");
+            Ok("field test stopped".into())
+        }
+        Action::FieldTestLearn { police } => {
+            let me = game::player_ped(m).ok_or("you are not in the world yet")?;
+            let car = world::vehicle_of(m, me).ok_or(if police { "sit in a police car first" } else { "sit in a car first" })?;
+            let model = world::model_of(m, car).filter(|m| *m != 0).ok_or("this car's model can't be read")?;
+            if police {
+                c.settings.test_police = model;
+            } else {
+                c.settings.test_car = model;
+            }
+            c.settings.save(m);
+            dlog!(Info, "fieldtest", "saved {} model {model:016x}", if police { "police car" } else { "car" });
+            Ok(format!("saved: the field test spawns this {} ({model:016x})", if police { "police car" } else { "car" }))
         }
         Action::GoToPartner => {
             let r = go_to_partner(m, c);
@@ -1220,6 +1279,10 @@ fn dump(m: &Mod, c: &Coop) -> String {
     out.push(format!("stand-in totals: {:?}", c.partner.counts));
     for f in c.features.all_ref() {
         out.push(format!("{}: {}", f.name(), f.describe()));
+    }
+    let field = c.field.describe();
+    if !field.is_empty() {
+        out.push(field);
     }
     out.push(format!("team: down {}, rules in play {:?}; totals {:?}", c.team.downed(), c.rules_seen.map(describe_rules), c.team.counts));
     out.push(format!("this game's clock {:?}, weather {:?}", world::clock(m), world::weather(m)));
@@ -1452,6 +1515,7 @@ fn frame(m: &Mod, c: &mut Coop) {
                 dlog!(Info, "dump", "at mark #{id} by {name}:\n{d}");
                 debug::flush();
             }
+            e @ Event::Test(_) => for_features.push(e),
             e @ (Event::Asked { .. } | Event::Answered { .. } | Event::Signal(_) | Event::Gift(_)) => {
                 dlog!(Debug, "net", "for the features: {e:?}");
                 for_features.push(e);
@@ -1472,6 +1536,7 @@ fn frame(m: &Mod, c: &mut Coop) {
         return;
     }
     if view.status != Status::Connected {
+        c.field.abandon(m);
         if let Some(since) = c.held_since
             && since.elapsed() >= HOLD_FOR
         {
@@ -1561,7 +1626,7 @@ fn frame(m: &Mod, c: &mut Coop) {
         stand_in: c.partner.ped(),
         their_car: c.partner.car(),
         rules,
-        interact: m.key_pressed(c.settings.interact_key),
+        interact: m.key_pressed(c.settings.interact_key) || std::mem::take(&mut c.press_interact),
         key: &key,
     };
     let mut prompt = c.team.step(m, session, &ctx);
@@ -1583,7 +1648,7 @@ fn frame(m: &Mod, c: &mut Coop) {
             settings: &c.settings,
         };
         for feature in c.features.all() {
-            for e in &for_features {
+            for e in for_features.iter().filter(|e| !matches!(e, Event::Test(_))) {
                 feature.on_event(m, &f, e);
             }
             // The most urgent line shows: the team's first, then each feature's.
@@ -1594,8 +1659,43 @@ fn frame(m: &Mod, c: &mut Coop) {
             }
         }
     }
-    // The self-test's results have the corner panel while they show.
-    if c.selftest.is_none() {
+    // The field test: its messages, the events its steps wait for, its frame.
+    for e in &for_features {
+        c.field.on_event(m, session, e);
+    }
+    let field_reqs = {
+        let look = fieldtest::Look {
+            me,
+            them,
+            them_age: partner.and_then(|p| p.state_age),
+            stand_in: c.partner.ped(),
+            their_car: c.partner.car(),
+            downed: c.team.downed(),
+            spectating: c.features.spectate.watching(),
+            spectate_on: c.settings.spectate,
+            revive_on: rules.revive,
+        };
+        c.field.step(m, session, &look)
+    };
+    for req in field_reqs {
+        match req {
+            fieldtest::Request::Press => c.press_interact = true,
+            fieldtest::Request::ResetPlayer => {
+                if let Some(p) = me {
+                    c.features.spectate.reset(m, Some(p));
+                    let text = c.team.reset_player(m, p);
+                    dlog!(Info, "fieldtest", "reset: {text}");
+                }
+            }
+            fieldtest::Request::Command(words) => {
+                let w: Vec<&str> = words.iter().map(String::as_str).collect();
+                let r = c.features.all().into_iter().find_map(|f| f.command(&w)).unwrap_or_else(|| Err("no feature knows it".into()));
+                dlog!(Info, "fieldtest", "ran `{}`: {r:?}", words.join(" "));
+            }
+        }
+    }
+    // The self-test's and the field test's panels have the corner while they show.
+    if c.selftest.is_none() && !c.field.showing() {
         let info = partner.map(|_| hud::Info { name: &partner_name, them, me: c.me_state.as_ref(), stand_in: c.partner.ped(), prompt });
         c.hud.step(m, c.settings.hud, info);
     }
@@ -1797,6 +1897,25 @@ fn build_menu(ui: &mut larp_mod_api::menu::Ui, c: &mut Coop, actions: &mut Vec<A
     if ui.button("Run the native self-test") {
         actions.push(Action::SelfTest);
     }
+    ui.submenu("Field test (with your partner)", |ui| {
+        ui.info("What", "2 min, automatic: teleports, spawns cars");
+        if c.field.running() {
+            if ui.button("Stop the field test") {
+                actions.push(Action::FieldTestStop);
+            }
+        } else if ui.button("Run the field test (host)") {
+            actions.push(Action::FieldTest);
+        }
+        let saved = |m: u64| if m == 0 { "none: the nearest car".to_owned() } else { format!("{m:016x}") };
+        ui.info("Test car", saved(c.settings.test_car));
+        ui.info("Police car", if c.settings.test_police == 0 { "none: step skipped".to_owned() } else { format!("{:016x}", c.settings.test_police) });
+        if ui.button("Save the car I'm in as the test car") {
+            actions.push(Action::FieldTestLearn { police: false });
+        }
+        if ui.button("Save the car I'm in as the police car") {
+            actions.push(Action::FieldTestLearn { police: true });
+        }
+    });
     ui.separator();
     if ui.button_with("Mark a bug moment", key_name(c.settings.mark_key)) {
         actions.push(Action::Mark(String::new()));
@@ -1849,6 +1968,10 @@ mod tests {
         assert_eq!(parse_command("hud off"), Ok(Action::Hud(false)));
         assert_eq!(parse_command("reset"), Ok(Action::ResetMe));
         assert_eq!(parse_command("selftest"), Ok(Action::SelfTest));
+        assert_eq!(parse_command("fieldtest"), Ok(Action::FieldTest));
+        assert_eq!(parse_command("fieldtest stop"), Ok(Action::FieldTestStop));
+        assert_eq!(parse_command("fieldtest learn police"), Ok(Action::FieldTestLearn { police: true }));
+        assert!(parse_command("fieldtest nonsense").is_err());
         assert_eq!(parse_command("dance now"), Ok(Action::Feature(vec!["dance".into(), "now".into()])));
         assert!(parse_command("role").is_err(), "a built-in word stays built in");
         assert_eq!(parse_command("punch host 1.2.3.4"), Ok(Action::HostPunch { friend: "1.2.3.4".into() }));
