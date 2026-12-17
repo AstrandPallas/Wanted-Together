@@ -1,0 +1,109 @@
+//! The co-op features that sit beside the stand-in and the team rules, each
+//! in its own module, all driven the same way from `lib.rs`:
+//!
+//! - [`Feature::step`] every frame while connected, with a [`Frame`] of
+//!   what the mod knows; it may give back a line for the HUD.
+//! - [`Feature::on_event`] for each link event (asks, answers, signals,
+//!   gifts, joins and leaves) as it arrives.
+//! - [`Feature::menu`] draws its part of the F1 menu; [`Feature::command`]
+//!   takes its `mod coop ...` words. Both only *queue* what to do: the
+//!   work happens in the next `step`, where the session and the player are
+//!   at hand.
+//! - [`Feature::idle`] every frame while not connected, and
+//!   [`Feature::reset`] when the session ends or the partner leaves: undo
+//!   anything left in the world (cameras, blips, frozen players).
+//!
+//! A feature calls natives itself (`m.call`), and lists them in
+//! [`Feature::natives`] so they are checked against the game at load.
+
+use coop_net::{Event, PartnerView, PlayerState, Rules, Session};
+use larp_mod_api::menu::Ui;
+use larp_mod_api::{Guid, Mod};
+
+use crate::Settings;
+
+/// What a feature sees each frame while connected.
+pub struct Frame<'a> {
+    /// This player's ped, once in the world.
+    pub me: Option<Guid>,
+    /// This player's latest sample (up to 50 ms old).
+    pub me_state: Option<&'a PlayerState>,
+    pub session: &'a Session,
+    pub partner: &'a PartnerView,
+    /// The partner's latest state, once heard.
+    pub them: Option<&'a PlayerState>,
+    pub hosting: bool,
+    /// This player is watching a cutscene or the screen is faded.
+    pub local_scene: bool,
+    /// The partner's stand-in, and the copy of their car, when there are.
+    pub stand_in: Option<Guid>,
+    pub their_car: Option<Guid>,
+    /// This player is down (see `team.rs`).
+    pub downed: bool,
+    /// The rules in play (the host's).
+    #[allow(dead_code)]
+    pub rules: Rules,
+    /// The interact key went down this frame (also revive and ride: take it
+    /// only for a prompt you are showing).
+    pub interact: bool,
+    pub settings: &'a Settings,
+}
+
+pub trait Feature {
+    /// A short name, for the log and dumps.
+    fn name(&self) -> &'static str;
+
+    /// Each frame while connected. A line for the HUD, and whether it is
+    /// urgent (drawn in red), when there is something to say.
+    fn step(&mut self, _m: &Mod, _f: &Frame) -> Option<(String, bool)> {
+        None
+    }
+
+    /// Each frame while not connected.
+    fn idle(&mut self, _m: &Mod, _me: Option<Guid>) {}
+
+    /// A link event, as it arrives (connected).
+    fn on_event(&mut self, _m: &Mod, _f: &Frame, _e: &Event) {}
+
+    /// Its part of the F1 menu. `connected`: with a partner now.
+    fn menu(&mut self, _ui: &mut Ui, _connected: bool) {}
+
+    /// `mod coop <words>`: `Some` when the words are this feature's.
+    fn command(&mut self, _words: &[&str]) -> Option<Result<String, String>> {
+        None
+    }
+
+    /// The session ended or the partner left: undo anything in the world.
+    fn reset(&mut self, _m: &Mod, _me: Option<Guid>) {}
+
+    /// Natives it calls, checked against the game at load.
+    fn natives(&self) -> &'static [(&'static str, u64)] {
+        &[]
+    }
+
+    /// What it has done, for dumps and the end-of-session summary.
+    fn describe(&self) -> String {
+        String::new()
+    }
+}
+
+/// Every feature, in the order they step and show in the menu.
+#[derive(Default)]
+pub struct Features {
+    pub together: crate::together::Together,
+    pub spectate: crate::spectate::Spectate,
+    pub story: crate::story::Story,
+    pub signals: crate::signals::Signals,
+    pub share: crate::share::Share,
+    pub wheel: crate::wheel::Wheel,
+}
+
+impl Features {
+    pub fn all(&mut self) -> [&mut dyn Feature; 6] {
+        [&mut self.together, &mut self.spectate, &mut self.story, &mut self.signals, &mut self.share, &mut self.wheel]
+    }
+
+    pub fn all_ref(&self) -> [&dyn Feature; 6] {
+        [&self.together, &self.spectate, &self.story, &self.signals, &self.share, &self.wheel]
+    }
+}

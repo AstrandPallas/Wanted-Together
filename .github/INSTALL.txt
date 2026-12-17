@@ -1,0 +1,22 @@
+gta6coop: story co-op for Larp and VODKA
+========================================
+
+What is in this zip
+- gta6coop.asi   the mod
+- gta6coop.pdb   line tables, so a crash in the log names the file and line
+- coop-bot.exe   a fake second player, for trying the mod alone
+- README.md      the full guide: hosting, joining, keys, settings
+- LICENSE        GPL-3.0-or-later
+
+Install (both players)
+1. Close the game.
+2. Install ViceHook if you don't have it yet (see README.md, "Install on VODKA").
+3. Copy gta6coop.asi (and gta6coop.pdb beside it) into VODKA's "mods" folder.
+4. Start the game. One player hosts, the other joins by address.
+   Over the internet the host forwards the UDP port (see README.md).
+
+Try it alone
+Run coop-bot.exe on the same PC while the game runs: it joins (or hosts)
+and plays the other character. Run "coop-bot.exe --help" for its options.
+
+Both players must run the same build: the log names it at start-up.

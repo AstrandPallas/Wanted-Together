@@ -17,8 +17,13 @@ use serde::{Deserialize, Serialize};
 
 pub use session::{Drive, Event, Me, NetStats, PartnerView, Session, Status, Timing, View};
 
+/// Longest version string kept, in characters.
+pub const MAX_VERSION: usize = 48;
+/// The most health, armour or ammo one gift may carry.
+pub const MAX_GIFT: i32 = 10_000;
+
 /// Bumped whenever a message changes shape. Host and guest must match.
-pub const PROTOCOL: u32 = 3;
+pub const PROTOCOL: u32 = 4;
 /// The UDP port a host listens on unless told otherwise.
 pub const DEFAULT_PORT: u16 = 30140;
 /// The largest packet sent or read. Well under a typical path MTU.
@@ -80,6 +85,95 @@ pub mod flags {
     pub const RELOADING: u16 = 1 << 10;
     /// Down and waiting for the other player to help them up.
     pub const DOWNED: u16 = 1 << 11;
+    /// Watching the partner through a spectator camera (down or dead).
+    pub const SPECTATING: u16 = 1 << 12;
+}
+
+/// What the story has a player doing ([`PlayerState::activity`]).
+pub mod activity {
+    /// Free roam.
+    pub const FREE: u8 = 0;
+    /// In a story mission.
+    pub const MISSION: u8 = 1;
+    /// Watching a cutscene.
+    pub const CUTSCENE: u8 = 2;
+    /// The pause menu or map is open.
+    pub const PAUSED: u8 = 3;
+    /// A loading screen or fade.
+    pub const LOADING: u8 = 4;
+    /// The highest value; anything above is read as [`FREE`].
+    pub const MAX: u8 = 4;
+
+    pub fn name(a: u8) -> &'static str {
+        match a {
+            MISSION => "in a mission",
+            CUTSCENE => "in a cutscene",
+            PAUSED => "paused",
+            LOADING => "loading",
+            _ => "free roaming",
+        }
+    }
+}
+
+/// Quick lines a player can send ([`Signal::Line`]), by index.
+pub const LINES: &[&str] = &["Wait for me", "Follow me", "Need help!", "Go, go, go", "On my way", "Got it", "Look here", "Get in"];
+
+/// Something one player asks the other, who must agree ([`Msg::Ask`]).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "k", rename_all = "snake_case")]
+pub enum Ask {
+    /// "Come to me": the receiver is moved to `pos` if they say yes.
+    BringYou { pos: [f32; 3] },
+    /// The sender, riding in the receiver's car, asks to drive it.
+    TakeWheel,
+}
+
+/// A ping on the map or a quick line ([`Msg::Signal`]).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "k", rename_all = "snake_case")]
+pub enum Signal {
+    /// "Look here": a point in the world.
+    Spot { pos: [f32; 3] },
+    /// One of [`LINES`].
+    Line { line: u8 },
+}
+
+/// Something one player gives the other ([`Msg::Give`]).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "k", rename_all = "snake_case")]
+pub enum Gift {
+    Health { amount: i32 },
+    Armour { amount: i32 },
+    Ammo { weapon: u32, amount: i32 },
+    Weapon { weapon: u32, ammo: i32 },
+}
+
+impl Ask {
+    pub fn is_sane(&self) -> bool {
+        match self {
+            Ask::BringYou { pos } => pos.iter().all(|c| c.is_finite() && c.abs() < 100_000.0),
+            Ask::TakeWheel => true,
+        }
+    }
+}
+
+impl Signal {
+    pub fn is_sane(&self) -> bool {
+        match self {
+            Signal::Spot { pos } => pos.iter().all(|c| c.is_finite() && c.abs() < 100_000.0),
+            Signal::Line { line } => usize::from(*line) < LINES.len(),
+        }
+    }
+}
+
+impl Gift {
+    pub fn is_sane(&self) -> bool {
+        let ok = |a: i32| (1..=MAX_GIFT).contains(&a);
+        match *self {
+            Gift::Health { amount } | Gift::Armour { amount } | Gift::Ammo { amount, .. } => ok(amount),
+            Gift::Weapon { ammo, .. } => (0..=MAX_GIFT).contains(&ammo),
+        }
+    }
 }
 
 /// The car (or boat, or aircraft) a player is in.
@@ -146,6 +240,12 @@ pub struct PlayerState {
     /// Where their map's waypoint is, if they set one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub waypoint: Option<[f32; 3]>,
+    /// What the story has them doing: an [`activity`] value.
+    #[serde(default)]
+    pub activity: u8,
+    /// Armour, 0 unread.
+    #[serde(default)]
+    pub armour: i32,
 }
 
 impl PlayerState {
@@ -220,10 +320,24 @@ impl WorldState {
 #[serde(tag = "t", rename_all = "snake_case")]
 pub enum Msg {
     /// Guest to host, repeated until answered.
-    Hello { protocol: u32, name: String, role: Option<Role>, code: String },
+    Hello {
+        protocol: u32,
+        name: String,
+        role: Option<Role>,
+        code: String,
+        /// The sender's mod version and build, to name both when they differ.
+        #[serde(default)]
+        version: String,
+    },
     /// Host to guest: you are in. `session` names this session in both
     /// players' logs.
-    Welcome { name: String, role: Option<Role>, session: u64 },
+    Welcome {
+        name: String,
+        role: Option<Role>,
+        session: u64,
+        #[serde(default)]
+        version: String,
+    },
     /// Host to guest: you are not, and why.
     Reject { reason: String },
     /// Either way, about 20 a second. Carries the sender's role so a change
@@ -246,6 +360,18 @@ pub enum Msg {
     Revive { id: u32 },
     /// The sender made money and gives the receiver `amount` of it.
     Payout { id: u32, amount: i32 },
+    /// The sender asks the receiver something they must agree to; the
+    /// answer is an [`Msg::Answer`] naming `id`.
+    Ask { id: u32, ask: Ask },
+    /// The answer to the [`Msg::Ask`] numbered `to`.
+    Answer { id: u32, to: u32, yes: bool },
+    /// A ping on the map or a quick line.
+    Signal { id: u32, signal: Signal },
+    /// The sender gives the receiver something.
+    Give { id: u32, gift: Gift },
+    /// Hole punching: sent to the other side's address before the link is
+    /// up, so each router lets the other's packets in. Ignored on arrival.
+    Punch,
     /// Leaving on purpose.
     Bye,
 }
@@ -278,6 +404,11 @@ pub fn clean_code(raw: &str) -> String {
 /// This PC's clock, in milliseconds since 1970 (UTC).
 pub fn wall_ms() -> u64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64)
+}
+
+/// A version string fit to send and show.
+pub fn clean_version(raw: &str) -> String {
+    raw.trim().chars().filter(|c| !c.is_control()).take(MAX_VERSION).collect()
 }
 
 /// A bug-marker note fit to send: printable, at most [`MAX_NOTE`] characters.
@@ -317,10 +448,12 @@ mod tests {
             max_health: 200,
             wanted: 3,
             waypoint: Some([-1000.5, 2000.25, 30.0]),
+            activity: activity::MISSION,
+            armour: 50,
         };
         for msg in [
-            Msg::Hello { protocol: PROTOCOL, name: "A".into(), role: Some(Role::Jason), code: "x".into() },
-            Msg::Welcome { name: "B".into(), role: None, session: u64::MAX },
+            Msg::Hello { protocol: PROTOCOL, name: "A".into(), role: Some(Role::Jason), code: "x".into(), version: "0.2.0+1765000000".into() },
+            Msg::Welcome { name: "B".into(), role: None, session: u64::MAX, version: "0.2.0".into() },
             Msg::Reject { reason: "no".into() },
             Msg::State { seq: 7, role: Some(Role::Lucia), state },
             Msg::World { world: WorldState { hour: 23, minute: 59, second: 1, weather: Some((1, 2, 0.5)), rules: Rules { friendly_fire: true, ..Rules::default() } } },
@@ -330,6 +463,14 @@ mod tests {
             Msg::Hit { id: 4, amount: 25, weapon: 0x362c_337e },
             Msg::Revive { id: 5 },
             Msg::Payout { id: 6, amount: 1500 },
+            Msg::Ask { id: 7, ask: Ask::BringYou { pos: [1.0, 2.0, 3.0] } },
+            Msg::Ask { id: 8, ask: Ask::TakeWheel },
+            Msg::Answer { id: 9, to: 7, yes: true },
+            Msg::Signal { id: 10, signal: Signal::Spot { pos: [-1000.0, 2000.0, 30.5] } },
+            Msg::Signal { id: 11, signal: Signal::Line { line: 2 } },
+            Msg::Give { id: 12, gift: Gift::Health { amount: 50 } },
+            Msg::Give { id: 13, gift: Gift::Weapon { weapon: 0x362c_337e, ammo: 60 } },
+            Msg::Punch,
             Msg::Bye,
         ] {
             let bytes = encode(&msg);
@@ -396,7 +537,10 @@ mod tests {
     fn states_and_worlds_without_the_new_fields_still_read() {
         let old = br#"{"t":"state","seq":1,"role":"jason","state":{"pos":[1,2,3],"vel":[0,0,0],"heading":0,"model":5}}"#;
         let Some(Msg::State { state, .. }) = decode(old) else { panic!() };
-        assert_eq!((state.flags, state.aim, state.waypoint), (0, None, None));
+        assert_eq!((state.flags, state.aim, state.waypoint, state.activity), (0, None, None, activity::FREE));
+        let old_hello = br#"{"t":"hello","protocol":3,"name":"A","role":null,"code":""}"#;
+        let Some(Msg::Hello { version, .. }) = decode(old_hello) else { panic!() };
+        assert_eq!(version, "");
         let old_world = br#"{"t":"world","world":{"hour":1,"minute":2,"second":3}}"#;
         let Some(Msg::World { world }) = decode(old_world) else { panic!() };
         assert_eq!(world.rules, Rules::default());

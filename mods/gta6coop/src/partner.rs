@@ -13,6 +13,12 @@
 //! Cars: a copy of theirs follows theirs, with its doors, engine, body and
 //! siren. When they sit beside you in your own car, their stand-in sits in
 //! your car (no copy); when you sit in the copy of theirs, you ride along.
+//! Seats can change hands (see `wheel.rs`): when they take the wheel of the
+//! car you sit in, their stand-in drives it and it is moved after them like
+//! a copy; when you take the wheel of the copy of theirs, it becomes yours.
+//!
+//! When the link drops, the stand-in can be held where it is (frozen, not
+//! hurt, no orders) until they are back ([`Partner::hold`]).
 
 use std::time::{Duration, Instant};
 
@@ -71,6 +77,11 @@ const RIDE_KEEP_MAX_M: f32 = 45.0;
 const LOOKS_EVERY: Duration = Duration::from_secs(3);
 /// While they are down, the stand-in kneels again this often.
 const KNEEL_EVERY: Duration = Duration::from_millis(1400);
+/// Both games may put their own player at the wheel of the same car for
+/// this long (a driver swap under way: one player has moved over, the
+/// other's state has not caught up) before a copy of theirs is made after
+/// all.
+const CLAIM_GRACE: Duration = Duration::from_secs(6);
 
 /// What the on-foot stand-in should do this tick.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -179,7 +190,12 @@ fn worth_giving(last: Option<(Duration, Order)>, order: Order) -> bool {
 /// place lags a little behind, so `reach` (see [`ride_reach`]) grows with
 /// speed once they ride.
 pub fn rides_with_me(theirs: &Vehicle, mine: Option<(u64, Vector3)>, reach: f32) -> bool {
-    theirs.seat != -1 && mine.is_some_and(|(model, at)| model == theirs.model && world::flat_distance(at, v3(theirs.pos)) < reach)
+    theirs.seat != -1 && same_car(theirs, mine, reach)
+}
+
+/// Whether their car is `mine` (its model and place), whatever the seat.
+fn same_car(theirs: &Vehicle, mine: Option<(u64, Vector3)>, reach: f32) -> bool {
+    mine.is_some_and(|(model, at)| model == theirs.model && world::flat_distance(at, v3(theirs.pos)) < reach)
 }
 
 /// How far their reported place may be from the car they ride in, at
@@ -187,6 +203,43 @@ pub fn rides_with_me(theirs: &Vehicle, mine: Option<(u64, Vector3)>, reach: f32)
 /// on top, up to [`RIDE_KEEP_MAX_M`].
 pub fn ride_reach(riding: bool, speed: f32) -> f32 {
     if riding { (RIDE_MATCH_M + speed.max(0.0) * RIDE_LAG_S).min(RIDE_KEEP_MAX_M) } else { RIDE_MATCH_M }
+}
+
+/// How the car they report stands to a car of this player's (the one this
+/// player sits in, or just got out of with them still in it).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Shared {
+    /// They sit beside the driver: the stand-in sits in this player's car.
+    Ride,
+    /// They are at the wheel of it: the stand-in drives this player's car,
+    /// which is moved after their state like a copy.
+    Drive,
+    /// Both games have their own player at the wheel of it: a driver swap
+    /// on its way, one state behind the other.
+    BothAtWheel,
+    /// Another car: a copy of theirs.
+    No,
+}
+
+/// Whether their car (`theirs`) is the car of this player's described by
+/// `mine` (its model and place; `i_drive`: this player is at its wheel),
+/// and how they sit in it. `reach` as for [`rides_with_me`].
+pub fn shared_car(theirs: &Vehicle, mine: Option<(u64, Vector3)>, i_drive: bool, reach: f32) -> Shared {
+    if !same_car(theirs, mine, reach) {
+        Shared::No
+    } else if rides_with_me(theirs, mine, reach) {
+        Shared::Ride
+    } else if i_drive {
+        Shared::BothAtWheel
+    } else {
+        Shared::Drive
+    }
+}
+
+/// Whether this player, in `my_car` at `my_seat`, has taken the wheel of
+/// `copy`, the copy of their car: it is this player's car from now on.
+pub fn adopts_copy(copy: Option<Guid>, my_car: Option<Guid>, my_seat: Option<i8>) -> bool {
+    copy.is_some() && copy == my_car && my_seat == Some(-1)
 }
 
 /// The model to show for a player: theirs if this game has it, else the
@@ -248,6 +301,12 @@ pub struct Counts {
     pub hits_sent: u64,
     pub deaths: u64,
     pub rides: u64,
+    /// Times they took the wheel of this player's car.
+    pub drives_mine: u64,
+    /// Times this player took the wheel of the copy of theirs (kept it).
+    pub adopted: u64,
+    /// Times the stand-in was held through a dropped link.
+    pub holds: u64,
 }
 
 /// The copy's details as last put on it.
@@ -288,9 +347,18 @@ pub struct Partner {
     looks: Option<(Looks, Instant)>,
     /// They sit in this player's own car.
     riding_mine: bool,
-    /// The car (this player's) they ride in: still theirs to sit in once
-    /// this player gets out, so no copy is made on top of it.
+    /// They are at the wheel of this player's own car (it is moved after
+    /// their state).
+    driving_mine: bool,
+    /// The car (this player's) they ride in or drive: still theirs to sit
+    /// in once this player gets out, so no copy is made on top of it.
     ride_car: Option<Guid>,
+    /// Both games have their player at the wheel of the same car, since
+    /// then (see [`CLAIM_GRACE`]), and whether giving up on it was logged.
+    claimed: Option<(Instant, bool)>,
+    /// The link dropped: the stand-in and the copy wait, frozen, for them
+    /// to be back.
+    held: bool,
     pub counts: Counts,
 }
 
@@ -315,7 +383,10 @@ impl Default for Partner {
             hits: Vec::new(),
             looks: None,
             riding_mine: false,
+            driving_mine: false,
             ride_car: None,
+            claimed: None,
+            held: false,
             counts: Counts::default(),
         }
     }
@@ -336,6 +407,15 @@ impl Partner {
     #[allow(clippy::too_many_arguments)]
     pub fn step(&mut self, m: &Mod, me: Option<Guid>, state: Option<&PlayerState>, age: Option<Duration>, role: Option<Role>, local_scene: bool, rules: Rules) {
         let (Some(s), Some(age)) = (state, age) else { return };
+        if self.held {
+            if age > STALE {
+                // Still nothing new: everything waits where it is (`GONE`
+                // does not apply; lib removes the stand-in when it gives up).
+                self.adopt_while_held(m, me);
+                return;
+            }
+            self.resume(m, age);
+        }
         if age > GONE {
             if !matches!((&self.ped, &self.car), (Slot::Empty, Slot::Empty)) {
                 dlog!(Info, "partner", "nothing new from them for {:.1} s: removing the stand-in", age.as_secs_f32());
@@ -387,12 +467,120 @@ impl Partner {
             if me.and_then(|p| world::vehicle_of(m, p)) == Some(guid) {
                 dlog!(Info, "partner", "you sit in the copy of their car {guid}: it stays, yours now");
                 world::set_invincible(m, guid, false);
+                if self.held {
+                    world::freeze(m, guid, false);
+                }
             } else {
                 dlog!(Info, "partner", "deleting the car copy {guid}");
                 world::delete(m, guid, true);
             }
         }
+        if self.held {
+            dlog!(Info, "partner", "the stand-in held through the dropped link is gone now");
+        }
         *self = Partner { counts, no_clone: self.no_clone, ..Partner::default() };
+    }
+
+    /// Whether the stand-in is held through a dropped link (see [`hold`]).
+    ///
+    /// [`hold`]: Partner::hold
+    pub fn held(&self) -> bool {
+        self.held
+    }
+
+    /// The link dropped: the stand-in, and the copy of their car, stay where
+    /// they are, frozen and unhurt, with no orders, until a fresh state comes
+    /// ([`step`] then carries on) or [`remove`] is called.
+    ///
+    /// A stand-in in this player's own car stays seated (the car is not
+    /// frozen; if they were driving it, it is braked to a stop).
+    ///
+    /// [`step`]: Partner::step
+    /// [`remove`]: Partner::remove
+    pub fn hold(&mut self, m: &Mod) {
+        if self.held {
+            return;
+        }
+        self.held = true;
+        self.counts.holds += 1;
+        self.equipping = None;
+        self.airborne_until = None;
+        let in_mine = self.ride_car.filter(|_| self.riding_mine || self.driving_mine);
+        if let Slot::Have { guid: ped, .. } = self.ped {
+            world::set_invincible(m, ped, true);
+            let seated = world::vehicle_of(m, ped);
+            if seated.is_none() {
+                world::stop(m, ped);
+                world::freeze(m, ped, true);
+            }
+            if let (Some(car), true) = (in_mine, self.driving_mine) {
+                world::halt(m, car, 8.0, 5);
+            }
+            dlog!(
+                Info,
+                "partner",
+                "the link dropped: holding the stand-in {ped} where it is ({}), frozen and unhurt, until they are back",
+                match (seated, in_mine) {
+                    (Some(c), Some(mine)) if c == mine => "seated in your car, which is not frozen",
+                    (Some(_), _) => "seated in the copy of their car",
+                    _ => "on foot",
+                }
+            );
+        } else {
+            dlog!(Info, "partner", "the link dropped: there is no stand-in to hold (ped {})", self.ped.describe());
+        }
+        if let Slot::Have { guid: car, .. } = self.car {
+            world::set_velocity(m, car, Vector3::new(0.0, 0.0, 0.0));
+            world::freeze(m, car, true);
+            world::set_invincible(m, car, true);
+            dlog!(Info, "partner", "holding the copy of their car {car} too");
+        }
+        // Orders start afresh once they are back.
+        self.last_order = None;
+        self.last_seat_try = None;
+        self.claimed = None;
+    }
+
+    /// A fresh state after a hold: everything unfrozen, back to normal.
+    fn resume(&mut self, m: &Mod, age: Duration) {
+        self.held = false;
+        if let Slot::Have { guid: ped, .. } = self.ped {
+            world::freeze(m, ped, false);
+            world::set_invincible(m, ped, self.vulnerable.is_none());
+        }
+        if let Slot::Have { guid: car, .. } = self.car {
+            world::freeze(m, car, false);
+        }
+        self.looks = None;
+        dlog!(Info, "partner", "they are back (state {:.2} s old): the stand-in carries on", age.as_secs_f32());
+        m.log("partner: back after the dropped link");
+    }
+
+    /// Held, and this player took the wheel of the frozen copy of their car:
+    /// it is theirs (this player's) now, and unfrozen.
+    fn adopt_while_held(&mut self, m: &Mod, me: Option<Guid>) {
+        let Slot::Have { guid: car, .. } = self.car else { return };
+        let my_car = me.and_then(|p| world::vehicle_of(m, p));
+        let my_seat = me.zip(my_car).and_then(|(p, c)| world::seat_of(m, p, c));
+        if adopts_copy(Some(car), my_car, my_seat) {
+            world::freeze(m, car, false);
+            self.adopt(m, car);
+        }
+    }
+
+    /// This player sits at the wheel of the copy of their car: it is this
+    /// player's car from now on, never moved after them nor deleted as the
+    /// copy. If they sit in it, the "they ride in your car" path takes over.
+    fn adopt(&mut self, m: &Mod, car: Guid) {
+        dlog!(Info, "partner", "you drive the copy of their car {car} now: it is yours (no longer moved after their state, never deleted as the copy)");
+        m.log("partner: you drive the copy of their car now; it is yours");
+        world::set_invincible(m, car, false);
+        // Their stand-in was the only one allowed at the wheel.
+        world::set_exclusive_driver(m, car, Guid::NONE);
+        self.counts.adopted += 1;
+        self.car = Slot::Empty;
+        self.looks = None;
+        self.last_seat_try = None;
     }
 
     /// One line on the stand-in, for the once-a-second snapshot: what it is,
@@ -421,8 +609,13 @@ impl Partner {
             out.push_str(&format!(" weapon {:08x}", self.weapon_shown));
         }
         out.push_str(&format!("; car {}", self.car.describe()));
-        if self.riding_mine {
+        if self.driving_mine {
+            out.push_str(" (they drive yours)");
+        } else if self.riding_mine {
             out.push_str(" (they ride in yours)");
+        }
+        if let Some((since, _)) = self.claimed {
+            out.push_str(&format!(" (both at the wheel of yours for {:.1} s)", since.elapsed().as_secs_f32()));
         }
         if let Slot::Have { guid, .. } = self.car
             && let Some(at) = world::coords(m, guid)
@@ -440,6 +633,9 @@ impl Partner {
         }
         if self.vulnerable.is_some() {
             out.push_str("; can be hurt");
+        }
+        if self.held {
+            out.push_str("; held (the link dropped: frozen until they are back)");
         }
         out
     }
@@ -800,49 +996,72 @@ impl Partner {
     }
 
     /// In a vehicle: they ride in this player's car (the stand-in sits in
-    /// it), or a copy of their car with the stand-in in their seat, moved
-    /// after theirs.
+    /// it), drive it (the stand-in at its wheel, the car moved after
+    /// theirs), or a copy of their car with the stand-in in their seat,
+    /// moved after theirs.
     fn drive(&mut self, m: &Mod, me: Option<Guid>, ped: Guid, v: &Vehicle) {
         let at = v3(v.pos);
         let my_car = me.and_then(|p| world::vehicle_of(m, p));
-        // The car they may ride in: the one this player is in, or the one
-        // they just got out of with the partner still sitting in it.
+        let my_seat = me.zip(my_car).and_then(|(p, c)| world::seat_of(m, p, c));
+        // This player moved to the wheel of the copy of theirs: it is this
+        // player's car now (they, once their state says they sit beside,
+        // ride in it like in any car of this player's).
+        if let Some(copy) = self.car.guid().filter(|_| adopts_copy(self.car.guid(), my_car, my_seat)) {
+            self.adopt(m, copy);
+        }
+        // The car of this player's they may sit in: the one this player is
+        // in (not the copy of theirs: that one is theirs), or the one this
+        // player just got out of with the partner still in it.
+        let my_own = my_car.filter(|c| Some(*c) != self.car.guid());
         let left = self.ride_car.filter(|c| my_car.is_none() && world::exists(m, *c));
-        let ride = my_car.or(left);
+        let ride = my_own.or(left);
         let mine = ride.and_then(|c| Some((world::model_of(m, c)?, world::coords(m, c)?)));
         let speed = ride.and_then(|c| world::velocity(m, c)).map_or(0.0, |s| (s.x * s.x + s.y * s.y).sqrt());
-        if let Some(car) = ride.filter(|_| rides_with_me(v, mine, ride_reach(self.riding_mine, speed))) {
-            if !self.riding_mine {
-                self.riding_mine = true;
-                self.counts.rides += 1;
-                dlog!(Info, "partner", "they ride in your car (seat {}): the stand-in sits in it", v.seat);
-                m.log("partner: riding together");
-            }
-            self.ride_car = Some(car);
-            match self.car {
-                Slot::Have { guid, .. } => {
-                    dlog!(Info, "partner", "deleting the copy of their car {guid}: they are in yours");
-                    world::delete(m, ped_out(m, ped, guid), true);
-                    self.counts.deletes += 1;
-                    self.car = Slot::Empty;
-                    self.looks = None;
-                }
-                Slot::Asked { made, .. } => {
-                    // A copy asked for a moment ago: not wanted after all.
-                    if let Some(g) = made {
-                        dlog!(Info, "partner", "deleting the copy of their car {g} that was on its way: they are in yours");
-                        world::delete(m, g, true);
-                        self.counts.deletes += 1;
-                    }
-                    self.car = Slot::Empty;
-                }
-                _ => {}
-            }
-            self.seat(m, ped, car, v.seat);
-            return;
+        let i_drive = my_own.is_some() && my_seat == Some(-1);
+        let shared = ride.map_or(Shared::No, |_| shared_car(v, mine, i_drive, ride_reach(self.riding_mine || self.driving_mine, speed)));
+        if shared != Shared::BothAtWheel
+            && let Some((since, _)) = self.claimed.take()
+        {
+            dlog!(Info, "partner", "only one of you at the wheel again after {:.1} s ({shared:?})", since.elapsed().as_secs_f32());
         }
-        if self.riding_mine {
+        if let Some(car) = ride {
+            match shared {
+                Shared::Ride | Shared::Drive => {
+                    self.share(m, ped, car, shared == Shared::Drive, v.seat);
+                    if self.seat(m, ped, car, v.seat) && shared == Shared::Drive {
+                        self.car_looks(m, car, v);
+                    }
+                    if shared == Shared::Drive {
+                        self.follow(m, car, v);
+                    }
+                    return;
+                }
+                Shared::BothAtWheel => {
+                    let (since, warned) = self.claimed.get_or_insert_with(|| {
+                        dlog!(Info, "partner", "you and they are both at the wheel of your car {car}: a seat swap under way, waiting up to {} s for their state to catch up", CLAIM_GRACE.as_secs());
+                        (Instant::now(), false)
+                    });
+                    if since.elapsed() < CLAIM_GRACE {
+                        self.drop_copy(m, ped);
+                        // Meanwhile beside this player, as the swap will have it.
+                        if world::vehicle_of(m, ped) != Some(car)
+                            && let Some(seat) = world::free_passenger_seat(m, car).and_then(|s| i8::try_from(s).ok())
+                        {
+                            self.seat(m, ped, car, seat);
+                        }
+                        return;
+                    }
+                    if !*warned {
+                        *warned = true;
+                        dlog!(Warn, "partner", "both still at the wheel after {} s: they must drive another car of the same model; a copy of theirs", CLAIM_GRACE.as_secs());
+                    }
+                }
+                Shared::No => {}
+            }
+        }
+        if self.riding_mine || self.driving_mine {
             self.riding_mine = false;
+            self.driving_mine = false;
             self.ride_car = None;
             dlog!(Info, "partner", "they are no longer in your car ({:.1} m apart at {speed:.0} m/s)", mine.map_or(-1.0, |(_, c)| world::flat_distance(c, at)));
         }
@@ -913,8 +1132,16 @@ impl Partner {
             }
             self.car_looks(m, car, v);
         }
+        self.follow(m, car, v);
+    }
+
+    /// Moves `car` (the copy of theirs, or this player's car they drive)
+    /// after their reported vehicle: snapped there when far off, else given
+    /// their velocity plus a pull toward their place.
+    fn follow(&mut self, m: &Mod, car: Guid, v: &Vehicle) {
+        let at = v3(v.pos);
         let Some(car_at) = world::coords(m, car) else {
-            dlog!(Debug, "partner", "could not read the car copy's position");
+            dlog!(Debug, "partner", "could not read the position of the car they drive");
             return;
         };
         let vel = v3(v.vel);
@@ -936,6 +1163,50 @@ impl Partner {
         world::set_velocity(m, car, corrected);
     }
 
+    /// They sit in `car`, this player's: at its wheel (`driving`) or beside.
+    /// Notes the change, and no copy of theirs is kept on top of it.
+    fn share(&mut self, m: &Mod, ped: Guid, car: Guid, driving: bool, seat: i8) {
+        if !self.riding_mine && !self.driving_mine {
+            self.counts.rides += 1;
+            m.log("partner: riding together");
+        }
+        if driving && !self.driving_mine {
+            self.counts.drives_mine += 1;
+            self.looks = None;
+            dlog!(Info, "partner", "they took the wheel of your car {car}: the stand-in drives it, and it is moved after their state");
+            m.log("partner: they drive your car");
+        } else if !driving && !self.riding_mine {
+            dlog!(Info, "partner", "they ride in your car {car} (seat {seat}): the stand-in sits in it");
+        }
+        self.riding_mine = !driving;
+        self.driving_mine = driving;
+        self.ride_car = Some(car);
+        self.drop_copy(m, ped);
+    }
+
+    /// The copy of their car, deleted: they sit in a car of this player's.
+    fn drop_copy(&mut self, m: &Mod, ped: Guid) {
+        match self.car {
+            Slot::Have { guid, .. } => {
+                dlog!(Info, "partner", "deleting the copy of their car {guid}: they are in yours");
+                world::delete(m, ped_out(m, ped, guid), true);
+                self.counts.deletes += 1;
+                self.car = Slot::Empty;
+                self.looks = None;
+            }
+            Slot::Asked { made, .. } => {
+                // A copy asked for a moment ago: not wanted after all.
+                if let Some(g) = made {
+                    dlog!(Info, "partner", "deleting the copy of their car {g} that was on its way: they are in yours");
+                    world::delete(m, g, true);
+                    self.counts.deletes += 1;
+                }
+                self.car = Slot::Empty;
+            }
+            _ => {}
+        }
+    }
+
     /// Puts the stand-in in `seat` of `car` (tried at most once a second).
     /// True when it sits there.
     fn seat(&mut self, m: &Mod, ped: Guid, car: Guid, seat: i8) -> bool {
@@ -944,6 +1215,13 @@ impl Partner {
             return true;
         }
         if self.last_seat_try.is_none_or(|t| t.elapsed() >= SEAT_EVERY) {
+            // Someone else sits there (this player, mid seat swap): wait for
+            // the states to settle rather than pull them out.
+            if let Some(other) = world::ped_in_seat(m, car, i32::from(seat)).filter(|p| *p != ped) {
+                self.last_seat_try = Some(Instant::now());
+                dlog!(Debug, "partner", "the stand-in should be in seat {seat}, but {other} sits there: waiting (in seat {now:?})");
+                return false;
+            }
             self.last_seat_try = Some(Instant::now());
             self.counts.seat_tries += 1;
             dlog!(Debug, "partner", "seating the stand-in: in seat {now:?}, should be {seat} (try {})", self.counts.seat_tries);
@@ -1007,8 +1285,10 @@ impl Partner {
     /// Off foot again: the stand-in out, the car copy gone.
     fn drop_car(&mut self, m: &Mod, me: Option<Guid>, ped: Guid) {
         self.ride_car = None;
-        if self.riding_mine {
+        self.claimed = None;
+        if self.riding_mine || self.driving_mine {
             self.riding_mine = false;
+            self.driving_mine = false;
             dlog!(Info, "partner", "they got out of your car");
             if let Some(car) = world::vehicle_of(m, ped) {
                 // Steps out of the door; the snap in `walk` catches it if
@@ -1130,6 +1410,42 @@ mod tests {
         assert!(!rides_with_me(&lagging, Some((7, here)), ride_reach(false, 40.0)), "not yet riding: 8 m");
         assert!(rides_with_me(&lagging, Some((7, here)), ride_reach(true, 40.0)), "riding: the lag allowed for");
         assert!(ride_reach(true, 500.0) <= RIDE_KEEP_MAX_M);
+    }
+
+    #[test]
+    fn their_seat_in_this_players_car_decides_ride_drive_or_swap() {
+        let here = Some((7, Vector3::new(0.0, 0.0, 0.0)));
+        let beside = Vehicle { model: 7, seat: 0, pos: [1.0, 1.0, 0.0], ..Default::default() };
+        let wheel = Vehicle { seat: -1, ..beside.clone() };
+        // Beside this player, whoever drives.
+        assert_eq!(shared_car(&beside, here, true, RIDE_MATCH_M), Shared::Ride);
+        assert_eq!(shared_car(&beside, here, false, RIDE_MATCH_M), Shared::Ride);
+        // At the wheel of the car this player sits in beside them, or got out of.
+        assert_eq!(shared_car(&wheel, here, false, RIDE_MATCH_M), Shared::Drive);
+        // Both at the wheel: a swap one state behind.
+        assert_eq!(shared_car(&wheel, here, true, RIDE_MATCH_M), Shared::BothAtWheel);
+        // Their own car: another model, too far, or this player on foot.
+        assert_eq!(shared_car(&wheel, Some((8, Vector3::new(0.0, 0.0, 0.0))), false, RIDE_MATCH_M), Shared::No);
+        assert_eq!(shared_car(&wheel, Some((7, Vector3::new(50.0, 0.0, 0.0))), false, RIDE_MATCH_M), Shared::No);
+        assert_eq!(shared_car(&wheel, None, false, RIDE_MATCH_M), Shared::No);
+        // Driving at speed their place lags: still this car once they drive it.
+        let lagging = Vehicle { pos: [20.0, 0.0, 0.0], ..wheel.clone() };
+        assert_eq!(shared_car(&lagging, here, false, ride_reach(false, 40.0)), Shared::No);
+        assert_eq!(shared_car(&lagging, here, false, ride_reach(true, 40.0)), Shared::Drive);
+        // Riding agrees with the older test.
+        assert_eq!(shared_car(&beside, here, false, RIDE_MATCH_M) == Shared::Ride, rides_with_me(&beside, here, RIDE_MATCH_M));
+    }
+
+    #[test]
+    fn the_copy_is_adopted_only_from_its_wheel() {
+        let copy = Guid { low: 1, high: 2 };
+        let other = Guid { low: 3, high: 4 };
+        assert!(adopts_copy(Some(copy), Some(copy), Some(-1)));
+        assert!(!adopts_copy(Some(copy), Some(copy), Some(0)), "a passenger rides along");
+        assert!(!adopts_copy(Some(copy), Some(copy), None), "seat unknown");
+        assert!(!adopts_copy(Some(copy), Some(other), Some(-1)), "another car");
+        assert!(!adopts_copy(Some(copy), None, None), "on foot");
+        assert!(!adopts_copy(None, None, Some(-1)), "no copy");
     }
 
     #[test]

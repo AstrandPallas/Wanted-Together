@@ -13,13 +13,13 @@
 use std::collections::VecDeque;
 use std::hash::{BuildHasher, Hasher};
 use std::io::ErrorKind;
-use std::net::{SocketAddr, UdpSocket};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use crate::{MAX_PACKET, Msg, PROTOCOL, PlayerState, Role, WorldState, clean_code, clean_name, clean_note, decode, encode, newer, wall_ms};
+use crate::{Ask, Gift, MAX_PACKET, Msg, PROTOCOL, PlayerState, Role, Signal, WorldState, clean_code, clean_name, clean_note, clean_version, decode, encode, newer, wall_ms};
 
 /// Who this end is.
 #[derive(Clone, Debug, PartialEq)]
@@ -28,6 +28,9 @@ pub struct Me {
     pub role: Option<Role>,
     /// A host lets in only a guest with the same code. Empty: no code.
     pub code: String,
+    /// This end's mod version and build ([`crate::clean_version`]); sent in
+    /// the handshake so a mismatch names both.
+    pub version: String,
 }
 
 /// How long things may take. The defaults suit the game; tests shorten them.
@@ -44,6 +47,11 @@ pub struct Timing {
     /// How long a guest must have been silent before a hello from another
     /// address takes its place.
     pub rejoin_after: Duration,
+    /// How long a guest that lost a host it was connected to keeps asking
+    /// it to take it back ([`Timing::give_up`] is only for the first try).
+    pub reconnect_for: Duration,
+    /// How often a host made with [`Session::host_punch`] sends a punch.
+    pub punch_every: Duration,
 }
 
 impl Default for Timing {
@@ -54,9 +62,15 @@ impl Default for Timing {
             hello_every: Duration::from_secs(1),
             ping_every: Duration::from_secs(1),
             rejoin_after: Duration::from_secs(3),
+            reconnect_for: Duration::from_secs(120),
+            punch_every: Duration::from_millis(500),
         }
     }
 }
+
+/// How long a punching host goes on punching after its guest joined, so the
+/// guest's router has seen traffic both ways before the punches stop.
+const PUNCH_AFTER_JOIN: Duration = Duration::from_secs(10);
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Status {
@@ -84,6 +98,15 @@ pub enum Event {
     Revived,
     /// The other player gives this one money.
     Payout { amount: i32 },
+    /// The other player asks something of this one ([`Session::send_answer`]
+    /// with this `id` replies).
+    Asked { id: u32, ask: Ask },
+    /// The other player answered this one's ask numbered `to`.
+    Answered { to: u32, yes: bool },
+    /// A ping on the map or a quick line from the other player.
+    Signal(Signal),
+    /// The other player gave this one something.
+    Gift(Gift),
     /// The session ended without ever connecting, or was refused.
     Failed(String),
 }
@@ -94,6 +117,8 @@ pub struct PartnerView {
     pub name: String,
     pub role: Option<Role>,
     pub addr: SocketAddr,
+    /// Their mod version, from the handshake ("" from an older build).
+    pub version: String,
     pub state: Option<PlayerState>,
     /// The sequence number of `state`.
     pub state_seq: Option<u32>,
@@ -163,6 +188,7 @@ pub struct NetStats {
 struct Partner {
     addr: SocketAddr,
     name: String,
+    version: String,
     role: Option<Role>,
     last_heard: Instant,
     state: Option<(u32, PlayerState, Instant)>,
@@ -246,6 +272,30 @@ pub struct Session {
     target: Option<SocketAddr>,
 }
 
+/// "Any address" of the same family as `addr`, to bind a socket that can
+/// reach it.
+fn unspecified_for(addr: SocketAddr) -> IpAddr {
+    if addr.is_ipv6() { IpAddr::V6(Ipv6Addr::UNSPECIFIED) } else { IpAddr::V4(Ipv4Addr::UNSPECIFIED) }
+}
+
+/// How a refusal names a build: "gta6coop 0.1.0+123" for a bare version,
+/// the string itself for anything else ("coop-bot 0.1.0"), and "an older
+/// build" for one that sent none.
+fn build_name(version: &str) -> String {
+    if version.is_empty() {
+        "an older build".to_owned()
+    } else if version.starts_with(|c: char| c.is_ascii_digit()) {
+        format!("gta6coop {version}")
+    } else {
+        version.to_owned()
+    }
+}
+
+/// Why a host refuses a guest on another protocol, naming both builds.
+fn version_refusal(host_version: &str, guest_version: &str, guest_protocol: u32) -> String {
+    format!("the host runs {} (protocol {PROTOCOL}), you run {} (protocol {guest_protocol}): use the same version", build_name(host_version), build_name(guest_version))
+}
+
 /// A random number for the session id.
 fn random_u64() -> u64 {
     let mut h = std::collections::hash_map::RandomState::new().build_hasher();
@@ -265,7 +315,35 @@ impl Session {
 
     pub fn host_on(port: u16, me: Me, timing: Timing, drive: Drive) -> std::io::Result<Session> {
         let socket = UdpSocket::bind(("0.0.0.0", port))?;
-        Session::start(socket, me, None, timing, drive)
+        Session::start(socket, me, None, None, timing, drive)
+    }
+
+    /// Hosts on `port` with no port forwarding: while waiting for a guest
+    /// (and for a few seconds after one joins) it sends punches to `peer`,
+    /// the guest's public address and port, so this end's router lets the
+    /// guest's packets in. The guest joins with [`Session::join_punch`].
+    pub fn host_punch(port: u16, me: Me, timing: Timing, drive: Drive, peer: SocketAddr) -> std::io::Result<Session> {
+        let socket = UdpSocket::bind(("0.0.0.0", port))?;
+        Session::start(socket, me, None, Some(peer), timing, drive)
+    }
+
+    /// Joins `host` from the known port `local_port` (the game passes
+    /// [`crate::DEFAULT_PORT`]), so a host punching with
+    /// [`Session::host_punch`] reaches it. If that port is taken (both
+    /// games on one PC) any free port is used and the trace says so.
+    pub fn join_punch(host: SocketAddr, local_port: u16, me: Me, timing: Timing, drive: Drive) -> std::io::Result<Session> {
+        let ip = unspecified_for(host);
+        let (socket, busy) = match UdpSocket::bind(SocketAddr::new(ip, local_port)) {
+            Ok(s) => (s, None),
+            Err(e) => (UdpSocket::bind(SocketAddr::new(ip, 0))?, Some(e)),
+        };
+        let session = Session::start(socket, me, Some(host), None, timing, drive)?;
+        let line = match busy {
+            None => format!("bound port {local_port} for the host's punches"),
+            Some(e) => format!("port {local_port} is busy ({e}): joining from port {} instead, so the host's punches will not reach this end", session.port),
+        };
+        lock(&session.shared).trace(line);
+        Ok(session)
     }
 
     /// Joins the host at `host`.
@@ -278,13 +356,12 @@ impl Session {
     }
 
     pub fn join_on(host: SocketAddr, me: Me, timing: Timing, drive: Drive) -> std::io::Result<Session> {
-        let any: SocketAddr = if host.is_ipv6() { "[::]:0".parse() } else { "0.0.0.0:0".parse() }.expect("a literal address");
-        let socket = UdpSocket::bind(any)?;
-        Session::start(socket, me, Some(host), timing, drive)
+        let socket = UdpSocket::bind(SocketAddr::new(unspecified_for(host), 0))?;
+        Session::start(socket, me, Some(host), None, timing, drive)
     }
 
-    fn start(socket: UdpSocket, me: Me, target: Option<SocketAddr>, timing: Timing, drive: Drive) -> std::io::Result<Session> {
-        let me = Me { name: clean_name(&me.name), role: me.role, code: clean_code(&me.code) };
+    fn start(socket: UdpSocket, me: Me, target: Option<SocketAddr>, punch: Option<SocketAddr>, timing: Timing, drive: Drive) -> std::io::Result<Session> {
+        let me = Me { name: clean_name(&me.name), role: me.role, code: clean_code(&me.code), version: clean_version(&me.version) };
         match drive {
             Drive::Thread => socket.set_read_timeout(Some(Duration::from_millis(50)))?,
             Drive::Polled => socket.set_nonblocking(true)?,
@@ -316,7 +393,7 @@ impl Session {
         let shared = Arc::new(Mutex::new(shared));
         let sent = Arc::new(Sent::default());
         let stop = Arc::new(AtomicBool::new(false));
-        let link = Link { socket: socket.try_clone()?, shared: shared.clone(), sent: sent.clone(), stop: stop.clone(), target, timing, st: LinkState::new() };
+        let link = Link { socket: socket.try_clone()?, shared: shared.clone(), sent: sent.clone(), stop: stop.clone(), target, punch, timing, st: LinkState::new() };
         let (thread, polled) = match drive {
             Drive::Thread => (Some(std::thread::Builder::new().name("gta6coop-link".into()).spawn(move || link.run())?), None),
             Drive::Polled => (None, Some(Mutex::new(link))),
@@ -429,6 +506,31 @@ impl Session {
         self.send_once(&Msg::Payout { id: self.next_id(), amount })
     }
 
+    /// Asks the partner something they must agree to. Gives the id their
+    /// [`Event::Answered`] will name, or `None` when there is nobody to ask.
+    pub fn send_ask(&self, ask: Ask) -> Option<u32> {
+        if !ask.is_sane() {
+            return None;
+        }
+        let id = self.next_id();
+        self.send_once(&Msg::Ask { id, ask }).then_some(id)
+    }
+
+    /// Answers the partner's ask numbered `to`.
+    pub fn send_answer(&self, to: u32, yes: bool) -> bool {
+        self.send_once(&Msg::Answer { id: self.next_id(), to, yes })
+    }
+
+    /// A ping on the map or a quick line.
+    pub fn send_signal(&self, signal: Signal) -> bool {
+        signal.is_sane() && self.send_once(&Msg::Signal { id: self.next_id(), signal })
+    }
+
+    /// Gives the partner something.
+    pub fn send_give(&self, gift: Gift) -> bool {
+        gift.is_sane() && self.send_once(&Msg::Give { id: self.next_id(), gift })
+    }
+
     /// From now on this player is `role`; the other side hears it with the
     /// next state.
     pub fn set_role(&self, role: Option<Role>) {
@@ -449,6 +551,7 @@ impl Session {
                 name: p.name.clone(),
                 role: p.role,
                 addr: p.addr,
+                version: p.version.clone(),
                 state: p.state.as_ref().map(|(_, st, _)| st.clone()),
                 state_seq: p.state.as_ref().map(|(seq, _, _)| *seq),
                 state_age: p.state.as_ref().map(|(_, _, at)| at.elapsed()),
@@ -555,6 +658,11 @@ fn kind(msg: &Msg) -> &'static str {
         Msg::Hit { .. } => "hit",
         Msg::Revive { .. } => "revive",
         Msg::Payout { .. } => "payout",
+        Msg::Ask { .. } => "ask",
+        Msg::Answer { .. } => "answer",
+        Msg::Signal { .. } => "signal",
+        Msg::Give { .. } => "give",
+        Msg::Punch => "punch",
         Msg::Bye => "bye",
     }
 }
@@ -567,6 +675,8 @@ struct Link {
     stop: Arc<AtomicBool>,
     /// The host's address, on a guest.
     target: Option<SocketAddr>,
+    /// On a punching host: the guest's address, punched while waiting.
+    punch: Option<SocketAddr>,
     timing: Timing,
     st: LinkState,
 }
@@ -578,11 +688,34 @@ struct LinkState {
     last_ping: Instant,
     hellos: u64,
     next_ping: u32,
+    /// A guest that was connected and lost the host: it tries for
+    /// [`Timing::reconnect_for`] instead of [`Timing::give_up`].
+    reconnecting: bool,
+    /// Whether punches are going out now (to trace starts and stops).
+    punching: bool,
+    last_punch: Option<Instant>,
+    punches_sent: u64,
+    /// When the host first saw its current guest connected.
+    joined_at: Option<Instant>,
+    /// Punches that arrived (ignored; the first is traced).
+    punches_seen: u64,
 }
 
 impl LinkState {
     fn new() -> LinkState {
-        LinkState { since_connecting: Instant::now(), last_hello: None, last_ping: Instant::now(), hellos: 0, next_ping: 0 }
+        LinkState {
+            since_connecting: Instant::now(),
+            last_hello: None,
+            last_ping: Instant::now(),
+            hellos: 0,
+            next_ping: 0,
+            reconnecting: false,
+            punching: false,
+            last_punch: None,
+            punches_sent: 0,
+            joined_at: None,
+            punches_seen: 0,
+        }
     }
 }
 
@@ -633,6 +766,15 @@ impl Link {
                 s.stats.received += 1;
                 s.stats.received_bytes += len as u64;
                 match decoded {
+                    // A punch only opens a router on its way here: nothing to
+                    // answer, and not spam from a stranger. The first says
+                    // the way in is open.
+                    Some(Msg::Punch) => {
+                        self.st.punches_seen += 1;
+                        if self.st.punches_seen == 1 {
+                            s.trace(format!("punch from {from}: the other side's packets get through"));
+                        }
+                    }
                     Some(msg) => {
                         drop(s);
                         self.handle(msg, from);
@@ -673,8 +815,9 @@ impl Link {
 
     /// Hellos, pings and time-outs. False: the session is over.
     fn keep_up(&mut self) -> bool {
-        let LinkState { since_connecting, last_hello, last_ping, hellos, next_ping } = &mut self.st;
         let now = Instant::now();
+        self.punch_upkeep(now);
+        let LinkState { since_connecting, last_hello, last_ping, hellos, next_ping, reconnecting, .. } = &mut self.st;
         let mut s = lock(&self.shared);
         match s.status.clone() {
             Status::Closed(why) => {
@@ -683,9 +826,14 @@ impl Link {
             }
             Status::Connecting => {
                 let Some(host) = self.target else { return true };
-                if now.duration_since(*since_connecting) >= self.timing.give_up {
-                    let why = format!("no answer from {host}: is the host's game running and its UDP port open?");
-                    s.trace(format!("giving up after {hellos} hellos in {:.1} s", self.timing.give_up.as_secs_f32()));
+                let limit = if *reconnecting { self.timing.reconnect_for } else { self.timing.give_up };
+                if now.duration_since(*since_connecting) >= limit {
+                    let why = if *reconnecting {
+                        format!("lost the host at {host} and it did not take this end back in {:.0} s", limit.as_secs_f32())
+                    } else {
+                        format!("no answer from {host}: is the host's game running and its UDP port open?")
+                    };
+                    s.trace(format!("giving up after {hellos} hellos in {:.1} s", limit.as_secs_f32()));
                     s.status = Status::Closed(why.clone());
                     s.event(Event::Failed(why));
                     return false;
@@ -696,7 +844,7 @@ impl Link {
                     if *hellos == 1 || hellos.is_multiple_of(5) {
                         s.trace(format!("hello #{hellos} to {host}"));
                     }
-                    let hello = Msg::Hello { protocol: PROTOCOL, name: s.me.name.clone(), role: s.me.role, code: s.me.code.clone() };
+                    let hello = Msg::Hello { protocol: PROTOCOL, name: s.me.name.clone(), role: s.me.role, code: s.me.code.clone(), version: s.me.version.clone() };
                     drop(s);
                     self.send(host, &hello);
                 }
@@ -710,11 +858,14 @@ impl Link {
                     s.partner = None;
                     s.event(Event::Left { name, reason: "connection lost".into() });
                     if self.target.is_some() {
-                        // A guest tries the host again for a while.
+                        // A guest tries the host again for a while; getting
+                        // back in is an ordinary join.
                         s.status = Status::Connecting;
+                        s.trace(format!("asking the host to take this end back, for up to {:.0} s", self.timing.reconnect_for.as_secs_f32()));
                         *since_connecting = now;
                         *last_hello = None;
                         *hellos = 0;
+                        *reconnecting = true;
                     } else {
                         s.status = Status::Waiting;
                     }
@@ -737,6 +888,40 @@ impl Link {
         true
     }
 
+    /// On a punching host: punches to the guest's address while waiting and
+    /// for [`PUNCH_AFTER_JOIN`] after the guest joined; starts and stops
+    /// are traced.
+    fn punch_upkeep(&mut self, now: Instant) {
+        let Some(peer) = self.punch else { return };
+        let st = &mut self.st;
+        let mut s = lock(&self.shared);
+        match s.status {
+            Status::Connected => {
+                st.joined_at.get_or_insert(now);
+            }
+            _ => st.joined_at = None,
+        }
+        let want = match s.status {
+            Status::Waiting => true,
+            Status::Connected => st.joined_at.is_some_and(|at| now.duration_since(at) < PUNCH_AFTER_JOIN),
+            _ => false,
+        };
+        if want != st.punching {
+            st.punching = want;
+            if want {
+                s.trace(format!("punching towards {peer} every {} ms, so its packets get in without port forwarding", self.timing.punch_every.as_millis()));
+            } else {
+                s.trace(format!("stopped punching towards {peer} after {} punches", st.punches_sent));
+            }
+        }
+        drop(s);
+        if want && st.last_punch.is_none_or(|at| now.duration_since(at) >= self.timing.punch_every) {
+            st.last_punch = Some(now);
+            st.punches_sent += 1;
+            send(&self.socket, &self.sent, peer, &Msg::Punch);
+        }
+    }
+
     fn handle(&self, msg: Msg, from: SocketAddr) {
         if self.target.is_some() {
             self.as_guest(msg, from);
@@ -755,13 +940,14 @@ impl Link {
 
     fn as_host(&self, msg: Msg, from: SocketAddr) {
         let mut s = lock(&self.shared);
-        if let Msg::Hello { protocol, name, role, code } = msg {
+        if let Msg::Hello { protocol, name, role, code, version } = msg {
+            let version = clean_version(&version);
             let returning = s.partner.as_ref().is_some_and(|p| p.addr == from);
             if !returning {
                 s.trace(format!("hello from {from}: {name:?} as {role:?}, protocol {protocol}, code {}", if code.is_empty() { "none" } else { "given" }));
             }
             let refuse = if protocol != PROTOCOL {
-                Some(format!("the host runs gta6coop protocol {PROTOCOL}, you run {protocol}: use the same version"))
+                Some(version_refusal(&s.me.version, &version, protocol))
             } else if clean_code(&code) != s.me.code {
                 Some("wrong session code".to_owned())
             } else if s.partner.as_ref().is_some_and(|p| p.addr != from && p.last_heard.elapsed() < self.timing.rejoin_after) {
@@ -791,13 +977,13 @@ impl Link {
                 // else: roles change only through the numbered states.
                 Some(p) => p.last_heard = now,
                 None => {
-                    s.partner = Some(Partner { addr: from, name: name.clone(), role, last_heard: now, state: None, world: None });
+                    s.partner = Some(Partner { addr: from, name: name.clone(), version, role, last_heard: now, state: None, world: None });
                     s.status = Status::Connected;
                     s.trace(format!("{name} joined from {from}; welcome sent"));
                     s.event(Event::Joined { name, role });
                 }
             }
-            let welcome = Msg::Welcome { name: s.me.name.clone(), role: s.me.role, session: s.stats.session_id.unwrap_or(0) };
+            let welcome = Msg::Welcome { name: s.me.name.clone(), role: s.me.role, session: s.stats.session_id.unwrap_or(0), version: s.me.version.clone() };
             drop(s);
             self.send(from, &welcome);
             return;
@@ -818,7 +1004,8 @@ impl Link {
             }
             Msg::Pong { id, wall } => take_pong(&mut s, id, wall),
             Msg::Mark { id, note } => take_mark(&mut s, id, note),
-            once @ (Msg::Hit { .. } | Msg::Revive { .. } | Msg::Payout { .. }) => take_once(&mut s, once),
+            once @ (Msg::Hit { .. } | Msg::Revive { .. } | Msg::Payout { .. } | Msg::Ask { .. } | Msg::Answer { .. } | Msg::Signal { .. } | Msg::Give { .. }) => take_once(&mut s, once),
+            Msg::Punch => {}
             Msg::Bye => {
                 if let Some(p) = s.partner.take() {
                     s.trace(format!("{} said goodbye", p.name));
@@ -844,11 +1031,11 @@ impl Link {
         }
         let now = Instant::now();
         match msg {
-            Msg::Welcome { name, role, session } => match &mut s.partner {
+            Msg::Welcome { name, role, session, version } => match &mut s.partner {
                 Some(p) => p.last_heard = now,
                 None => {
                     let name = clean_name(&name);
-                    s.partner = Some(Partner { addr: from, name: name.clone(), role, last_heard: now, state: None, world: None });
+                    s.partner = Some(Partner { addr: from, name: name.clone(), version: clean_version(&version), role, last_heard: now, state: None, world: None });
                     s.status = Status::Connected;
                     s.stats.session_id = Some(session);
                     s.trace(format!("welcomed by {name} ({role:?}) into session {session:016x}"));
@@ -896,9 +1083,9 @@ impl Link {
                     }
                     Msg::Pong { id, wall } => take_pong(&mut s, id, wall),
                     Msg::Mark { id, note } => take_mark(&mut s, id, note),
-                    once @ (Msg::Hit { .. } | Msg::Revive { .. } | Msg::Payout { .. }) => take_once(&mut s, once),
+                    once @ (Msg::Hit { .. } | Msg::Revive { .. } | Msg::Payout { .. } | Msg::Ask { .. } | Msg::Answer { .. } | Msg::Signal { .. } | Msg::Give { .. }) => take_once(&mut s, once),
                     Msg::Hello { .. } => s.trace("ignored a hello from the host".into()),
-                    Msg::Welcome { .. } | Msg::Reject { .. } | Msg::Bye => {}
+                    Msg::Welcome { .. } | Msg::Reject { .. } | Msg::Bye | Msg::Punch => {}
                 }
             }
         }
@@ -958,12 +1145,16 @@ fn take_pong(s: &mut Shared, id: u32, their_wall: u64) {
     }
 }
 
-/// A hit, revive or payout: taken once, however many copies arrive.
+/// A one-off (hit, revive, payout, ask, answer, signal, gift): taken once, however many copies arrive.
 fn take_once(s: &mut Shared, msg: Msg) {
     let (kind, id, event) = match msg {
         Msg::Hit { id, amount, weapon } if (1..=crate::MAX_HIT).contains(&amount) => (0, id, Event::Hit { amount, weapon }),
         Msg::Revive { id } => (1, id, Event::Revived),
         Msg::Payout { id, amount } if (1..=crate::MAX_PAYOUT).contains(&amount) => (2, id, Event::Payout { amount }),
+        Msg::Ask { id, ask } if ask.is_sane() => (3, id, Event::Asked { id, ask }),
+        Msg::Answer { id, to, yes } => (4, id, Event::Answered { to, yes }),
+        Msg::Signal { id, signal } if signal.is_sane() => (5, id, Event::Signal(signal)),
+        Msg::Give { id, gift } if gift.is_sane() => (6, id, Event::Gift(gift)),
         other => {
             s.trace(format!("dropped an impossible {}: {other:?}", kind(&other)));
             return;
@@ -994,4 +1185,24 @@ fn take_mark(s: &mut Shared, id: u32, note: String) {
     s.marks_seen.push_back(id);
     s.trace(format!("{name} marked #{id}: {note}"));
     s.event(Event::Mark { name, id, note });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_version_refusal_names_both_builds() {
+        let why = version_refusal("0.1.0+123", "", 3);
+        assert_eq!(why, format!("the host runs gta6coop 0.1.0+123 (protocol {PROTOCOL}), you run an older build (protocol 3): use the same version"));
+        let why = version_refusal("0.2.0", "coop-bot 0.1.0", 5);
+        assert!(why.contains("you run coop-bot 0.1.0 (protocol 5)"), "{why}");
+    }
+
+    #[test]
+    fn the_longest_version_refusal_still_fits_a_packet() {
+        let long = "9".repeat(crate::MAX_VERSION);
+        let reason = version_refusal(&long, &long, u32::MAX);
+        assert!(encode(&Msg::Reject { reason }).len() <= MAX_PACKET);
+    }
 }

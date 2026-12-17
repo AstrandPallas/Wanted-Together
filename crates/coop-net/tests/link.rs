@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 use coop_net::{Drive, Event, Me, Msg, PROTOCOL, PlayerState, Role, Rules, Session, Status, Timing, WorldState, decode, encode};
 
 fn me(name: &str, role: Role, code: &str) -> Me {
-    Me { name: name.into(), role: Some(role), code: code.into() }
+    Me { name: name.into(), role: Some(role), code: code.into(), version: "test".into() }
 }
 
 fn quick() -> Timing {
@@ -16,6 +16,8 @@ fn quick() -> Timing {
         hello_every: Duration::from_millis(50),
         ping_every: Duration::from_millis(100),
         rejoin_after: Duration::from_millis(250),
+        reconnect_for: Duration::from_secs(5),
+        punch_every: Duration::from_millis(50),
     }
 }
 
@@ -39,7 +41,7 @@ fn until(mut ok: impl FnMut() -> bool) -> bool {
 fn crashed_guest(port: u16) -> std::net::UdpSocket {
     let raw = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
     raw.set_read_timeout(Some(Duration::from_millis(500))).unwrap();
-    let hello = encode(&Msg::Hello { protocol: PROTOCOL, name: "Gus".into(), role: Some(Role::Lucia), code: String::new() });
+    let hello = encode(&Msg::Hello { protocol: PROTOCOL, name: "Gus".into(), role: Some(Role::Lucia), code: String::new(), version: "test".into() });
     raw.send_to(&hello, at(port)).unwrap();
     raw
 }
@@ -285,7 +287,7 @@ fn lost_late_and_impossible_states_are_counted() {
     let send = |m: &Msg| {
         raw.send_to(&encode(m), to).unwrap();
     };
-    send(&Msg::Hello { protocol: PROTOCOL, name: "Raw".into(), role: None, code: String::new() });
+    send(&Msg::Hello { protocol: PROTOCOL, name: "Raw".into(), role: None, code: String::new(), version: "test".into() });
     let mut buf = [0u8; 2048];
     let (n, _) = raw.recv_from(&mut buf).unwrap();
     assert!(matches!(decode(&buf[..n]), Some(Msg::Welcome { .. })));
@@ -357,4 +359,118 @@ fn a_polled_host_still_times_out_a_silent_guest() {
     let _frozen = crashed_guest(host.port());
     assert!(until_polled(&[&host], || host.view().status == Status::Connected));
     assert!(until_polled(&[&host], || host.view().status == Status::Waiting));
+}
+
+/// A port free a moment ago, for a guest to bind.
+fn free_port() -> u16 {
+    std::net::UdpSocket::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port()
+}
+
+#[test]
+fn a_punching_host_punches_the_guest_address_while_waiting() {
+    let raw = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    raw.set_read_timeout(Some(Duration::from_millis(500))).unwrap();
+    let peer = raw.local_addr().unwrap();
+    let host = Session::host_punch(0, me("Hana", Role::Jason, ""), quick(), Drive::Thread, peer).unwrap();
+    let mut buf = [0u8; 2048];
+    let (n, from) = raw.recv_from(&mut buf).unwrap();
+    assert_eq!(decode(&buf[..n]), Some(Msg::Punch));
+    assert_eq!(from.port(), host.port());
+    // A punch arriving is taken quietly, whoever sends it.
+    raw.send_to(&encode(&Msg::Punch), at(host.port())).unwrap();
+    assert!(until(|| host.stats().received >= 1));
+    std::thread::sleep(Duration::from_millis(50));
+    assert_eq!(host.stats().foreign, 0);
+    let trace = host.trace();
+    assert!(trace.iter().any(|l| l.contains("punching towards")), "{trace:?}");
+    assert!(trace.iter().any(|l| l.contains("punch from")), "{trace:?}");
+    assert_eq!(host.view().status, Status::Waiting);
+}
+
+#[test]
+fn a_punched_host_and_a_guest_on_a_fixed_port_connect() {
+    let port = free_port();
+    let host = Session::host_punch(0, me("Hana", Role::Jason, ""), quick(), Drive::Thread, at(port)).unwrap();
+    // Let a few punches go out first, as they would before the guest starts.
+    std::thread::sleep(Duration::from_millis(120));
+    let guest = Session::join_punch(at(host.port()), port, me("Gus", Role::Lucia, ""), quick(), Drive::Thread).unwrap();
+    assert_eq!(guest.port(), port);
+    assert!(until(|| host.view().status == Status::Connected && guest.view().status == Status::Connected));
+    assert_eq!(host.view().partner.unwrap().addr.port(), port);
+    // The host keeps punching for a while after the join: the guest takes
+    // those quietly too.
+    std::thread::sleep(Duration::from_millis(200));
+    assert_eq!(guest.stats().foreign, 0);
+    let trace = guest.trace();
+    assert!(trace.iter().any(|l| l.contains(&format!("bound port {port}"))), "{trace:?}");
+    assert!(!trace.iter().any(|l| l.contains("ignored a punch")), "{trace:?}");
+}
+
+#[test]
+fn a_guest_whose_port_is_busy_joins_from_another() {
+    let host = Session::host_with(0, me("Hana", Role::Jason, ""), quick()).unwrap();
+    let taken = std::net::UdpSocket::bind("0.0.0.0:0").unwrap();
+    let port = taken.local_addr().unwrap().port();
+    let guest = Session::join_punch(at(host.port()), port, me("Gus", Role::Lucia, ""), quick(), Drive::Thread).unwrap();
+    assert_ne!(guest.port(), port);
+    assert!(until(|| guest.view().status == Status::Connected));
+    let trace = guest.trace();
+    assert!(trace.iter().any(|l| l.contains("is busy")), "{trace:?}");
+    drop(taken);
+}
+
+#[test]
+fn a_guest_that_lost_its_host_keeps_asking_and_gets_back_in() {
+    let host = Session::host_on(0, me("Hana", Role::Jason, ""), quick(), Drive::Polled).unwrap();
+    let guest = Session::join_with(at(host.port()), me("Gus", Role::Lucia, ""), quick()).unwrap();
+    assert!(until_polled(&[&host], || host.view().status == Status::Connected && guest.view().status == Status::Connected));
+    guest.events();
+    // The host's game stops answering (a long hitch): the guest loses it.
+    assert!(until(|| guest.view().status == Status::Connecting));
+    assert!(guest.events().contains(&Event::Left { name: "Hana".into(), reason: "connection lost".into() }));
+    // Past the first-try limit (give_up, 800 ms): a guest that was in keeps
+    // trying for reconnect_for.
+    std::thread::sleep(Duration::from_millis(1200));
+    assert_eq!(guest.view().status, Status::Connecting);
+    // The host is back: the guest is let in again, as an ordinary join.
+    assert!(until_polled(&[&host], || guest.view().status == Status::Connected));
+    assert!(guest.events().contains(&Event::Joined { name: "Hana".into(), role: Some(Role::Jason) }));
+}
+
+#[test]
+fn a_guest_that_lost_its_host_gives_up_after_reconnect_for() {
+    let host = Session::host_on(0, me("Hana", Role::Jason, ""), quick(), Drive::Polled).unwrap();
+    let timing = Timing { reconnect_for: Duration::from_millis(300), ..quick() };
+    let guest = Session::join_with(at(host.port()), me("Gus", Role::Lucia, ""), timing).unwrap();
+    assert!(until_polled(&[&host], || guest.view().status == Status::Connected));
+    assert!(until(|| matches!(guest.view().status, Status::Closed(_))));
+    assert!(guest.events().iter().any(|e| matches!(e, Event::Failed(why) if why.contains("did not take this end back"))));
+}
+
+#[test]
+fn a_host_takes_its_guest_back_from_a_new_port_after_losing_it() {
+    let host = Session::host_with(0, me("Hana", Role::Jason, ""), quick()).unwrap();
+    let old = crashed_guest(host.port());
+    assert!(until(|| host.view().status == Status::Connected));
+    let old_port = host.view().partner.unwrap().addr.port();
+    assert!(until(|| host.view().status == Status::Waiting));
+    // The game restarted: same player, new port.
+    let again = Session::join_with(at(host.port()), me("Gus", Role::Lucia, ""), quick()).unwrap();
+    assert!(until(|| again.view().status == Status::Connected && host.view().status == Status::Connected));
+    assert_ne!(host.view().partner.unwrap().addr.port(), old_port);
+    let joins = host.events().iter().filter(|e| matches!(e, Event::Joined { .. })).count();
+    assert_eq!(joins, 2);
+    drop(old);
+}
+
+#[test]
+fn an_older_build_is_told_both_versions() {
+    let host = Session::host_with(0, Me { version: "0.1.0+123".into(), ..me("Hana", Role::Jason, "") }, quick()).unwrap();
+    let raw = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    raw.set_read_timeout(Some(Duration::from_millis(500))).unwrap();
+    raw.send_to(br#"{"t":"hello","protocol":3,"name":"Old","role":null,"code":""}"#, at(host.port())).unwrap();
+    let mut buf = [0u8; 2048];
+    let (n, _) = raw.recv_from(&mut buf).unwrap();
+    let Some(Msg::Reject { reason }) = decode(&buf[..n]) else { panic!("no reject") };
+    assert_eq!(reason, format!("the host runs gta6coop 0.1.0+123 (protocol {PROTOCOL}), you run an older build (protocol 3): use the same version"));
 }

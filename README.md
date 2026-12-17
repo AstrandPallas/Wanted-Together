@@ -22,16 +22,26 @@ A standalone native mod: no SixM server and no SixM DLLs needed. It is built fro
 - **Cutscenes:** the stand-in hides while either of you is in a cutscene or a fade.
 - **Time and weather:** the guest follows the host's clock and weather (this can be turned off). They go back to normal when the session ends.
 - **Go to partner:** teleports you to two metres behind them.
-- **Reconnects:** a guest whose game restarted can join again straight away. A lost link is noticed within 12 s.
+- **Reconnects:** a guest whose game restarted can join again straight away. If the link drops, the guest keeps trying for 2 minutes, and your partner's stand-in waits frozen where it was until they're back.
+- **No port forwarding (hole punching):** both players type each other's public IP and start at the same time. It works with most home routers, not all.
+- **Bring your partner to you:** ask, and they press **H** to come (they can refuse). After a cutscene, the guest is offered a jump to the host if they're more than 100 m away.
+- **Watch while down:** while you're down or dead, the camera follows your partner until you're back up.
+- **Pings and quick lines:** press **J** to mark the spot you're looking at on your partner's map and screen. Send short lines ("Wait for me", "Need help!") from the menu.
+- **Sharing:** give your partner 25 health (taken from yours), ammo for the weapon in your hand, or the weapon itself, when you stand within 5 m.
+- **Driver swap:** a passenger can ask to take the wheel. Getting out and sliding over is also handled without asking.
+- **What your partner is doing:** the corner panel says when they're paused, loading or in a cutscene.
+- **Character switches:** if the story switches you both to the same character, the mod offers to switch you to the other one (experimental).
+- **Version check:** a host refuses a different protocol and names both versions. A different build with the same protocol gets a warning.
+- **Session summary:** when a session ends, the log gets a short report: length, link quality, downs, revives, rides and each feature's counts.
 
 ## Not yet
 
 - Shared missions, enemies, traffic and pickups (each game has its own; that's Tier 2).
 - Melee and swimming are not copied: the stand-in walks through those.
 - **Not possible in this game build:**
-  - Car colours, headlights, the horn and armour: this game has no natives for them that the mod can use.
+  - Car colours, headlights, the horn and armour: this game has no natives for them that the mod can use. The "give armour" button says so.
+  - Knowing whether you're in a mission: there's no mission-flag native, so mission start and end notices never show. The code is there if one turns up.
   - Setting *your* GPS route to your partner's waypoint: there's no native to set a waypoint. You get a blip on it instead.
-- NAT traversal: over the internet the host has to forward the UDP port.
 
 ### Not yet tried in the game
 
@@ -41,7 +51,13 @@ All of this builds and passes its tests. These features use natives nobody has c
 - the police being told about you (`REPORT_POLICE_SPOTTED_PLAYER`), and how many stars that gives;
 - reading and setting money (`GET_PED_MONEY` / `SET_PED_MONEY`). If taking half off doesn't work, the mod turns sharing off for the session and says so;
 - catching a death. Going down happens at 1 health, but one hit usually takes you straight past that. Then the mod brings you back where you fell (`NETWORK_RESURRECT_LOCAL_PLAYER`) and puts you down. That native works in free roam, but whether the game's own "wasted" screen or a mission failure still happens hasn't been tried. The log says each time (`a hit killed you: bringing you back`);
-- names over heads on screen, and blip labels.
+- names over heads on screen, and blip labels;
+- the spectator camera (`CREATE_CAMERA`, `ATTACH_CAM_TO_ENTITY`, `RENDER_SCRIPT_CAMS` and others). If anything fails, spectating turns itself off for the game run. If your view is ever stuck, **Reset my player** switches the camera off;
+- ammo and weapon gifts (`GET_PED_AMMO_BY_TYPE`, `SET_PED_AMMO_BY_TYPE`, the weapon descriptor's ammo count);
+- the character switch (`SET_PLAYER_MODEL`): its arguments are a guess, so save first;
+- the pause and loading checks (`GET_IS_LOADING_SCREEN_ACTIVE`, `IS_SCREEN_FADED_OUT`, `IS_PLAYER_SWITCH_IN_PROGRESS`);
+- the driver swap's seat moves and `SET_VEHICLE_EXCLUSIVE_DRIVER` being cleared;
+- hole punching across real routers.
 
 The log notes each of these as it happens. Please send it after trying them.
 
@@ -106,6 +122,17 @@ In the game, press **F7** for the menu (**F1** on VODKA), or use the F9 console 
 | `mod coop` | Shows the session, your role and your partner. |
 | `mod coop host [port] [code]` | Hosts on UDP `port` (default 30140), letting in only a guest with `code`. |
 | `mod coop join <address[:port]> [code]` | Joins a host by IP or name. The menu remembers the last address. |
+| `mod coop punch host <friend's IP>` | Hosts without port forwarding. Your friend uses `punch join` with your IP at the same time. |
+| `mod coop punch join <host's IP>` | Joins without port forwarding. |
+| `mod coop bring` / `accept` / `decline` | Asks your partner to come to you; answers their ask. |
+| `mod coop catchup` | Takes the jump to the host while it's offered. |
+| `mod coop ping` | Pings the spot you look at (same as **J**). |
+| `mod coop say <n or words>` | Sends a quick line, e.g. `say 3` or `say need`. |
+| `mod coop give health\|armour [n]`, `give ammo`, `give weapon` | Gives your partner something; you must be within 5 m. |
+| `mod coop wheel` | As a passenger in their car, asks to take the wheel. |
+| `mod coop switch` | Switches you to the other character (experimental). |
+| `mod coop spectate on\|off` | Watching your partner while down, for this game run. |
+| `mod coop set <setting> <value>` | Changes a setting and saves it: `port`, `down_health`, `bleed_out`, `spectate`, `catch_up`, `menu_key`, `mark_key`, `interact_key`, `ping_key`. All of them are in the menu under **Settings** too. |
 | `mod coop leave` | Ends the session. |
 | `mod coop role jason\|lucia\|auto` | Who you play. `auto` follows your save's character. |
 | `mod coop name <name>` | Your name as your partner sees it. |
@@ -123,7 +150,9 @@ In the game, press **F7** for the menu (**F1** on VODKA), or use the F9 console 
 | `mod coop log tail [lines]` | Shows the last lines of the log in the console. |
 | `mod coop log new` | Starts a fresh log file. |
 
-**Over the internet:** the host forwards UDP 30140 (or the port they chose) on their router to their PC, and allows it in the Windows firewall. The guest joins the host's public IP. On the same network, use the host's local IP.
+**Over the internet:** the easiest way is **No port forwarding** in the menu (`punch host` / `punch join`). Each player types the other's public IP (find it by searching "what is my IP"), and both start within a few seconds of each other. If that doesn't connect, the host forwards UDP 30140 (or the port they chose) on their router to their PC and allows it in the Windows firewall, and the guest joins normally. A VPN like Tailscale or ZeroTier also works. On the same network, use the host's local IP.
+
+**Download instead of building:** every push to GitHub builds a zip (Actions tab, the latest run, Artifacts) with `gta6coop.asi`, `coop-bot.exe` and an `INSTALL.txt`. Pushing a tag like `v0.2.0` also publishes it as a Release.
 
 Settings are kept in `settings.txt` in the mod's data folder.
 
@@ -138,9 +167,9 @@ Settings are kept in `settings.txt` in the mod's data folder.
 | Friendly fire | off | Shooting or hitting your partner's stand-in hurts them in their game. |
 | Share money (untested) | off | Whatever you earn, $100 or more at a time, is split: half stays with you and half goes to your partner. |
 
-**H** is the interact key: revive your partner, or get into the copy of their car beside them. Change it with `interact_key` in `settings.txt`. To get out, use the game's own key.
+**H** is the interact key: revive your partner, get into the copy of their car beside them, or accept what your partner asks. Change it in the menu under **Settings**. To get out, use the game's own key.
 
-The menu shows your live health and the health you'd go down at. To go down earlier, set it in `settings.txt`. No rebuild is needed; restart the game or press Insert.
+The menu shows your live health and the health you'd go down at. To go down earlier, change it in **Settings** (or `settings.txt`):
 
 - `down_health=40`: go down at 40 health instead. `0` (the default) means at 1 health. Either way, a hit that would kill you puts you down instead.
 - `bleed_out=60`: how many seconds a downed player lasts (10 to 600, default 45).
@@ -240,7 +269,12 @@ While it runs, type commands into its window (`help` lists them):
 | `revive` | The bot revives you while you are down. |
 | `money 500` | The bot shares $500 with you (only with shared money on). |
 | `rule ff on` | When the bot hosts: its rules. |
-| `tour` | **Everything in turn**, about 3 minutes: walking, running, jumping, aiming, shooting, health, wanted, waypoint, down (revive it), riding. Each step says in the bot's window what you should see and puts a mark in both logs. Press **Home** when something looks wrong. `tour off` stops it. |
+| `bring` | The bot asks you to come to it: press **H** to accept. Asking the bot to come (menu or `mod coop bring`) gets a yes after 2 s. |
+| `ping`, `say 3` | A ping 10 m ahead of the bot (blip and marker), and quick line 3. Your pings and lines show in the bot's window. |
+| `give health 25`, `give ammo`, `give weapon` | The bot gives you something. Your gifts to it show in its window. |
+| `wheel` | The bot asks to drive your car (you drive, it rides): press **H** to let it. |
+| `activity paused`, `activity cutscene`, `activity free` | What the corner panel says your partner is doing. |
+| `tour` | **Everything in turn**, about 4 minutes: walking, running, jumping, aiming, shooting, health, wanted, waypoint, down (revive it), riding, a quick line, a ping, a gift, bring, activity. Each step says in the bot's window what you should see and puts a mark in both logs. Press **Home** when something looks wrong. `tour off` stops it. |
 | `status`, `rejoin`, `quit` | `quit` says goodbye; closing the window makes the game time out instead. |
 
 The bot writes a log in the mod's own format, so `tools\merge_logs.py` merges it with the game's log as if it came from a second player.
@@ -256,7 +290,7 @@ It can't stand in for a second copy of the game, so the bot alone doesn't test t
 | Path | What |
 |---|---|
 | `crates/coop-net` | The two-player link: protocol, handshake, keep-alive, time-outs. No game code, tested on its own (`cargo test -p coop-net`). |
-| `mods/gta6coop` | The mod: commands and menu (`lib.rs`), the partner's stand-in (`partner.rs`), what is sent and the host's world on the guest (`sync.rs`), the shared rules (`team.rs`), the native self-test (`selftest.rs`), blips, name tags and the corner panel (`hud.rs`), game natives (`world.rs`, ported from SixM), the log (`debug.rs`), and running as a ViceHook plugin (`vicehook.rs`). |
+| `mods/gta6coop` | The mod: commands and menu (`lib.rs`), the partner's stand-in (`partner.rs`), what is sent and the host's world on the guest (`sync.rs`), the shared rules (`team.rs`), the newer features (`feature.rs` is their common interface; `together.rs` bring and catch up, `spectate.rs`, `story.rs` activity and character switches, `signals.rs` pings and lines, `share.rs` gifts, `wheel.rs` driver swap), the session report (`summary.rs`), the native self-test (`selftest.rs`), blips, name tags and the corner panel (`hud.rs`), game natives (`world.rs`, ported from SixM), the log (`debug.rs`), and running as a ViceHook plugin (`vicehook.rs`). |
 | `crates/coop-bot` | A fake second player for testing alone (see Testing alone). |
 | `tools/merge_logs.py` | Merges the two players' logs into one timeline. |
 | `vendor/larp-mod-api` | Larp's mod API, copied unchanged from SixM. `TESTED.md` lists the natives known to work. |

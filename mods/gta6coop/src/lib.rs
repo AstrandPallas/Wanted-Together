@@ -15,12 +15,20 @@
 //! `mod coop dump` writes everything the mod knows into it.
 
 mod debug;
+mod feature;
 mod hud;
 mod partner;
 mod selftest;
+mod share;
+mod signals;
+mod spectate;
+mod story;
+mod summary;
 mod sync;
 mod team;
+mod together;
 mod vicehook;
+mod wheel;
 mod world;
 
 use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
@@ -34,6 +42,8 @@ use larp_mod_api::store::Store;
 use larp_mod_api::{Mod, Tone, Vector3, game, larp_mod, vk};
 
 use debug::{Level, dlog};
+#[allow(unused_imports)]
+use feature::Feature;
 use partner::Partner;
 use sync::WorldSync;
 
@@ -113,12 +123,20 @@ fn link() -> (Drive, Timing) {
     }
 }
 
+/// How long the partner's stand-in waits, frozen, after the link drops,
+/// for them to come back (the guest's link keeps trying this long too).
+const HOLD_FOR: Duration = Duration::from_secs(120);
+
 /// A field typed into from the menu.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Field {
     Address,
     Name,
     Code,
+    /// Hosting without port forwarding: the friend's address.
+    PunchFriend,
+    /// Joining without port forwarding: the host's address.
+    PunchHost,
 }
 
 impl Field {
@@ -127,6 +145,8 @@ impl Field {
             Field::Address => "Join: type the host's address",
             Field::Name => "Your name",
             Field::Code => "Session code (empty: none)",
+            Field::PunchFriend => "No port forwarding: your friend's public IP",
+            Field::PunchHost => "No port forwarding: the host's public IP",
         }
     }
 
@@ -135,6 +155,7 @@ impl Field {
             Field::Address => 80,
             Field::Name => 24,
             Field::Code => 32,
+            Field::PunchFriend | Field::PunchHost => 80,
         }
     }
 
@@ -147,6 +168,9 @@ impl Field {
             Field::Name if text.is_empty() => None,
             Field::Name => Some(Action::Name(text.to_owned())),
             Field::Code => Some(Action::Code(text.to_owned())),
+            Field::PunchFriend | Field::PunchHost if text.is_empty() => None,
+            Field::PunchFriend => Some(Action::HostPunch { friend: text.to_owned() }),
+            Field::PunchHost => Some(Action::JoinPunch { address: text.to_owned() }),
         }
     }
 }
@@ -217,6 +241,124 @@ struct Settings {
     /// how long a downed player lasts (s).
     down_health: i32,
     bleed_out_secs: u32,
+    /// Pings the spot this player looks at for the partner.
+    ping_key: u32,
+    /// Watch the partner through a camera while down or dead.
+    spectate: bool,
+    /// After a cutscene or mission start, offer to jump to the host.
+    catch_up: bool,
+}
+
+/// A setting that can be changed in the game (Settings menu, `mod coop set`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Set {
+    Port(u16),
+    DownHealth(i32),
+    BleedOut(u32),
+    Spectate(bool),
+    CatchUp(bool),
+    Key(KeyFor, u32),
+}
+
+/// Which key a [`Set::Key`] changes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum KeyFor {
+    Menu,
+    Mark,
+    Interact,
+    Ping,
+}
+
+impl KeyFor {
+    const ALL: [KeyFor; 4] = [KeyFor::Menu, KeyFor::Mark, KeyFor::Interact, KeyFor::Ping];
+
+    fn name(self) -> &'static str {
+        match self {
+            KeyFor::Menu => "menu_key",
+            KeyFor::Mark => "mark_key",
+            KeyFor::Interact => "interact_key",
+            KeyFor::Ping => "ping_key",
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            KeyFor::Menu => "Menu key (after a restart)",
+            KeyFor::Mark => "Mark-a-bug key",
+            KeyFor::Interact => "Interact key (revive, ride, accept)",
+            KeyFor::Ping => "Ping key (look here)",
+        }
+    }
+}
+
+/// Keys offered in the Settings menu; `mod coop set` takes any key name.
+const MENU_KEYS: &[&str] = &["F1", "F2", "F3", "F4", "F9", "Home", "End", "Insert", "Delete", "PageUp", "PageDown", "B", "E", "G", "H", "J", "K", "L", "N", "U", "Y", "Z"];
+
+/// `mod coop set <setting> <value>`.
+fn parse_set(name: &str, value: &str) -> Result<Set, String> {
+    let on = |v: &str| match v.to_ascii_lowercase().as_str() {
+        "on" | "true" | "yes" => Ok(true),
+        "off" | "false" | "no" => Ok(false),
+        _ => Err(format!("{name} on or off")),
+    };
+    let key = |v: &str| key_by_name(v).ok_or_else(|| format!("{v:?} is not a key: F1-F12, Home, End, Insert, Delete, PageUp, PageDown, Pause, a letter or a digit"));
+    Ok(match name.to_ascii_lowercase().as_str() {
+        "port" => Set::Port(value.parse::<u16>().ok().filter(|p| *p != 0).ok_or("the port is a number, 1 to 65535")?),
+        "down_health" => Set::DownHealth(value.parse::<i32>().ok().filter(|h| (0..=10_000).contains(h)).ok_or("down_health is 0 (at 1 health) to 10000")?),
+        "bleed_out" => Set::BleedOut(value.parse::<u32>().ok().filter(|s| (10..=600).contains(s)).ok_or("bleed_out is 10 to 600 seconds")?),
+        "spectate" => Set::Spectate(on(value)?),
+        "catch_up" => Set::CatchUp(on(value)?),
+        n => match KeyFor::ALL.iter().find(|k| k.name() == n) {
+            Some(k) => Set::Key(*k, key(value)?),
+            None => return Err("set port|down_health|bleed_out|spectate|catch_up|menu_key|mark_key|interact_key|ping_key <value>".into()),
+        },
+    })
+}
+
+impl Settings {
+    fn key(&self, k: KeyFor) -> u32 {
+        match k {
+            KeyFor::Menu => self.menu_key,
+            KeyFor::Mark => self.mark_key,
+            KeyFor::Interact => self.interact_key,
+            KeyFor::Ping => self.ping_key,
+        }
+    }
+
+    /// Applies `set`; gives what changed, for the player.
+    fn apply(&mut self, set: Set) -> String {
+        match set {
+            Set::Port(p) => {
+                self.port = p;
+                format!("you host on UDP port {p} from the next session")
+            }
+            Set::DownHealth(h) => {
+                self.down_health = h;
+                if h == 0 { "you go down at 1 health, or when a hit would kill you".into() } else { format!("you go down at {h} health, or when a hit would kill you") }
+            }
+            Set::BleedOut(s) => {
+                self.bleed_out_secs = s;
+                format!("a downed player lasts {s} s")
+            }
+            Set::Spectate(on) => {
+                self.spectate = on;
+                format!("watching your partner while down: {}", on_off(on))
+            }
+            Set::CatchUp(on) => {
+                self.catch_up = on;
+                format!("offer to jump to the host after cutscenes: {}", on_off(on))
+            }
+            Set::Key(k, code) => {
+                match k {
+                    KeyFor::Menu => self.menu_key = code,
+                    KeyFor::Mark => self.mark_key = code,
+                    KeyFor::Interact => self.interact_key = code,
+                    KeyFor::Ping => self.ping_key = code,
+                }
+                format!("{} is now {}{}", k.name(), key_name(code), if k == KeyFor::Menu { " (after the game restarts)" } else { "" })
+            }
+        }
+    }
 }
 
 /// One of the host's rules, by name.
@@ -295,6 +437,9 @@ impl Settings {
             hud: s.get_parsed("hud").unwrap_or(true),
             down_health: s.get_parsed::<i32>("down_health").unwrap_or(0).clamp(0, 10_000),
             bleed_out_secs: s.get_parsed::<u32>("bleed_out").unwrap_or(team::BLEED_OUT.as_secs() as u32).clamp(10, 600),
+            ping_key: s.get("ping_key").and_then(key_by_name).unwrap_or(vk::key('j')),
+            spectate: s.get_parsed("spectate").unwrap_or(true),
+            catch_up: s.get_parsed("catch_up").unwrap_or(true),
         }
     }
 
@@ -330,6 +475,9 @@ impl Settings {
         s.set("hud", self.hud);
         s.set("down_health", self.down_health);
         s.set("bleed_out", self.bleed_out_secs);
+        s.set("ping_key", key_name(self.ping_key));
+        s.set("spectate", self.spectate);
+        s.set("catch_up", self.catch_up);
         if let Err(e) = s.save() {
             dlog!(Warn, "mod", "settings not saved: {e}");
         }
@@ -338,7 +486,7 @@ impl Settings {
     /// For the log. The session code itself is left out.
     fn describe(&self) -> String {
         format!(
-            "name {:?}, role {}, session code {}, port {}, last join {:?}, follow host world {}, log level {}, menu key {}, mark key {}, interact key {}, hud {}, down at {} health, bleed out {} s; rules when hosting: {}",
+            "name {:?}, role {}, session code {}, port {}, last join {:?}, follow host world {}, log level {}, menu key {}, mark key {}, interact key {}, ping key {}, hud {}, down at {} health, bleed out {} s, spectate {}, catch up {}; rules when hosting: {}",
             self.name,
             role_word(self.role),
             if self.code.is_empty() { "none" } else { "set" },
@@ -349,9 +497,12 @@ impl Settings {
             key_name(self.menu_key),
             key_name(self.mark_key),
             key_name(self.interact_key),
+            key_name(self.ping_key),
             on_off(self.hud),
             if self.down_health > 0 { self.down_health.to_string() } else { "1 (auto)".into() },
             self.bleed_out_secs,
+            on_off(self.spectate),
+            on_off(self.catch_up),
             describe_rules(self.rules())
         )
     }
@@ -467,6 +618,8 @@ struct Coop {
     /// The rules last seen in play, to log when they change.
     rules_seen: Option<Rules>,
     selftest: Option<selftest::SelfTest>,
+    /// Getting together, spectating, story, signals, gifts, driver swap.
+    features: feature::Features,
     last_send: Option<Instant>,
     last_role_check: Option<Instant>,
     /// The role this game plays now (chosen, or from its model).
@@ -489,6 +642,12 @@ struct Coop {
     local_scene: bool,
     /// The partner has been quiet since then.
     quiet_since: Option<Instant>,
+    /// The partner's name, as last heard (for the summary).
+    partner_name: String,
+    /// The log's error and warning counts when the session started.
+    counts_at_start: [u64; 5],
+    /// When the link dropped with the stand-in kept waiting (see `HOLD_FOR`).
+    held_since: Option<Instant>,
 }
 
 static COOP: Mutex<Option<Coop>> = Mutex::new(None);
@@ -502,6 +661,11 @@ fn coop() -> MutexGuard<'static, Option<Coop>> {
 enum Action {
     Host { port: Option<u16>, code: Option<String> },
     Join { address: String, code: Option<String> },
+    /// Host with hole punching towards the friend's address (no port
+    /// forwarding needed when their router plays along).
+    HostPunch { friend: String },
+    /// Join from the default port, so the host's punches reach this end.
+    JoinPunch { address: String },
     Leave,
     Role(Option<Role>),
     Name(String),
@@ -512,6 +676,10 @@ enum Action {
     ResetMe,
     SelfTest,
     GoToPartner,
+    /// Words for one of the features (see `feature.rs`).
+    Feature(Vec<String>),
+    /// A setting changed from the Settings menu or `mod coop set`.
+    Set(Set),
     Status,
     LogInfo,
     LogLevel(Level),
@@ -536,6 +704,7 @@ fn main(m: Mod) {
         hud: hud::Hud::default(),
         rules_seen: None,
         selftest: None,
+        features: feature::Features::default(),
         last_send: None,
         last_role_check: None,
         role: None,
@@ -553,6 +722,9 @@ fn main(m: Mod) {
         had_player: None,
         local_scene: false,
         quiet_since: None,
+        partner_name: String::new(),
+        counts_at_start: [0; 5],
+        held_since: None,
     };
     header(&m, &c);
     let menu_key = c.settings.menu_key;
@@ -610,7 +782,17 @@ fn header(m: &Mod, c: &Coop) {
     dlog!(Info, "mod", "log level {}; {} opens the menu, {} marks a moment in both players' logs", debug::level().name(), key_name(c.settings.menu_key), key_name(c.settings.mark_key));
 }
 
-const USAGE: &str = "mod coop [status | host [port] [code] | join <address[:port]> [code] | leave | role jason|lucia|auto | name <name> | code <code>|none | sync on|off | rule ff|wanted|revive|money on|off | hud on|off | reset | selftest | tp | mark [note] | dump | log [level <error|warn|info|debug|trace> | tail [lines] | new]]";
+/// This build: the package version and when it was built, sent in the
+/// handshake so two different builds are named when they meet.
+fn version() -> String {
+    format!("{}+{}", env!("CARGO_PKG_VERSION"), env!("COOP_BUILD_UNIX"))
+}
+
+/// The first words of the built-in commands; any other first word goes to
+/// the features.
+const BUILT_IN: &[&str] = &["punch", "set", "status", "host", "join", "leave", "role", "name", "code", "sync", "rule", "hud", "reset", "unstick", "selftest", "self-test", "test", "tp", "mark", "dump", "log"];
+
+const USAGE: &str = "mod coop [status | set <setting> <value> | punch host <friend ip> | punch join <host ip> | bring | accept | decline | catchup | ping | say <n> | give health|ammo|weapon | wheel | switch | spectate on|off | host [port] [code] | join <address[:port]> [code] | leave | role jason|lucia|auto | name <name> | code <code>|none | sync on|off | rule ff|wanted|revive|money on|off | hud on|off | reset | selftest | tp | mark [note] | dump | log [level <error|warn|info|debug|trace> | tail [lines] | new]]";
 
 fn parse_command(args: &str) -> Result<Action, String> {
     let words: Vec<&str> = args.split_whitespace().collect();
@@ -623,6 +805,9 @@ fn parse_command(args: &str) -> Result<Action, String> {
         ["host", p, code] => Action::Host { port: Some(port(p)?), code: Some((*code).to_owned()) },
         ["join", address] => Action::Join { address: (*address).to_owned(), code: None },
         ["join", address, code] => Action::Join { address: (*address).to_owned(), code: Some((*code).to_owned()) },
+        ["punch", "host", friend] => Action::HostPunch { friend: (*friend).to_owned() },
+        ["punch", "join", address] => Action::JoinPunch { address: (*address).to_owned() },
+        ["punch", ..] => return Err("punch host <your friend's IP> | punch join <the host's IP>: both of you at the same time, no port forwarding".into()),
         ["leave"] => Action::Leave,
         ["role", "auto"] => Action::Role(None),
         ["role", who] => Action::Role(Some(Role::parse(who).ok_or_else(|| "role jason, lucia or auto".to_owned())?)),
@@ -643,6 +828,9 @@ fn parse_command(args: &str) -> Result<Action, String> {
         ["log", "tail"] => Action::LogTail(20),
         ["log", "tail", n] => Action::LogTail(n.parse().map_err(|_| "log tail <number of lines>".to_owned())?),
         ["log", "new"] => Action::LogNew,
+        ["set", name, value] => Action::Set(parse_set(name, value)?),
+        ["set", ..] => return Err(parse_set("", "").unwrap_err()),
+        [first, ..] if !BUILT_IN.contains(&first.to_ascii_lowercase().as_str()) => Action::Feature(words.iter().map(|w| (*w).to_owned()).collect()),
         _ => return Err(usage()),
     })
 }
@@ -699,7 +887,7 @@ fn run(m: &Mod, action: Action) -> Result<String, String> {
                 c.settings.code = coop_net::clean_code(&code);
             }
             c.settings.save(m);
-            let me = Me { name: c.settings.name.clone(), role: c.role, code: c.settings.code.clone() };
+            let me = Me { name: c.settings.name.clone(), role: c.role, code: c.settings.code.clone(), version: version() };
             let (drive, timing) = link();
             let s = Session::host_on(c.settings.port, me, timing, drive).map_err(|e| {
                 dlog!(Warn, "net", "can't listen on UDP port {}: {e} ({:?})", c.settings.port, e.kind());
@@ -722,7 +910,7 @@ fn run(m: &Mod, action: Action) -> Result<String, String> {
             }
             c.settings.last_join = Some(address.clone());
             c.settings.save(m);
-            let me = Me { name: c.settings.name.clone(), role: c.role, code: c.settings.code.clone() };
+            let me = Me { name: c.settings.name.clone(), role: c.role, code: c.settings.code.clone(), version: version() };
             let (drive, timing) = link();
             let s = Session::join_on(addr, me, timing, drive).map_err(|e| {
                 dlog!(Warn, "net", "can't open a UDP socket: {e} ({:?})", e.kind());
@@ -731,6 +919,34 @@ fn run(m: &Mod, action: Action) -> Result<String, String> {
             dlog!(Info, "net", "joining {addr} ({address:?}) as {} ({:?}) from local UDP port {}", c.settings.name, c.role, s.port());
             start_session(c, s);
             Ok(format!("joining {addr}..."))
+        }
+        Action::HostPunch { friend } => {
+            let peer = parse_address(&friend, DEFAULT_PORT).inspect_err(|e| dlog!(Warn, "net", "punch host {friend:?}: {e}"))?;
+            end_session(m, c, "a new session was started");
+            let me = Me { name: c.settings.name.clone(), role: c.role, code: c.settings.code.clone(), version: version() };
+            let (drive, timing) = link();
+            let s = Session::host_punch(c.settings.port, me, timing, drive, peer).map_err(|e| {
+                dlog!(Warn, "net", "can't listen on UDP port {}: {e} ({:?})", c.settings.port, e.kind());
+                format!("can't listen on UDP port {}: {e}", c.settings.port)
+            })?;
+            dlog!(Info, "net", "hosting on UDP port {} with hole punching towards the friend (address kept out of the log)", s.port());
+            start_session(c, s);
+            Ok("hosting without port forwarding: your friend picks \"Join without port forwarding\" with your public IP, now".into())
+        }
+        Action::JoinPunch { address } => {
+            let addr = parse_address(&address, DEFAULT_PORT).inspect_err(|e| dlog!(Warn, "net", "punch join: {e}"))?;
+            end_session(m, c, "a new session was started");
+            c.settings.last_join = Some(address.clone());
+            c.settings.save(m);
+            let me = Me { name: c.settings.name.clone(), role: c.role, code: c.settings.code.clone(), version: version() };
+            let (drive, timing) = link();
+            let s = Session::join_punch(addr, DEFAULT_PORT, me, timing, drive).map_err(|e| {
+                dlog!(Warn, "net", "can't open a UDP socket: {e} ({:?})", e.kind());
+                format!("can't open a UDP socket: {e}")
+            })?;
+            dlog!(Info, "net", "joining with hole punching from local UDP port {}", s.port());
+            start_session(c, s);
+            Ok(format!("joining {addr} without port forwarding..."))
         }
         Action::Leave => {
             if c.session.is_none() {
@@ -783,6 +999,8 @@ fn run(m: &Mod, action: Action) -> Result<String, String> {
         }
         Action::ResetMe => {
             let me = game::player_ped(m).ok_or("you are not in the world yet")?;
+            // A spectator camera left on would hold the view.
+            c.features.spectate.reset(m, Some(me));
             Ok(c.team.reset_player(m, me))
         }
         Action::SelfTest => {
@@ -828,6 +1046,16 @@ fn run(m: &Mod, action: Action) -> Result<String, String> {
             Ok(format!("new log: {}", path.map_or_else(|| "(no file)".into(), |p| p.display().to_string())))
         }
         Action::Mark(note) => Ok(mark(m, c, &note)),
+        Action::Set(set) => {
+            let text = c.settings.apply(set);
+            c.settings.save(m);
+            dlog!(Info, "settings", "{set:?}: {text}");
+            Ok(text)
+        }
+        Action::Feature(words) => {
+            let words: Vec<&str> = words.iter().map(String::as_str).collect();
+            c.features.all().into_iter().find_map(|f| f.command(&words)).unwrap_or_else(|| Err(USAGE.to_owned()))
+        }
         Action::Dump => {
             let d = dump(m, c);
             dlog!(Info, "dump", "asked for:\n{d}");
@@ -838,6 +1066,7 @@ fn run(m: &Mod, action: Action) -> Result<String, String> {
 
 fn start_session(c: &mut Coop, s: Session) {
     c.session = Some(s);
+    c.counts_at_start = debug::counts();
     c.session_started = Some(Instant::now());
     c.stats_before = NetStats::default();
     c.last_stats = Some(Instant::now());
@@ -852,13 +1081,35 @@ fn end_session(m: &Mod, c: &mut Coop, why: &str) {
         dlog!(Info, "net", "session over ({why}) after {:.0} s; totals: {}", c.session_started.map_or(0.0, |t| t.elapsed().as_secs_f32()), stats_line(&s.stats(), s.send_errors()));
         dlog!(Info, "partner", "stand-in totals: {:?}", c.partner.counts);
         dlog!(Info, "team", "team totals: {:?}", c.team.counts);
+        let counts = debug::counts();
+        let input = summary::Input {
+            secs: c.session_started.map_or(0.0, |t| t.elapsed().as_secs_f32()),
+            me: &c.settings.name,
+            partner: &c.partner_name,
+            hosting: s.hosting(),
+            net: &s.stats(),
+            send_errors: s.send_errors(),
+            team: &c.team.counts,
+            stand_in: &c.partner.counts,
+            features: c.features.all_ref().iter().map(|f| (f.name(), f.describe())).collect(),
+            marks: c.marks,
+            warnings: counts[1].saturating_sub(c.counts_at_start[1]),
+            errors: counts[0].saturating_sub(c.counts_at_start[0]),
+        };
+        for line in summary::report(&input) {
+            dlog!(Info, "summary", "{line}");
+        }
         s.close();
         drain_trace(&s);
     }
     c.session_started = None;
+    c.held_since = None;
     let me = game::player_ped(m);
     c.partner.remove(m, me);
     c.team.reset(m, me);
+    for f in c.features.all() {
+        f.reset(m, me);
+    }
     c.hud.clear(m);
     c.world.release(m);
     c.warned_same_role = false;
@@ -967,6 +1218,9 @@ fn dump(m: &Mod, c: &Coop) -> String {
         }
     }
     out.push(format!("stand-in totals: {:?}", c.partner.counts));
+    for f in c.features.all_ref() {
+        out.push(format!("{}: {}", f.name(), f.describe()));
+    }
     out.push(format!("team: down {}, rules in play {:?}; totals {:?}", c.team.downed(), c.rules_seen.map(describe_rules), c.team.counts));
     out.push(format!("this game's clock {:?}, weather {:?}", world::clock(m), world::weather(m)));
     out.push(format!("log: {}", debug::summary().replace('\n', "; ")));
@@ -1028,6 +1282,7 @@ fn tick(m: &Mod, menu: &mut Menu, typing: &mut Option<Typing>) {
                         Field::Address => c.settings.last_join.clone().unwrap_or_default(),
                         Field::Name => c.settings.name.clone(),
                         Field::Code => c.settings.code.clone(),
+                        Field::PunchFriend | Field::PunchHost => String::new(),
                     };
                     dlog!(Info, "menu", "typing into {field:?}");
                     m.want_text(true);
@@ -1051,18 +1306,26 @@ fn tick(m: &Mod, menu: &mut Menu, typing: &mut Option<Typing>) {
 
 /// The code and the address stay out of the log (logs get shared).
 fn done_is_private(f: Field) -> bool {
-    matches!(f, Field::Code | Field::Address)
+    matches!(f, Field::Code | Field::Address | Field::PunchFriend | Field::PunchHost)
 }
 
 /// Every native this mod uses, looked up once in this game build.
 fn check_natives(m: &Mod) {
-    let missing: Vec<&str> = world::NATIVES.iter().filter(|(_, hash)| !m.native_exists(*hash)).map(|(name, _)| *name).collect();
+    let mut all: Vec<(&str, u64)> = world::NATIVES.to_vec();
+    if let Some(c) = coop().as_ref() {
+        for f in c.features.all_ref() {
+            all.extend_from_slice(f.natives());
+        }
+    }
+    all.sort_unstable();
+    all.dedup();
+    let missing: Vec<&str> = all.iter().filter(|(_, hash)| !m.native_exists(*hash)).map(|(name, _)| *name).collect();
     // ViceHook makes peds and cars itself (`spawnPed` / `spawnVehicle`).
     let missing: Vec<&str> = missing.into_iter().filter(|n| !(vicehook::active() && matches!(*n, "CREATE_PED" | "CREATE_VEHICLE"))).collect();
     if missing.is_empty() {
-        dlog!(Info, "native", "all {} natives the mod uses are in this game build", world::NATIVES.len());
+        dlog!(Info, "native", "all {} natives the mod uses are in this game build", all.len());
     } else {
-        dlog!(Warn, "native", "{} of {} natives are missing in this game build: {}", missing.len(), world::NATIVES.len(), missing.join(", "));
+        dlog!(Warn, "native", "{} of {} natives are missing in this game build: {}", missing.len(), all.len(), missing.join(", "));
     }
 }
 
@@ -1120,12 +1383,20 @@ fn frame(m: &Mod, c: &mut Coop) {
 
     let Some(session) = &c.session else {
         c.hud.clear(m);
+        for f in c.features.all() {
+            f.idle(m, me);
+        }
         snapshot(m, c, None);
         return;
     };
     drain_trace(session);
     let rules = rules_now(c, &session.view());
     let partner_name = session.view().partner.map_or_else(|| "your partner".to_owned(), |p| p.name);
+    if partner_name != "your partner" {
+        c.partner_name.clone_from(&partner_name);
+    }
+    // Events for the features, handed over once the frame is known.
+    let mut for_features = Vec::new();
     for event in session.events() {
         match event {
             Event::Joined { name, role } => {
@@ -1135,16 +1406,36 @@ fn frame(m: &Mod, c: &mut Coop) {
                 m.log(&text);
                 c.warned_same_role = false;
                 c.last_offset = None;
+                if c.held_since.take().is_some() {
+                    dlog!(Info, "net", "{name} came back: their stand-in carries on");
+                }
+                let theirs = session.view().partner.map(|p| p.version).unwrap_or_default();
+                if theirs != version() {
+                    let them = if theirs.is_empty() { "an older build".to_owned() } else { theirs };
+                    dlog!(Warn, "net", "{name} runs gta6coop {them}, you run {}: same protocol, but not the same build", version());
+                    m.notify(&format!("co-op: {name} runs a different build ({them}; you {}). It may misbehave: use the same one.", version()), 10_000);
+                }
             }
             Event::Left { name, reason } => {
                 let text = format!("co-op: {name} {reason}");
                 dlog!(Info, "net", "{name} left: {reason}");
                 m.notify(&text, 6000);
                 m.log(&text);
-                c.partner.remove(m, me);
+                if reason == "connection lost" {
+                    // They may come back: keep their stand-in waiting.
+                    c.partner.hold(m);
+                    c.held_since = Some(Instant::now());
+                    dlog!(Info, "net", "keeping {name}'s stand-in waiting for {} s", HOLD_FOR.as_secs());
+                } else {
+                    c.partner.remove(m, me);
+                    c.held_since = None;
+                }
                 c.hud.clear(m);
                 c.world.release(m);
                 c.them_seen = None;
+                for f in c.features.all() {
+                    f.reset(m, me);
+                }
             }
             Event::Hit { amount, weapon } => c.team.on_hit(m, me, rules, amount, weapon, &partner_name),
             Event::Revived => c.team.on_revived(m, me, &partner_name),
@@ -1160,6 +1451,10 @@ fn frame(m: &Mod, c: &mut Coop) {
                 let d = dump(m, c);
                 dlog!(Info, "dump", "at mark #{id} by {name}:\n{d}");
                 debug::flush();
+            }
+            e @ (Event::Asked { .. } | Event::Answered { .. } | Event::Signal(_) | Event::Gift(_)) => {
+                dlog!(Debug, "net", "for the features: {e:?}");
+                for_features.push(e);
             }
             Event::Failed(why) => {
                 dlog!(Warn, "net", "session failed: {why}");
@@ -1177,7 +1472,25 @@ fn frame(m: &Mod, c: &mut Coop) {
         return;
     }
     if view.status != Status::Connected {
+        if let Some(since) = c.held_since
+            && since.elapsed() >= HOLD_FOR
+        {
+            dlog!(Info, "net", "the partner did not come back in {} s: removing their stand-in", HOLD_FOR.as_secs());
+            c.partner.remove(m, me);
+            c.held_since = None;
+        }
         c.hud.clear(m);
+        if c.partner.held()
+            && let Some(since) = c.held_since
+        {
+            let left = HOLD_FOR.saturating_sub(since.elapsed()).as_secs();
+            let mut p = larp_mod_api::panel::Panel::new(30);
+            p.text(format!(" Link lost: waiting for {} to come back ({left} s)", c.partner_name), Tone::Warn);
+            m.show_panel(larp_mod_api::panel::Surface::Hud, &p);
+        }
+        for f in c.features.all() {
+            f.idle(m, me);
+        }
         snapshot(m, c, None);
         return;
     }
@@ -1251,7 +1564,36 @@ fn frame(m: &Mod, c: &mut Coop) {
         interact: m.key_pressed(c.settings.interact_key),
         key: &key,
     };
-    let prompt = c.team.step(m, session, &ctx);
+    let mut prompt = c.team.step(m, session, &ctx);
+    if let Some(p) = partner {
+        let f = feature::Frame {
+            me,
+            me_state: c.me_state.as_ref(),
+            session,
+            partner: p,
+            them,
+            hosting: view.hosting,
+            local_scene,
+            stand_in: c.partner.ped(),
+            their_car: c.partner.car(),
+            downed: c.team.downed(),
+            rules,
+            // The team's revive or ride prompt, when shown, has the key.
+            interact: ctx.interact && prompt.is_none(),
+            settings: &c.settings,
+        };
+        for feature in c.features.all() {
+            for e in &for_features {
+                feature.on_event(m, &f, e);
+            }
+            // The most urgent line shows: the team's first, then each feature's.
+            if let Some(line) = feature.step(m, &f)
+                && prompt.as_ref().is_none_or(|p| line.1 && !p.1)
+            {
+                prompt = Some(line);
+            }
+        }
+    }
     // The self-test's results have the corner panel while they show.
     if c.selftest.is_none() {
         let info = partner.map(|_| hud::Info { name: &partner_name, them, me: c.me_state.as_ref(), stand_in: c.partner.ped(), prompt });
@@ -1348,11 +1690,24 @@ fn build_menu(ui: &mut larp_mod_api::menu::Ui, c: &mut Coop, actions: &mut Vec<A
     if ui.button("Join an address...") {
         *begin = Some(Field::Address);
     }
+    ui.submenu("No port forwarding (both at once)", |ui| {
+        ui.info("How", "each types the other's public IP");
+        if ui.button("Host: type your friend's IP...") {
+            *begin = Some(Field::PunchFriend);
+        }
+        if ui.button("Join: type the host's IP...") {
+            *begin = Some(Field::PunchHost);
+        }
+    });
     if c.session.is_some() && ui.button("Leave the session") {
         actions.push(Action::Leave);
     }
     if ui.button("Go to my partner") {
         actions.push(Action::GoToPartner);
+    }
+    let connected = c.session.as_ref().is_some_and(|s| s.view().partner.is_some());
+    for f in c.features.all() {
+        f.menu(ui, connected);
     }
     ui.separator();
     let mut index = match c.settings.role {
@@ -1399,6 +1754,42 @@ fn build_menu(ui: &mut larp_mod_api::menu::Ui, c: &mut Coop, actions: &mut Vec<A
         let at = c.team.threshold(s.max_health);
         ui.info("Your health", format!("{} of {} (down at {at})", s.health, s.max_health));
     }
+    let settings = &c.settings;
+    ui.submenu("Settings", |ui| {
+        let mut port = i32::from(settings.port);
+        if ui.number("Host on UDP port", &mut port, 1024, 65535, 1) {
+            actions.push(Action::Set(Set::Port(u16::try_from(port).unwrap_or(DEFAULT_PORT))));
+        }
+        let mut down = settings.down_health;
+        if ui.number("Go down at health (0: at 1)", &mut down, 0, 500, 10) {
+            actions.push(Action::Set(Set::DownHealth(down)));
+        }
+        let mut bleed = i32::try_from(settings.bleed_out_secs).unwrap_or(45);
+        if ui.number("Bleed out after (s)", &mut bleed, 10, 600, 5) {
+            actions.push(Action::Set(Set::BleedOut(u32::try_from(bleed).unwrap_or(45))));
+        }
+        let mut spectate = settings.spectate;
+        if ui.toggle("Watch partner while down", &mut spectate) {
+            actions.push(Action::Set(Set::Spectate(spectate)));
+        }
+        let mut catch_up = settings.catch_up;
+        if ui.toggle("Offer to jump to host after cutscenes", &mut catch_up) {
+            actions.push(Action::Set(Set::CatchUp(catch_up)));
+        }
+        for k in KeyFor::ALL {
+            let now = key_name(settings.key(k));
+            let mut options: Vec<&str> = MENU_KEYS.to_vec();
+            if !options.contains(&now.as_str()) {
+                options.insert(0, &now);
+            }
+            let mut index = options.iter().position(|o| *o == now).unwrap_or(0);
+            if ui.choice(k.label(), &mut index, &options)
+                && let Some(code) = options.get(index).and_then(|o| key_by_name(o))
+            {
+                actions.push(Action::Set(Set::Key(k, code)));
+            }
+        }
+    });
     ui.separator();
     if ui.button("Reset my player (unfreeze, heal)") {
         actions.push(Action::ResetMe);
@@ -1458,7 +1849,18 @@ mod tests {
         assert_eq!(parse_command("hud off"), Ok(Action::Hud(false)));
         assert_eq!(parse_command("reset"), Ok(Action::ResetMe));
         assert_eq!(parse_command("selftest"), Ok(Action::SelfTest));
-        assert!(parse_command("dance").is_err());
+        assert_eq!(parse_command("dance now"), Ok(Action::Feature(vec!["dance".into(), "now".into()])));
+        assert!(parse_command("role").is_err(), "a built-in word stays built in");
+        assert_eq!(parse_command("punch host 1.2.3.4"), Ok(Action::HostPunch { friend: "1.2.3.4".into() }));
+        assert_eq!(parse_command("punch join 1.2.3.4"), Ok(Action::JoinPunch { address: "1.2.3.4".into() }));
+        assert!(parse_command("punch").is_err());
+        assert_eq!(parse_command("set down_health 40"), Ok(Action::Set(Set::DownHealth(40))));
+        assert_eq!(parse_command("set bleed_out 60"), Ok(Action::Set(Set::BleedOut(60))));
+        assert_eq!(parse_command("set spectate off"), Ok(Action::Set(Set::Spectate(false))));
+        assert_eq!(parse_command("set ping_key K"), Ok(Action::Set(Set::Key(KeyFor::Ping, vk::key('k')))));
+        assert!(parse_command("set bleed_out 5").is_err());
+        assert!(parse_command("set nothing 1").is_err());
+        assert!(parse_command("set").is_err());
     }
 
     #[test]

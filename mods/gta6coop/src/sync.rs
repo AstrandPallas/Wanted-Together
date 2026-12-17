@@ -76,13 +76,14 @@ pub fn sample(m: &Mod, me: Guid, latch: &mut Latch) -> Option<PlayerState> {
         flags |= f::SHOOTING;
     }
     let aim = if aiming || shots > 0 { aim.or_else(|| world::aim_point(m)).map(arr) } else { None };
+    let scene = world::watching_scene(m);
     Some(PlayerState {
         pos: arr(pos),
         vel: arr(world::velocity(m, me).unwrap_or(Vector3::new(0.0, 0.0, 0.0))),
         heading: world::heading(m, me).unwrap_or(0.0),
         model: world::model_of(m, me).unwrap_or(0),
         vehicle,
-        scene: world::watching_scene(m),
+        scene,
         dead: world::is_dead(m, me),
         flags,
         weapon: world::weapon(m, me),
@@ -92,6 +93,11 @@ pub fn sample(m: &Mod, me: Guid, latch: &mut Latch) -> Option<PlayerState> {
         max_health: world::max_health(m, me).unwrap_or(0),
         wanted: world::wanted(m, me).unwrap_or(0),
         waypoint: world::waypoint(m).map(arr),
+        // Loading, paused, cutscene or mission: see `story.rs`.
+        activity: crate::story::activity(m, scene),
+        // This build has no native to read armour (no GET_PED_ARMOUR in the
+        // catalogue), so none is sent.
+        armour: 0,
     })
 }
 

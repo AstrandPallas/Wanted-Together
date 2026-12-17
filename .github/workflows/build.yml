@@ -1,0 +1,79 @@
+# Builds the mod on every push and pull request, so a friend can download
+# it instead of installing Rust.
+#
+# - Every run: lint, test, release build, and a zip `gta6coop-<short sha>.zip`
+#   uploaded as a workflow artifact (Actions tab -> the run -> Artifacts).
+# - A pushed tag `v*` (for example `git tag v0.2.0 && git push origin v0.2.0`)
+#   also publishes a GitHub Release with that zip attached.
+name: build
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+
+jobs:
+  build:
+    runs-on: windows-latest
+    # Write access only so a tag can publish a Release; a pull request from
+    # a fork still gets a read-only token.
+    permissions:
+      contents: write
+    env:
+      CARGO_TERM_COLOR: always
+    steps:
+      - uses: actions/checkout@v4
+
+      # The workspace needs Rust 1.88+ (edition 2024, let-chains).
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - uses: Swatinem/rust-cache@v2
+
+      # Plain clippy: the vendored crate has a warning we don't own, so
+      # warnings are shown but don't fail the build.
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets
+
+      - name: Test
+        run: cargo test --workspace
+
+      - name: Build release
+        run: cargo build --release -p gta6coop -p coop-bot
+
+      # The DLL is the mod; ViceHook loads it under the name gta6coop.asi.
+      - name: Package
+        id: package
+        shell: pwsh
+        run: |
+          $sha = "${{ github.sha }}".Substring(0, 7)
+          $name = "gta6coop-$sha"
+          $dir = "dist\$name"
+          New-Item -ItemType Directory -Force $dir | Out-Null
+          Copy-Item target\release\gta6coop.dll "$dir\gta6coop.asi"
+          Copy-Item target\release\gta6coop.pdb "$dir\gta6coop.pdb"
+          Copy-Item target\release\coop-bot.exe "$dir\coop-bot.exe"
+          Copy-Item README.md, LICENSE "$dir\"
+          Copy-Item .github\INSTALL.txt "$dir\INSTALL.txt"
+          Compress-Archive -Path "$dir\*" -DestinationPath "dist\$name.zip"
+          "name=$name" >> $env:GITHUB_OUTPUT
+
+      # The artifact is the folder; GitHub zips it for download, so the
+      # download is gta6coop-<sha>.zip with the files at its top level.
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.package.outputs.name }}
+          path: dist/${{ steps.package.outputs.name }}/
+          if-no-files-found: error
+
+      # Only for a tag such as v0.2.0: a GitHub Release with the zip.
+      - name: Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: dist/${{ steps.package.outputs.name }}.zip
+          generate_release_notes: true
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

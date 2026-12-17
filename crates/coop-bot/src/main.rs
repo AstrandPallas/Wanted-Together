@@ -22,7 +22,7 @@ use std::path::PathBuf;
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
-use coop_net::{DEFAULT_PORT, Drive, Event, Me, PROTOCOL, PlayerState, Role, Rules, Session, Status, Timing, Vehicle, WorldState, clean_code, clean_name, clean_note, flags, wall_ms};
+use coop_net::{Ask, DEFAULT_PORT, Drive, Event, Gift, LINES, Me, PROTOCOL, PlayerState, Role, Rules, Session, Signal, Status, Timing, Vehicle, WorldState, activity, clean_code, clean_name, clean_note, flags, wall_ms};
 
 /// Story protagonist model hashes, as the mod has them (`world.rs`).
 const JASON: u64 = 0xfbf1_dae4_1545_b75d;
@@ -47,6 +47,14 @@ const MAX_HEALTH: i32 = 200;
 const JUMP_FOR: Duration = Duration::from_millis(700);
 /// A pistol, for `weapon` without a hash.
 const PISTOL: u32 = 0x362c_337e;
+/// The bot's most armour.
+const MAX_ARMOUR: i32 = 100;
+/// Ammo in a `give ammo` or `give weapon` without a number.
+const GIFT_AMMO: i32 = 60;
+/// How long the bot "thinks" before agreeing to come to the player.
+const BRING_AFTER: Duration = Duration::from_secs(2);
+/// How far ahead of the bot `ping` marks a spot.
+const PING_AHEAD: f32 = 10.0;
 
 /// One step of the `tour`: the commands it runs, how long it lasts, and
 /// what the player should see.
@@ -71,6 +79,12 @@ const TOUR: &[Step] = &[
     Step { name: "waypoint", cmds: &["waypoint"], secs: 10, see: "a waypoint blip 60 m north of you, with its name" },
     Step { name: "down", cmds: &["waypoint off", "down on"], secs: 30, see: "it kneels, DOWN over its head; walk up and press H to revive it" },
     Step { name: "riding", cmds: &["down off", "ride"], secs: 30, see: "get in a car and drive: it sits beside you in it" },
+    Step { name: "quick line", cmds: &["follow", "say 4"], secs: 8, see: "its quick line \"On my way\" on your screen" },
+    Step { name: "ping", cmds: &["ping"], secs: 10, see: "a marker on a spot 10 m ahead of it" },
+    Step { name: "gift", cmds: &["give health 50"], secs: 8, see: "it gives you 50 health (shown even when you are full)" },
+    Step { name: "bring", cmds: &["still", "bring"], secs: 20, see: "it asks you to come to it: walk off a little, then say yes: you are moved to where it stands" },
+    Step { name: "mission", cmds: &["follow", "activity mission"], secs: 8, see: "its label says it is in a mission" },
+    Step { name: "free roam", cmds: &["activity free"], secs: 6, see: "its label is back to free roaming" },
     Step { name: "done", cmds: &["follow"], secs: 1, see: "back to following. Send both logs" },
 ];
 
@@ -191,8 +205,29 @@ enum Cmd {
     Money(i32),
     Rule(String, bool),
     Tour(bool),
+    /// Ask the player to come to the bot.
+    Bring,
+    /// Mark a spot ahead of the bot on the player's map.
+    Ping,
+    /// Send one of [`LINES`].
+    Say(u8),
+    Give(GiveWhat),
+    /// Ask to drive the player's car.
+    Wheel,
+    /// An [`activity`] value to send.
+    Activity(u8),
+    Armour(i32),
     Rejoin,
     Quit,
+}
+
+/// What `give` sends. Ammo and weapons use the bot's weapon, read when sent.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum GiveWhat {
+    Health(i32),
+    Armour(i32),
+    Ammo(i32),
+    Weapon,
 }
 
 const HELP: &str = "\
@@ -207,6 +242,13 @@ commands:
   revive                                     revive YOU when you are down
   money N                                    send you $N (shared money)
   rule ff|wanted|revive|money on|off         the rules, when the bot hosts
+  bring                                      ask YOU to come to the bot (say yes: you are moved to it)
+  ping                                       mark a spot 10 m ahead of the bot on your map
+  say N                                      a quick line (0 to 7: wait, follow, help, go, on my way, got it, look, get in)
+  give health|armour N / give ammo [N] / give weapon   give YOU something (ammo and weapon: the bot's weapon)
+  wheel                                      ask to drive the car you are both in
+  activity free|mission|cutscene|paused|loading   what the bot says it is doing
+  armour N                                   have N armour of 100
   tour [off]                                 every co-op feature in turn (about 3 minutes), marked in both logs
   lag MS / jitter MS / loss PCT              slow, uneven or lost position updates
   calm                                       lag, jitter and loss back to 0
@@ -240,6 +282,43 @@ fn parse_time(text: &str) -> Option<(u8, u8)> {
     let (h, m) = text.trim().split_once(':')?;
     let (h, m) = (h.parse::<u8>().ok()?, m.parse::<u8>().ok()?);
     (h < 24 && m < 60).then_some((h, m))
+}
+
+/// `health N`, `armour N`, `ammo [N]` or `weapon`, after `give`.
+fn parse_give(arg: &str) -> Result<GiveWhat, String> {
+    const HOW: &str = "give health N, give armour N, give ammo [N] or give weapon";
+    let (what, n) = arg.split_once(char::is_whitespace).map_or((arg, ""), |(w, n)| (w, n.trim()));
+    let amount = |default: Option<i32>| match (n, default) {
+        ("", Some(d)) => Ok(d),
+        _ => n.parse::<i32>().ok().filter(|a| (1..=coop_net::MAX_GIFT).contains(a)).ok_or_else(|| format!("{HOW} (N from 1 to {})", coop_net::MAX_GIFT)),
+    };
+    Ok(match what.to_ascii_lowercase().as_str() {
+        "health" | "hp" => GiveWhat::Health(amount(None)?),
+        "armour" | "armor" => GiveWhat::Armour(amount(None)?),
+        "ammo" => GiveWhat::Ammo(amount(Some(GIFT_AMMO))?),
+        "weapon" | "gun" if n.is_empty() => GiveWhat::Weapon,
+        _ => return Err(HOW.into()),
+    })
+}
+
+/// An [`activity`] value by name.
+fn parse_activity(arg: &str) -> Option<u8> {
+    Some(match arg.to_ascii_lowercase().as_str() {
+        "free" | "roam" => activity::FREE,
+        "mission" => activity::MISSION,
+        "cutscene" | "scene" => activity::CUTSCENE,
+        "paused" | "pause" => activity::PAUSED,
+        "loading" => activity::LOADING,
+        _ => return None,
+    })
+}
+
+/// The compass point a movement on the ground heads for ("north", "south-
+/// west", ...), in the game's axes (x east, y north).
+fn compass(dx: f32, dy: f32) -> &'static str {
+    const POINTS: [&str; 8] = ["east", "north-east", "north", "north-west", "west", "south-west", "south", "south-east"];
+    let deg = dy.atan2(dx).to_degrees().rem_euclid(360.0);
+    POINTS[((deg + 22.5) / 45.0) as usize % 8]
 }
 
 fn parse_cmd(line: &str) -> Result<Cmd, String> {
@@ -302,6 +381,13 @@ fn parse_cmd(line: &str) -> Result<Cmd, String> {
             Cmd::Rule(which, parse_switch(on.trim())?.ok_or("rule ... on or off")?)
         }
         "tour" | "demo" => Cmd::Tour(parse_switch(arg)?.unwrap_or(true)),
+        "bring" | "come" => Cmd::Bring,
+        "ping" | "spot" => Cmd::Ping,
+        "say" | "line" => Cmd::Say(arg.parse::<u8>().ok().filter(|n| usize::from(*n) < LINES.len()).ok_or_else(|| format!("say 0 to {}", LINES.len() - 1))?),
+        "give" => Cmd::Give(parse_give(arg)?),
+        "wheel" => Cmd::Wheel,
+        "activity" => Cmd::Activity(parse_activity(arg).ok_or("activity free, mission, cutscene, paused or loading")?),
+        "armour" | "armor" => Cmd::Armour(num("armour, 0 to 100")?.min(MAX_ARMOUR as u32) as i32),
         "rejoin" | "reconnect" => Cmd::Rejoin,
         "quit" | "exit" | "bye" | "q" => Cmd::Quit,
         _ => return Err(format!("unknown command \"{word}\" (help lists them)")),
@@ -388,6 +474,9 @@ struct Settings {
     car: Option<u64>,
     time: (u8, u8),
     log_dir: PathBuf,
+    /// No port forwarding: hosting, punch this address; joining, bind
+    /// [`DEFAULT_PORT`] so the host's punches arrive.
+    punch: Option<IpAddr>,
 }
 
 struct Bot {
@@ -420,6 +509,14 @@ struct Bot {
     waypoint: Option<[f32; 3]>,
     down: bool,
     health: i32,
+    armour: i32,
+    /// An [`activity`] value, sent with each state.
+    activity: u8,
+    /// The player asked the bot to come: when it agrees, the ask's id, and
+    /// where to go.
+    bring: Option<(Instant, u32, [f32; 3])>,
+    /// The bot's recent asks, by id, to name them when answered.
+    asked: VecDeque<(u32, &'static str)>,
     rules: Rules,
     /// The tour: the next step, and when it is due.
     tour: Option<(usize, Instant)>,
@@ -487,6 +584,10 @@ impl Bot {
             waypoint: None,
             down: false,
             health: MAX_HEALTH,
+            armour: 0,
+            activity: activity::FREE,
+            bring: None,
+            asked: VecDeque::new(),
             rules: Rules::default(),
             tour: None,
             lag_ms: 0,
@@ -521,13 +622,15 @@ impl Bot {
     }
 
     fn me(&self) -> Me {
-        Me { name: self.set.name.clone(), role: Some(self.role), code: self.set.code.clone() }
+        Me { name: self.set.name.clone(), role: Some(self.role), code: self.set.code.clone(), version: format!("coop-bot {}", env!("CARGO_PKG_VERSION")) }
     }
 
     fn connect(&mut self) {
-        let made = match self.set.host_port {
-            Some(port) => Session::host_on(port, self.me(), timing(), Drive::Polled),
-            None => Session::join_on(self.set.target, self.me(), timing(), Drive::Polled),
+        let made = match (self.set.host_port, self.set.punch) {
+            (Some(port), Some(ip)) => Session::host_punch(port, self.me(), timing(), Drive::Polled, SocketAddr::new(ip, DEFAULT_PORT)),
+            (Some(port), None) => Session::host_on(port, self.me(), timing(), Drive::Polled),
+            (None, Some(_)) => Session::join_punch(self.set.target, DEFAULT_PORT, self.me(), timing(), Drive::Polled),
+            (None, None) => Session::join_on(self.set.target, self.me(), timing(), Drive::Polled),
         };
         match made {
             Ok(s) => {
@@ -580,6 +683,13 @@ impl Bot {
                     self.log.say("mark", &format!("MARK #{id} by {name} (received): {note}"));
                 }
                 Event::Failed(why) => self.log.say("net", &format!("the link failed: {why}")),
+                Event::Asked { id, ask } => self.asked_by_player(s, id, ask),
+                Event::Answered { to, yes } => {
+                    let what = self.asked.iter().find(|(id, _)| *id == to).map_or("an ask", |(_, w)| *w);
+                    self.log.say("team", &format!("you said {} to the bot's ask #{to} ({what})", if yes { "yes" } else { "no" }));
+                }
+                Event::Signal(signal) => self.signalled(signal),
+                Event::Gift(gift) => self.gifted(gift),
                 Event::Hit { amount, weapon } => {
                     if self.down || self.dead {
                         self.log.say("team", &format!("you hit the bot for {amount} (weapon {weapon:08x}), but it is already down"));
@@ -610,6 +720,100 @@ impl Bot {
                 Event::Payout { amount } => self.log.say("team", &format!("you shared ${amount} with the bot")),
             }
         }
+    }
+
+    /// The player asks the bot something: it comes when asked (after a
+    /// moment's thought) and lets them drive.
+    fn asked_by_player(&mut self, s: &Session, id: u32, ask: Ask) {
+        match ask {
+            Ask::BringYou { pos } => {
+                self.bring = Some((Instant::now() + BRING_AFTER, id, pos));
+                self.log.say("team", &format!("you asked the bot to come to ({:.1}, {:.1}, {:.1}): it says yes in {} s", pos[0], pos[1], pos[2], BRING_AFTER.as_secs()));
+            }
+            Ask::TakeWheel => {
+                let sent = s.send_answer(id, true);
+                self.log.say("team", &format!("you asked to drive: the bot says yes{}", if sent { "" } else { " [not sent]" }));
+            }
+        }
+    }
+
+    /// A ping or a quick line from the player.
+    fn signalled(&mut self, signal: Signal) {
+        match signal {
+            Signal::Spot { pos } => {
+                let (dx, dy) = (pos[0] - self.pos[0], pos[1] - self.pos[1]);
+                self.log.say("team", &format!("you pinged a spot {:.0} m {} of the bot ({:.1}, {:.1}, {:.1})", dx.hypot(dy), compass(dx, dy), pos[0], pos[1], pos[2]));
+            }
+            Signal::Line { line } => {
+                let text = LINES.get(usize::from(line)).copied().unwrap_or("?");
+                self.log.say("team", &format!("you say: \"{text}\""));
+            }
+        }
+    }
+
+    /// Something the player gave the bot: health and armour count.
+    fn gifted(&mut self, gift: Gift) {
+        let msg = match gift {
+            Gift::Health { amount } => {
+                self.health = (self.health + amount).min(MAX_HEALTH);
+                format!("you gave the bot {amount} health: {} of {MAX_HEALTH}", self.health)
+            }
+            Gift::Armour { amount } => {
+                self.armour = (self.armour + amount).min(MAX_ARMOUR);
+                format!("you gave the bot {amount} armour: {} of {MAX_ARMOUR}", self.armour)
+            }
+            Gift::Ammo { weapon, amount } => format!("you gave the bot {amount} rounds for {weapon:08x}"),
+            Gift::Weapon { weapon, ammo } => format!("you gave the bot weapon {weapon:08x} with {ammo} rounds"),
+        };
+        self.log.say("team", &msg);
+    }
+
+    /// The bot agrees to come to the player, once it has thought about it.
+    fn bring_tick(&mut self, s: &Session, now: Instant) {
+        let Some((due, id, pos)) = self.bring else { return };
+        if now < due {
+            return;
+        }
+        self.bring = None;
+        let sent = s.send_answer(id, true);
+        self.pos = pos;
+        self.still_at = Some(pos);
+        self.placed = true;
+        self.log.say("team", &format!("the bot said yes and came to ({:.1}, {:.1}, {:.1}){}", pos[0], pos[1], pos[2], if sent { "" } else { " [answer not sent]" }));
+    }
+
+    /// Asks the player something; remembers it to name the answer.
+    fn ask(&mut self, ask: Ask, what: &'static str) {
+        let id = self.session.as_ref().and_then(|s| s.send_ask(ask));
+        match id {
+            Some(id) => {
+                if self.asked.len() >= 16 {
+                    self.asked.pop_front();
+                }
+                self.asked.push_back((id, what));
+                self.log.say("team", &format!("asked you #{id}: {what}"));
+            }
+            None => self.log.say("team", &format!("could not ask ({what}) [not connected]")),
+        }
+    }
+
+    /// Sends a signal; says what went.
+    fn signal(&mut self, signal: Signal, what: &str) {
+        let sent = self.session.as_ref().is_some_and(|s| s.send_signal(signal));
+        self.log.say("team", &format!("{what}{}", if sent { "" } else { " [not connected]" }));
+    }
+
+    /// Gives the player something; ammo and weapons are the bot's weapon.
+    fn give(&mut self, what: GiveWhat) {
+        let weapon = if self.weapon == 0 { PISTOL } else { self.weapon };
+        let gift = match what {
+            GiveWhat::Health(amount) => Gift::Health { amount },
+            GiveWhat::Armour(amount) => Gift::Armour { amount },
+            GiveWhat::Ammo(amount) => Gift::Ammo { weapon, amount },
+            GiveWhat::Weapon => Gift::Weapon { weapon, ammo: GIFT_AMMO },
+        };
+        let sent = self.session.as_ref().is_some_and(|s| s.send_give(gift.clone()));
+        self.log.say("team", &format!("gave you {gift:?}{}", if sent { "" } else { " [not connected]" }));
     }
 
     /// Carries out a typed command. False: quit.
@@ -772,6 +976,26 @@ impl Bot {
                     self.log.say("tour", "stopped");
                 }
             }
+            Cmd::Bring => self.ask(Ask::BringYou { pos: self.pos }, "come to the bot"),
+            Cmd::Ping => {
+                let (fx, fy) = forward(self.heading);
+                let pos = [self.pos[0] + fx * PING_AHEAD, self.pos[1] + fy * PING_AHEAD, self.pos[2]];
+                self.signal(Signal::Spot { pos }, &format!("pinged a spot {PING_AHEAD:.0} m ahead of the bot ({:.1}, {:.1}, {:.1})", pos[0], pos[1], pos[2]));
+            }
+            Cmd::Say(line) => {
+                let text = LINES.get(usize::from(line)).copied().unwrap_or("?");
+                self.signal(Signal::Line { line }, &format!("said \"{text}\""));
+            }
+            Cmd::Give(what) => self.give(what),
+            Cmd::Wheel => self.ask(Ask::TakeWheel, "let the bot drive"),
+            Cmd::Activity(a) => {
+                self.activity = a;
+                self.log.say("bot", &format!("now {}", activity::name(a)));
+            }
+            Cmd::Armour(n) => {
+                self.armour = n;
+                self.log.say("bot", &format!("armour {n} of {MAX_ARMOUR}"));
+            }
             Cmd::Rejoin => {
                 self.close();
                 self.log.say("net", "starting the link again");
@@ -819,6 +1043,7 @@ impl Bot {
         let Some(s) = self.session.take() else { return };
         s.poll();
         self.drain(&s);
+        self.bring_tick(&s, now);
         let view = s.view();
         let stats = s.stats();
 
@@ -1129,6 +1354,8 @@ impl Bot {
             max_health: MAX_HEALTH,
             wanted: self.wanted,
             waypoint: self.waypoint,
+            activity: self.activity,
+            armour: if self.dead { 0 } else { self.armour },
         }
     }
 }
@@ -1148,7 +1375,10 @@ options:
   --mode follow|circle|drive|mirror|still   how it moves (default follow)
   --car HEX                 the car drive mode uses (default: the last one you were in)
   --time HH:MM              when hosting: the game clock it starts at (default 12:00)
-  --log DIR                 where its log goes (default bot-logs, beside where it runs)";
+  --log DIR                 where its log goes (default bot-logs, beside where it runs)
+  --punch IP                no port forwarding: hosting, punch towards IP (the game joins from
+                            port 30140); joining, join from port 30140 (the host punches it) and,
+                            with no ADDRESS, join IP";
 
 fn parse_addr(text: &str) -> Result<SocketAddr, String> {
     let t = text.trim();
@@ -1181,7 +1411,9 @@ fn parse_args(args: &[String]) -> Result<Settings, String> {
         car: None,
         time: (12, 0),
         log_dir: PathBuf::from("bot-logs"),
+        punch: None,
     };
+    let mut target_given = false;
     while let Some(arg) = it.next() {
         let mut value = || it.next().cloned().ok_or_else(|| format!("{arg} needs a value"));
         match arg.as_str() {
@@ -1192,10 +1424,23 @@ fn parse_args(args: &[String]) -> Result<Settings, String> {
             "--car" => set.car = Some(parse_hex(&value()?).ok_or("--car needs a hex hash")?),
             "--time" => set.time = parse_time(&value()?).ok_or("--time HH:MM")?,
             "--log" => set.log_dir = PathBuf::from(value()?),
+            "--punch" => {
+                let v = value()?;
+                set.punch = Some(v.trim().parse::<IpAddr>().map_err(|_| format!("--punch needs an IP address, not \"{v}\""))?);
+            }
             other if other.starts_with("--") => return Err(format!("unknown option {other}")),
             other if hosting => set.host_port = Some(other.parse::<u16>().map_err(|_| format!("\"{other}\" is not a port"))?),
-            other => set.target = parse_addr(other)?,
+            other => {
+                set.target = parse_addr(other)?;
+                target_given = true;
+            }
         }
+    }
+    if let Some(ip) = set.punch
+        && !hosting
+        && !target_given
+    {
+        set.target = SocketAddr::new(ip, DEFAULT_PORT);
     }
     if set.name.is_empty() {
         set.name = format!("{} bot", set.role.name());
@@ -1389,11 +1634,105 @@ mod tests {
             car: None,
             time: (12, 0),
             log_dir: std::env::temp_dir().join(format!("coop-bot-test-{dir}-{}", std::process::id())),
+            punch: None,
         }
     }
 
     fn quick() -> Timing {
-        Timing { peer_timeout: Duration::from_millis(400), give_up: Duration::from_secs(5), hello_every: Duration::from_millis(50), ping_every: Duration::from_millis(100), rejoin_after: Duration::from_millis(100) }
+        Timing { peer_timeout: Duration::from_millis(400), give_up: Duration::from_secs(5), hello_every: Duration::from_millis(50), ping_every: Duration::from_millis(100), rejoin_after: Duration::from_millis(100), ..Timing::default() }
+    }
+
+    #[test]
+    fn team_commands_parse() {
+        assert_eq!(parse_cmd("bring"), Ok(Cmd::Bring));
+        assert_eq!(parse_cmd("ping"), Ok(Cmd::Ping));
+        assert_eq!(parse_cmd("say 4"), Ok(Cmd::Say(4)));
+        assert!(parse_cmd(&format!("say {}", LINES.len())).is_err());
+        assert!(parse_cmd("say hi").is_err());
+        assert_eq!(parse_cmd("give health 50"), Ok(Cmd::Give(GiveWhat::Health(50))));
+        assert_eq!(parse_cmd("give armor 25"), Ok(Cmd::Give(GiveWhat::Armour(25))));
+        assert_eq!(parse_cmd("give ammo"), Ok(Cmd::Give(GiveWhat::Ammo(GIFT_AMMO))));
+        assert_eq!(parse_cmd("give ammo 90"), Ok(Cmd::Give(GiveWhat::Ammo(90))));
+        assert_eq!(parse_cmd("give weapon"), Ok(Cmd::Give(GiveWhat::Weapon)));
+        assert!(parse_cmd("give health").is_err());
+        assert!(parse_cmd("give health 0").is_err());
+        assert!(parse_cmd("give cake 5").is_err());
+        assert_eq!(parse_cmd("wheel"), Ok(Cmd::Wheel));
+        assert_eq!(parse_cmd("activity mission"), Ok(Cmd::Activity(activity::MISSION)));
+        assert_eq!(parse_cmd("activity free"), Ok(Cmd::Activity(activity::FREE)));
+        assert_eq!(parse_cmd("activity loading"), Ok(Cmd::Activity(activity::LOADING)));
+        assert!(parse_cmd("activity dancing").is_err());
+        assert_eq!(parse_cmd("armour 250"), Ok(Cmd::Armour(MAX_ARMOUR)));
+    }
+
+    #[test]
+    fn compass_points_match_the_game_axes() {
+        assert_eq!(compass(0.0, 5.0), "north");
+        assert_eq!(compass(5.0, 0.0), "east");
+        assert_eq!(compass(-5.0, -5.0), "south-west");
+        assert_eq!(compass(-5.0, 0.1), "west");
+        assert_eq!(compass(1.0, -1.0), "south-east");
+    }
+
+    #[test]
+    fn punch_arguments_parse() {
+        let a = |s: &str| parse_args(&s.split_whitespace().map(String::from).collect::<Vec<_>>());
+        let s = a("host --punch 203.0.113.7").unwrap();
+        assert_eq!((s.host_port, s.punch), (Some(DEFAULT_PORT), Some("203.0.113.7".parse().unwrap())));
+        let s = a("join --punch 203.0.113.7").unwrap();
+        assert_eq!(s.target.to_string(), "203.0.113.7:30140");
+        let s = a("join 198.51.100.2:31000 --punch 198.51.100.2").unwrap();
+        assert_eq!(s.target.to_string(), "198.51.100.2:31000");
+        assert!(a("join --punch nowhere").is_err());
+    }
+
+    #[test]
+    fn the_bot_answers_asks_and_takes_signals_and_gifts() {
+        let host = Session::host_on(0, Me { name: "Jason".into(), role: Some(Role::Jason), code: String::new(), version: String::new() }, quick(), Drive::Thread).unwrap();
+        let mut set = settings("team");
+        set.target = SocketAddr::from(([127, 0, 0, 1], host.port()));
+        let dir = set.log_dir.clone();
+        let mut bot = Bot::new(set);
+        let at = [100.0, 200.0, 10.0];
+        assert!(run(&mut bot, &host, at, |h, _| h.view().partner.is_some_and(|p| p.state.is_some())));
+
+        bot.command(Cmd::Health(100), Instant::now());
+        assert!(host.send_give(Gift::Health { amount: 50 }));
+        assert!(host.send_signal(Signal::Line { line: 4 }));
+        assert!(host.send_signal(Signal::Spot { pos: [100.0, 260.0, 10.0] }));
+        let wheel = host.send_ask(Ask::TakeWheel).unwrap();
+        let yes = |ev: &Vec<Event>, id| ev.contains(&Event::Answered { to: id, yes: true });
+        assert!(run(&mut bot, &host, at, |_, ev| yes(ev, wheel)), "the bot never let the player drive");
+        assert_eq!(bot.health, 150);
+
+        // Come to me: a yes after a moment, and the bot is there.
+        let spot = [150.0, 250.0, 12.0];
+        let bring = host.send_ask(Ask::BringYou { pos: spot }).unwrap();
+        bot.command(Cmd::Mode(Mode::Still), Instant::now());
+        let asked_at = Instant::now();
+        assert!(run(&mut bot, &host, at, |_, ev| yes(ev, bring)), "the bot never came");
+        assert!(asked_at.elapsed() >= BRING_AFTER - Duration::from_millis(100));
+        assert!(dist2(bot.pos, spot) < 0.1, "{:?}", bot.pos);
+
+        // The bot's own: an ask, a line, a gift and an activity reach the host.
+        bot.command(Cmd::Activity(activity::MISSION), Instant::now());
+        bot.command(Cmd::Bring, Instant::now());
+        bot.command(Cmd::Say(1), Instant::now());
+        bot.command(Cmd::Give(GiveWhat::Armour(30)), Instant::now());
+        let all = run(&mut bot, &host, at, |h, ev| {
+            ev.iter().any(|e| matches!(e, Event::Asked { ask: Ask::BringYou { .. }, .. }))
+                && ev.contains(&Event::Signal(Signal::Line { line: 1 }))
+                && ev.contains(&Event::Gift(Gift::Armour { amount: 30 }))
+                && h.view().partner.and_then(|p| p.state).is_some_and(|s| s.activity == activity::MISSION)
+        });
+        assert!(all, "the host did not get everything the bot sent");
+
+        bot.command(Cmd::Quit, Instant::now());
+        let log = std::fs::read_dir(&dir).unwrap().next().unwrap().unwrap().path();
+        let text = std::fs::read_to_string(&log).unwrap();
+        assert!(text.contains("you say: \"On my way\""), "{text}");
+        assert!(text.contains("m north of the bot"), "{text}");
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     /// Runs the bot against a host that stands at `at`, until `done` or 5 s.
@@ -1418,7 +1757,7 @@ mod tests {
 
     #[test]
     fn the_bot_joins_and_follows_the_player() {
-        let host = Session::host_on(0, Me { name: "Jason".into(), role: Some(Role::Jason), code: String::new() }, quick(), Drive::Thread).unwrap();
+        let host = Session::host_on(0, Me { name: "Jason".into(), role: Some(Role::Jason), code: String::new(), version: String::new() }, quick(), Drive::Thread).unwrap();
         let mut set = settings("follow");
         set.target = SocketAddr::from(([127, 0, 0, 1], host.port()));
         let dir = set.log_dir.clone();
@@ -1475,7 +1814,7 @@ mod tests {
         let dir = set.log_dir.clone();
         let mut bot = Bot::new(set);
         let port = bot.session.as_ref().unwrap().port();
-        let guest = Session::join_on(SocketAddr::from(([127, 0, 0, 1], port)), Me { name: "Jason".into(), role: Some(Role::Jason), code: String::new() }, quick(), Drive::Thread).unwrap();
+        let guest = Session::join_on(SocketAddr::from(([127, 0, 0, 1], port)), Me { name: "Jason".into(), role: Some(Role::Jason), code: String::new(), version: String::new() }, quick(), Drive::Thread).unwrap();
 
         let start = Instant::now();
         let mut last = start;
