@@ -89,7 +89,7 @@ fn read_date(m: &Mod, raw: &mut Option<(i32, i32, i32)>) -> Option<Date> {
 }
 
 /// What the host's game sends with its world besides the clock and weather,
-/// from other features (`savesync.rs`, `crowd.rs`).
+/// from other features (`savesync.rs`, `crowd/`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct HostExtras {
     /// [`WorldState::save`].

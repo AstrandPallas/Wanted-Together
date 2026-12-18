@@ -9,7 +9,7 @@
 //!   cutscene or loading screen ends, or the guest's own does, and the host
 //!   is far away on foot, the guest is offered a jump to them for 15 s.
 //!
-//! Teleports are done as `go_to_partner` in `lib.rs` does them
+//! Teleports are done as `go_to_partner` in `commands.rs` does them
 //! (`game::teleport`, half a metre above the ground); no new natives.
 
 use std::time::{Duration, Instant};

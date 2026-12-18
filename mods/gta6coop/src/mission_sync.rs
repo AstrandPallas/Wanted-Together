@@ -19,7 +19,7 @@
 //! cutscene alone waits out [`RETRY_WITHIN`] before it is told.
 //!
 //! The host also sends, about once a second, which of the mission entities
-//! it sends the guest (`crowd.rs` marks them [`coop_net::ent::MISSION`])
+//! it sends the guest (`crowd/` marks them [`coop_net::ent::MISSION`])
 //! have a blip on its map: `GET_BLIP_FROM_ENTITY`, then `DOES_BLIP_EXIST`.
 //! Both are not yet confirmed in this build: their first answers are
 //! logged, and when they make no sense the host sends every mission entity
