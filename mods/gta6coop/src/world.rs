@@ -51,6 +51,7 @@ pub const NATIVES: &[(&str, u64)] = &[
     ("GET_ENTITY_MODEL", n::GET_ENTITY_MODEL),
     ("GET_ENTITY_ROTATION", n::GET_ENTITY_ROTATION),
     ("GET_ENTITY_VELOCITY", n::GET_ENTITY_VELOCITY),
+    ("GET_GROUND_Z_AND_NORMAL_FOR_3D_COORD", n::GET_GROUND_Z_AND_NORMAL_FOR_3D_COORD),
     ("GET_PED_IN_VEHICLE_SEAT", n::GET_PED_IN_VEHICLE_SEAT),
     ("GET_SAFE_COORD_FOR_PED", n::GET_SAFE_COORD_FOR_PED),
     ("GET_VEHICLE_PED_IS_USING", n::GET_VEHICLE_PED_IS_USING),
@@ -355,15 +356,42 @@ pub fn go_to(m: &Mod, ped: Guid, to: Vector3, speed: f32, end_heading_degrees: O
     nat!(m, TASK_GO_STRAIGHT_TO_COORD, &s.onto(Args::new().guid(ped))).map(|_| ())
 }
 
-/// The nearest spot to `near` where a ped can stand (`GET_SAFE_COORD_FOR_PED`,
-/// on the ground, no flags; the scripts' own values don't show in the listings).
-/// None when the game finds none or the answer isn't a real position.
-pub fn safe_spot(m: &Mod, near: Vector3) -> Option<Vector3> {
+/// The nearest spot to `near` where a ped can stand (`GET_SAFE_COORD_FOR_PED`:
+/// a navmesh search 25 m round it; read from the handler, title+0x4bce580).
+/// `flags` as in GTA V (1 pavement only, 2 not isolated, 4 not interior,
+/// 8 not water, ...). None when the game finds none or the answer isn't a
+/// real position.
+pub fn safe_spot_with(m: &Mod, near: Vector3, on_ground: bool, flags: i32) -> Option<Vector3> {
     // The native writes a Vector3 (16 bytes with its padding).
     let mut out = Vector3::default();
-    let found = nat!(m, GET_SAFE_COORD_FOR_PED, &Args::new().vector(near).bool(true).ptr(&mut out).int(0))?.bool();
+    let found = nat!(m, GET_SAFE_COORD_FOR_PED, &Args::new().vector(near).bool(on_ground).ptr(&mut out).int(flags))?.bool();
     (found && out.x.is_finite() && out.y.is_finite() && out.z.is_finite() && (out.x, out.y, out.z) != (0.0, 0.0, 0.0)).then_some(out)
 }
+
+/// The variants bring tries, in order: on the ground then not, no flags.
+/// (In the first selftest on VODKA the first answered none; `selftest`
+/// reports each.)
+pub const SAFE_SPOT_TRIES: &[(bool, i32)] = &[(true, 0), (false, 0), (true, 16), (false, 16)];
+
+/// The first of [`SAFE_SPOT_TRIES`] that finds a spot.
+pub fn safe_spot(m: &Mod, near: Vector3) -> Option<Vector3> {
+    SAFE_SPOT_TRIES.iter().find_map(|&(g, f)| safe_spot_with(m, near, g, f))
+}
+
+/// The ground's height under `at`, searched from [`GROUND_FROM_M`] above it
+/// (`GET_GROUND_Z_AND_NORMAL_FOR_3D_COORD`, as the scripts call it: the
+/// point, then out height and out normal). None when there is no ground
+/// loaded there.
+pub fn ground_z(m: &Mod, at: Vector3) -> Option<f32> {
+    let mut z = f32::NAN;
+    let mut normal = Vector3::default();
+    let from = Vector3::new(at.x, at.y, at.z + GROUND_FROM_M);
+    let found = nat!(m, GET_GROUND_Z_AND_NORMAL_FOR_3D_COORD, &Args::new().vector(from).ptr(&mut z).ptr(&mut normal))?.bool();
+    (found && z.is_finite() && z != 0.0).then_some(z)
+}
+
+/// How far above a point [`ground_z`] starts looking down.
+pub const GROUND_FROM_M: f32 = 3.0;
 
 /// Ends `ped`'s tasks at once (`CLEAR_PED_TASKS_IMMEDIATELY`).
 pub fn stop(m: &Mod, ped: Guid) {

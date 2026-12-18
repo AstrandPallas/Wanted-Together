@@ -86,9 +86,16 @@ across the whole game. Names starting with `_` are made up and may be out of ord
 
 ### Natives not used yet that may help later
 
-- `GET_SAFE_COORD_FOR_PED (v i q i)`: **now used** (2026-12-18) by bring and catch-up. The planned spot
-  2 m from the partner is moved to the game's nearest standing spot when that's within 6 m across and
-  3 m up or down. `selftest` checks it.
+- `GET_SAFE_COORD_FOR_PED (v i q i)`: used by bring and catch-up (2026-12-18). The planned spot 2 m
+  from the partner moves to the game's nearest standing spot when that's within 6 m across and 3 m up
+  or down. **The handler** (title+0x4bce580 → 0x4be9040) takes the point, `on_ground`, an out Vector3
+  and GTA V-style flags (bit 1 picks the mode; 2, 4, 8, 16, 32 go through a table at title+0x6184b50:
+  not isolated, not interior, not water, …). It searches the navmesh 25 m round the point, and a height
+  at or below -200 is first replaced by the ground's. **First selftest on VODKA: no spot found**
+  (on the ground, no flags, on foot in a street). Since then `selftest` tries ground/free × flags 0/16
+  and prints each answer; bring tries them in that order. The fallback is
+  `GET_GROUND_Z_AND_NORMAL_FOR_3D_COORD (v q q)` (point, out height, out normal; the scripts call it 371
+  times): the planned spot is put on the ground when the ground is within 3 m.
 
 - Spawn-point search: `NETWORK_SPAWN_CONFIG_SET_FLAGS`, `_SET_GROUND_TO_ROOT_OFFSET`,
   `_SET_LEVEL_WATER_DEPTH`, `_SET_TUNING_FLOAT`, and about 20 unnamed live natives beside them. Could put

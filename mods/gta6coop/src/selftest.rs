@@ -170,14 +170,24 @@ impl SelfTest {
             self.add("names over heads need VODKA (ViceHook)".into(), Outcome::Note);
         }
         self.add(format!("your waypoint: {:?}", world::waypoint(m).map(|w| (w.x.round(), w.y.round()))), Outcome::Note);
-        // Bring and catch-up land on the game's safe spot next to the target.
+        // Bring and catch-up land on the game's safe spot next to the target:
+        // each way of asking, so a run shows which this build answers.
         let probe = Vector3::new(at.x + 2.0, at.y, at.z);
-        match world::safe_spot(m, probe) {
-            Some(s) => {
-                let d = ((s.x - probe.x).powi(2) + (s.y - probe.y).powi(2)).sqrt();
-                self.add(format!("safe spot 2 m away found {d:.1} m from it, {:+.1} m up (bring lands there)", s.z - at.z), if d <= 6.0 { Outcome::Works } else { Outcome::Fails });
-            }
-            None => self.add("no safe spot next to you: bring lands on the planned spot".into(), Outcome::Fails),
+        let tries: Vec<String> = world::SAFE_SPOT_TRIES
+            .iter()
+            .map(|&(g, f)| {
+                let how = format!("{}{}", if g { "ground" } else { "free" }, if f != 0 { format!("+{f}") } else { String::new() });
+                match world::safe_spot_with(m, probe, g, f) {
+                    Some(s) => format!("{how} {:.1} m off, {:+.1} m up", ((s.x - probe.x).powi(2) + (s.y - probe.y).powi(2)).sqrt(), s.z - at.z),
+                    None => format!("{how} none"),
+                }
+            })
+            .collect();
+        let any = tries.iter().any(|s| !s.ends_with("none"));
+        self.add(format!("safe spot 2 m away: {}", tries.join("; ")), if any { Outcome::Works } else { Outcome::Fails });
+        match world::ground_z(m, probe) {
+            Some(z) => self.add(format!("ground 2 m away at {:+.1} m from your feet (bring's fallback)", z - at.z), if (z - at.z).abs() < 3.0 { Outcome::Works } else { Outcome::Fails }),
+            None => self.add("no ground found 2 m away: bring lands on the planned spot as it is".into(), Outcome::Fails),
         }
         // The car: its details, and the siren flipped.
         self.car = world::vehicle_of(m, me);
