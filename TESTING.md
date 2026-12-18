@@ -23,7 +23,7 @@ The only real session so far was on 0.2.0. These are its fixes:
 
 - [ ] The guest walks near the host: the guest's own street people and cars go, and copies of the host's appear. Shoot one copy: it should react as the host's game decides.
 - [ ] The guest walks 400 m away and back: their own street returns, then goes again.
-- [ ] Pickups and explosions: see [section 6](#6-pickups-objects-and-explosions).
+- [ ] Pickups and explosions: see [section 7](#7-pickups-objects-and-explosions).
 
 ## 3. A mission with both leads (15 min)
 
@@ -50,9 +50,19 @@ On the **guest**: Settings > Experimental probes > **End own missions (guest, VO
 
 ## 5. Naming the missions (as you go)
 
+200 scripts now come named from the game's files, and the story missions among them count as missions from their first start. `mod coop missions now` should show names like `introprologue` or `motelwakeup`, not just hex.
+
+- [ ] During a story mission, `missions now` shows **MISSION NOW** with a readable name, and the guest's "*host* started a mission: ..." uses it.
+- [ ] Out of missions, near a gang compound or business: `missions now` should say **no mission running** (compounds used to be taken for missions).
+
 On Larp, `mod coop missions now` shows the mission running now and the unknown scripts. Name what you recognise: `mod coop missions name <hex> <name>`, or `mod coop missions tag <hex> mission|ambient`. On VODKA, edit `missions.txt` in the mod's data folder after the session (add `kind=mission name=...` to a line). A well-named list makes sections 3 and 4 much more reliable.
 
-## 6. Pickups, objects and explosions
+## 6. Bring and catch-up land somewhere safe
+
+- [ ] Each player runs **Self-test** (`mod coop selftest`): the line "safe spot 2 m away found ..." should say **ok**.
+- [ ] The host stands against a wall, in a doorway or on stairs and brings the guest: the guest should land on their feet nearby, not in the wall or falling. The guest's log says which spot it used ("the game's safe spot" or "the planned spot ...").
+
+## 7. Pickups, objects and explosions
 
 Explosions are shared by default; objects and pickups are off until you turn them on.
 

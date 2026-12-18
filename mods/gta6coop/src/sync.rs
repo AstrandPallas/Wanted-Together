@@ -231,6 +231,15 @@ fn clock_gap(a: &WorldState, b: &WorldState) -> u32 {
     d.min(86_400 - d)
 }
 
+/// A weather blend for the log, by the game's names: "AM_Sunny_Sp -> AM_Shower_Clear_Sp at 40%".
+fn weather_text(w: Option<(u32, u32, f32)>) -> String {
+    match w {
+        Some((a, b, _)) if a == b => crate::weather_names::name(a),
+        Some((a, b, f)) => format!("{} -> {} at {:.0}%", crate::weather_names::name(a), crate::weather_names::name(b), f * 100.0),
+        None => "unreadable".into(),
+    }
+}
+
 /// The two weathers of a (from, to, how far) transition, without how far:
 /// it moves every second.
 fn kinds(w: Option<(u32, u32, f32)>) -> Option<(u32, u32)> {
@@ -260,7 +269,7 @@ impl WorldSync {
                 };
                 // Only a change of weather, not each step of a transition between two.
                 if self.applied.is_none_or(|was| kinds(was.weather) != kinds(w.weather)) {
-                    dlog!(Info, "world", "host weather now {:?} at {hour:02}:{minute:02}:{second:02}", w.weather);
+                    dlog!(Info, "world", "host weather now {} at {hour:02}:{minute:02}:{second:02}", weather_text(w.weather));
                 }
                 if let Some(was) = self.applied
                     && was.date != w.date
@@ -418,7 +427,7 @@ impl WorldSync {
         if let Some((a, b, f)) = w.weather
             && !world::set_weather(m, a, b, f)
         {
-            dlog!(Debug, "world", "SET_CURR_WEATHER_STATE refused {:?}", w.weather);
+            dlog!(Debug, "world", "SET_CURR_WEATHER_STATE refused {}", weather_text(w.weather));
         }
         self.guest_date(m, w.date);
         if !self.held {
@@ -434,7 +443,7 @@ impl WorldSync {
                 }
             }
             if self.applied.is_some_and(|was| kinds(was.weather) != kinds(w.weather)) {
-                dlog!(Info, "world", "host weather changed to {:?}", w.weather);
+                dlog!(Info, "world", "host weather changed to {}", weather_text(w.weather));
             }
         }
         dlog!(Trace, "world", "applied {w:?}");
@@ -456,6 +465,13 @@ impl WorldSync {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn weather_reads_by_name() {
+        assert_eq!(weather_text(Some((1548152657, 1548152657, 0.0))), "AM_Sunny_Sp");
+        assert_eq!(weather_text(Some((1548152657, 2316897755, 0.4))), "AM_Sunny_Sp -> AM_Shower_Clear_Sp at 40%");
+        assert_eq!(weather_text(None), "unreadable");
+    }
 
     #[test]
     fn the_protagonists_are_recognised() {

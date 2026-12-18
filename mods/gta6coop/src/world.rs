@@ -52,6 +52,7 @@ pub const NATIVES: &[(&str, u64)] = &[
     ("GET_ENTITY_ROTATION", n::GET_ENTITY_ROTATION),
     ("GET_ENTITY_VELOCITY", n::GET_ENTITY_VELOCITY),
     ("GET_PED_IN_VEHICLE_SEAT", n::GET_PED_IN_VEHICLE_SEAT),
+    ("GET_SAFE_COORD_FOR_PED", n::GET_SAFE_COORD_FOR_PED),
     ("GET_VEHICLE_PED_IS_USING", n::GET_VEHICLE_PED_IS_USING),
     ("HAS_MODEL_LOADED", n::HAS_MODEL_LOADED),
     ("IS_CINEMATIC_CAM_RENDERING", n::IS_CINEMATIC_CAM_RENDERING),
@@ -352,6 +353,16 @@ pub fn go_to(m: &Mod, ped: Guid, to: Vector3, speed: f32, end_heading_degrees: O
         .f32(0x1C, 0.25)
         .f32(0x20, end_heading_degrees.map_or(40000.0, f32::to_radians));
     nat!(m, TASK_GO_STRAIGHT_TO_COORD, &s.onto(Args::new().guid(ped))).map(|_| ())
+}
+
+/// The nearest spot to `near` where a ped can stand (`GET_SAFE_COORD_FOR_PED`,
+/// on the ground, no flags; the scripts' own values don't show in the listings).
+/// None when the game finds none or the answer isn't a real position.
+pub fn safe_spot(m: &Mod, near: Vector3) -> Option<Vector3> {
+    // The native writes a Vector3 (16 bytes with its padding).
+    let mut out = Vector3::default();
+    let found = nat!(m, GET_SAFE_COORD_FOR_PED, &Args::new().vector(near).bool(true).ptr(&mut out).int(0))?.bool();
+    (found && out.x.is_finite() && out.y.is_finite() && out.z.is_finite() && (out.x, out.y, out.z) != (0.0, 0.0, 0.0)).then_some(out)
 }
 
 /// Ends `ped`'s tasks at once (`CLEAR_PED_TASKS_IMMEDIATELY`).

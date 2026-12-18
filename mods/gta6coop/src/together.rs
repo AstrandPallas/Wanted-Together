@@ -35,6 +35,10 @@ const CATCH_UP_M: f32 = 100.0;
 const NEAR_M: f32 = 2.0;
 /// Put this high (m) above the spot, to land on the ground.
 const ABOVE_M: f32 = 0.5;
+/// The farthest across the game's safe spot may be from the planned one.
+const SAFE_MAX_M: f32 = 6.0;
+/// The farthest up or down it may be.
+const SAFE_MAX_UP_M: f32 = 3.0;
 
 /// What has happened, for dumps and the summary.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -203,12 +207,28 @@ fn me_in_scene(f: &Frame) -> bool {
     f.local_scene || f.me_state.is_some_and(|s| busy(s.scene, s.activity))
 }
 
-/// Moves this player to `to`; a line for the log either way.
+/// The spot to land on: the game's safe spot for `planned` when it is close
+/// (within [`SAFE_MAX_M`] across and [`SAFE_MAX_UP_M`] up or down, so a
+/// spot on another floor or across a wall isn't taken), else `planned`.
+fn landing(planned: [f32; 3], safe: Option<[f32; 3]>) -> ([f32; 3], &'static str) {
+    match safe {
+        Some(s) if flat(s, planned) <= SAFE_MAX_M && (s[2] - planned[2]).abs() <= SAFE_MAX_UP_M => {
+            ([s[0], s[1], s[2] + ABOVE_M], "the game's safe spot")
+        }
+        Some(_) => (planned, "the planned spot (the game's safe spot was too far)"),
+        None => (planned, "the planned spot (the game found no safe spot)"),
+    }
+}
+
+/// Moves this player to `to`, or the game's safe spot next to it; a line
+/// for the log either way.
 fn teleport(m: &Mod, f: &Frame, to: [f32; 3]) -> Result<String, &'static str> {
     let me = f.me.ok_or("you are not in the world yet")?;
     let from = world::coords(m, me);
+    let safe = world::safe_spot(m, vec([to[0], to[1], to[2] - ABOVE_M])).map(|v| [v.x, v.y, v.z]);
+    let (to, which) = landing(to, safe);
     game::teleport(m, me, vec(to)).ok_or("the game did not move you")?;
-    Ok(format!("moved from {} to {}", from.map_or("?".into(), debug::v), debug::a3(to)))
+    Ok(format!("moved from {} to {} ({which})", from.map_or("?".into(), debug::v), debug::a3(to)))
 }
 
 impl Together {
@@ -572,6 +592,20 @@ mod tests {
         assert_eq!(why_cannot_go(false, true, false), Some("you are down"));
         assert_eq!(why_cannot_go(false, false, true), Some("you are in a cutscene"));
         assert_eq!(why_cannot_go(true, true, true), Some("you are down"));
+    }
+
+    #[test]
+    fn the_safe_spot_is_taken_only_when_close() {
+        let planned = [10.0, 0.0, 5.5];
+        // Close: taken, lifted like the planned spot.
+        let (to, why) = landing(planned, Some([12.0, 1.0, 5.2]));
+        assert_eq!(to, [12.0, 1.0, 5.2 + ABOVE_M]);
+        assert_eq!(why, "the game's safe spot");
+        // Too far across, or another floor: the planned spot.
+        assert_eq!(landing(planned, Some([20.0, 0.0, 5.0])).0, planned);
+        assert_eq!(landing(planned, Some([10.0, 0.0, 12.0])).0, planned);
+        // None found.
+        assert_eq!(landing(planned, None).0, planned);
     }
 
     #[test]

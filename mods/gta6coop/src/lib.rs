@@ -33,6 +33,7 @@ mod phone;
 mod probe;
 mod report;
 mod savesync;
+mod script_names;
 mod selftest;
 mod settings;
 mod share;
@@ -44,6 +45,7 @@ mod sync;
 mod team;
 mod together;
 mod vicehook;
+mod weather_names;
 mod wheel;
 mod world;
 

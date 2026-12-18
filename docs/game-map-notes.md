@@ -86,6 +86,10 @@ across the whole game. Names starting with `_` are made up and may be out of ord
 
 ### Natives not used yet that may help later
 
+- `GET_SAFE_COORD_FOR_PED (v i q i)`: **now used** (2026-12-18) by bring and catch-up. The planned spot
+  2 m from the partner is moved to the game's nearest standing spot when that's within 6 m across and
+  3 m up or down. `selftest` checks it.
+
 - Spawn-point search: `NETWORK_SPAWN_CONFIG_SET_FLAGS`, `_SET_GROUND_TO_ROOT_OFFSET`,
   `_SET_LEVEL_WATER_DEPTH`, `_SET_TUNING_FLOAT`, and about 20 unnamed live natives beside them. Could put
   a joining or respawning player at a safe spot near the partner.
@@ -144,15 +148,34 @@ vicerpf convert -r pack\story000\story000_script.rpf -o <dir>    (script listing
 
 - 745 programs in `pack\story000\story000_script.rpf`, 1 in `script.rpf`. They hold no readable
   strings. A program's hash (first line of its listing) is the **joaat of its name**.
-- Named so far (64): the `compound*` and `front*` businesses, `shared` (the common library),
-  `defaultgamemode`, `gamemodes`, `regions`, `story000`, `discoverables`, `realestate`, `gym`, `pool`,
-  `shootingrange`, `photomode`, `minigolf`, `billionairepenthouse`, `vanloadrobbery`, `introboatchase`
-  and some others. The mod shop, the clothes store and the mission scripts are still unnamed.
-  `tools/rpf/name_scripts.py` tries every string from the exe and the data files. Feed it a new word
-  list to name more.
-- `native_use.txt` ranks natives by use. The most-called unnamed natives (`N_35ac71f2b30d834b(i)`
-  123k calls, `N_eb4fcc8e8a932c82(i)` 36k, `N_3a50de2ea1caa9dd(i)` 23k) are likely engine basics
-  (e.g. `WAIT`- or hash-style helpers). Worth naming, because many scripts lean on them.
+- **200 of 746 named** (`tools/rpf/script_names.tsv`). The names are built into the mod
+  (`src/script_names.rs`, made by `tools/rpf/gen_script_names.py`). The mission channel uses them:
+  a known story mission (123: `airportheist*`, `bankheist*`, `billionaire*`, `club*`, `intro*`,
+  `keysboss*`, `money*`, `motel*`, `robber*`, …) or world/business script (60: `compound*`, `front*`,
+  `regions`, `story000`, `shared`, …) is that, whatever it did. A hand tag still wins. The other 17
+  (random events like `atmrobbery`, `carbomb`, `dogthief`) are named only. In play this fixed
+  `regions`, `compoundsan4santowerblock` and `compoundsan4sanimportgarage`, all three wrongly guessed as
+  missions and each running about an hour.
+- How they were found: `name_scripts.py` (every string of the exe and data files), then
+  `name_scripts2.py` (word pairs from the name list and ViceHook.dll), then `name_scripts3.py` (a family
+  prefix + two words, keeping only `<known name>intro`). The archive's 64-bit name hash does **not**
+  match the bare name for most scripts, so it can't confirm a guess. A guess is trusted when it fits a
+  family or is the only try (pair searches over millions of strings give a few chance hits, e.g.
+  `finalchapterwindowt_rf` and `robber_shacks`, both dropped). Still unnamed: the mod shop, the
+  clothes store, the big world script `d2601e252151e04b` (`0e8e47d1`) and the common mission library
+  `0206057f`.
+- `native_use.txt` ranks natives by use. The most-called unnamed ones (`35ac71f2b30d834b` 123k calls,
+  `eb4fcc8e8a932c82` 36k, `3a50de2ea1caa9dd` 23k, `56681708268ee031` 16k, `2c024b662d58a645` 15k) sit
+  together in one block (`STAT_ID_SET_INT < ? < _SET_SCENARIO_POINT_FLAG`) and are **lookups by name
+  hash of a script's pre-placed things**: each takes a constant 32-bit hash; `35ac…` returns an entity
+  (then `IS_ENTITY_DEAD`, `SET_ENTITY_COMPLETELY_DISABLE_COLLISION`), `eb4f…` a ped, `5668…` a volume
+  (then `SET_PED_DEFENSIVE_AREA_VOLUME`), `2c02…` a yes/no (loaded/exists). The hashes are defined in
+  the scripts' `.zmt` data files, whose field names are hashed too. Not useful to the mod.
+- **The mod shop**: no standalone script found. `keysmodshoptutorial` (`cd3c3c04`) is the tutorial
+  mission and sets no paint. `storepage` is 149 instructions. Vehicle setters are spread over the big
+  libraries. The best lead is unnamed `7ccf416188a4bc1f` (`9edaab12`): 6 of the 15 paint candidates
+  (more than any other script) and 106 different vehicle-block natives. The ViceHook trace in a mod
+  shop is still the quickest answer.
 
 ### Data files worth knowing (common.rpf, plain XML)
 
@@ -179,7 +202,10 @@ vicerpf convert -r pack\story000\story000_script.rpf -o <dir>    (script listing
 - **`data/missions.meta`**: all 145 mission IDs with their replay text labels (`INT_PROLO`,
   `INT_CHASE`, `FT_KMODSHP`, `BAN_FINAL`, …, in story order by `UniqueMissionIndex`). Usable as the
   shared vocabulary of the mission channel.
-- **`data/levels/americas/weather.xml`**: the weather types (`HIGHPRESSURE`, `SUNNY`, `MISTY`, `FOG`,
+- **`data/levels/americas/weather.xml`**: 206 weather names. Play uses seasonal states (`AM_Sunny_Sp`,
+  `AM_Shower_Clear_Sp`, `AM_Overcast_Bright_Sp`: these 3 are the ones seen in our logs), so sync copying
+  the hashes as they are is right and nothing is missing. The mod now logs them by name
+  (`src/weather_names.rs`, from `tools/rpf/gen_weather_names.py`). The base types (`HIGHPRESSURE`, `SUNNY`, `MISTY`, `FOG`,
   `CLOUDS`, `OVERCAST`, `OVERCASTDARK`, `DRIZZLE`, `RAIN`, `THUNDER`, `THUNDERSTORM`, `HURRICANE`,
   `SHOWER`, `HAIL`, `SANDSTORM`) and the cloudscapes, with their timecycle files.
 - Also there: `relationships.meta` (ped groups), `interiors.meta`, `area.meta`,

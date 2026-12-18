@@ -17,6 +17,9 @@
 //!
 //! A judgment by hand (`mod coop missions tag <hex> mission|ambient [name]`)
 //! always wins, and gives the script a name for the log and the notices.
+//! Next come the names and kinds read from the game's own files
+//! ([`crate::script_names`]): a known story mission or world script is
+//! that, whatever it did; the guesses fill in the rest.
 //! `mod coop missions name <hex> <name>` names a script without judging
 //! it (no name clears it); `mod coop missions now` puts the mission
 //! running now first.
@@ -99,6 +102,9 @@ pub struct Entry {
     pub boots: u32,
     /// Seconds seen running, in all.
     pub secs: u64,
+    /// The kind the game's files give it ([`crate::script_names`]); not
+    /// written to the file.
+    pub known: Kind,
 }
 
 impl Entry {
@@ -106,6 +112,9 @@ impl Entry {
     pub fn kind(&self) -> Kind {
         if let Some(k) = self.tagged {
             return k;
+        }
+        if self.known != Kind::Unknown {
+            return self.known;
         }
         // A script there from the start of several game runs is the world's
         // own, unless it keeps starting next to cutscenes.
@@ -123,6 +132,8 @@ impl Entry {
     fn how(&self) -> &'static str {
         if self.tagged.is_some() {
             "tagged"
+        } else if self.known != Kind::Unknown {
+            "known"
         } else if self.with_scene > 1 || self.boots > AMBIENT_BOOTS {
             "likely"
         } else {
@@ -191,12 +202,26 @@ impl Catalog {
         self.get(hash).map_or(Kind::Unknown, Entry::kind)
     }
 
+    /// `hash`'s name: given by hand, else from the game's files; "" for none.
+    pub fn name(&self, hash: u32) -> String {
+        match self.get(hash) {
+            Some(e) if !e.name.is_empty() => e.name.clone(),
+            _ => crate::script_names::known(hash).map(|(n, _)| n.to_owned()).unwrap_or_default(),
+        }
+    }
+
     /// `hash` as the log and notices name it: its name, or its hex.
     pub fn label(&self, hash: u32) -> String {
-        match self.get(hash) {
-            Some(e) if !e.name.is_empty() => format!("{} ({hash:#010x})", e.name),
+        match self.name(hash) {
+            n if !n.is_empty() => format!("{n} ({hash:#010x})"),
             _ => format!("{hash:#010x}"),
         }
+    }
+
+    /// The entry for `hash`, made (with what the game's files say of it)
+    /// when there is none.
+    fn slot(&mut self, hash: u32) -> &mut Entry {
+        self.entries.entry(hash).or_insert_with(|| Entry { known: known_kind(hash), ..Entry::default() })
     }
 
     /// A cutscene or fade is on now: starts near it are credited.
@@ -211,7 +236,7 @@ impl Catalog {
 
     fn credit(&mut self, hash: u32) {
         let (was, now, starts, with_scene) = {
-            let e = self.entries.entry(hash).or_default();
+            let e = self.slot(hash);
             let was = e.kind();
             e.with_scene += 1;
             (was, e.kind(), e.starts, e.with_scene)
@@ -252,7 +277,7 @@ impl Catalog {
         if !self.booted {
             self.booted = true;
             for &h in &list {
-                self.entries.entry(h).or_default().boots += 1;
+                self.slot(h).boots += 1;
             }
             self.dirty = true;
             self.running = list;
@@ -282,7 +307,7 @@ impl Catalog {
         self.pending
             .retain(|p| now.saturating_duration_since(p.at) <= SCENE_NEAR);
         for &h in &started {
-            self.entries.entry(h).or_default().starts += 1;
+            self.slot(h).starts += 1;
             self.dirty = true;
             if self
                 .last_scene
@@ -323,10 +348,7 @@ impl Catalog {
             .find(|&h| self.kind(h) == Kind::Mission);
         IN_MISSION.store(first.is_some(), Ordering::Relaxed);
         MISSION.store(first.unwrap_or(0), Ordering::Relaxed);
-        *MISSION_NAME.lock().unwrap_or_else(PoisonError::into_inner) = first
-            .and_then(|h| self.get(h))
-            .map(|e| e.name.clone())
-            .unwrap_or_default();
+        *MISSION_NAME.lock().unwrap_or_else(PoisonError::into_inner) = first.map(|h| self.name(h)).unwrap_or_default();
     }
 
     fn count(&self, k: Kind) -> usize {
@@ -336,7 +358,7 @@ impl Catalog {
     /// Tags `hash` by hand (`Unknown` clears the tag), with a name when
     /// one is given.
     pub fn tag(&mut self, hash: u32, kind: Kind, name: Option<&str>) {
-        let e = self.entries.entry(hash).or_default();
+        let e = self.slot(hash);
         e.tagged = (kind != Kind::Unknown).then_some(kind);
         if let Some(n) = name {
             e.name = clean_name(n);
@@ -347,7 +369,7 @@ impl Catalog {
 
     /// Names `hash` without judging it; an empty name clears it.
     pub fn rename(&mut self, hash: u32, name: &str) {
-        self.entries.entry(hash).or_default().name = clean_name(name);
+        self.slot(hash).name = clean_name(name);
         self.dirty = true;
     }
 
@@ -433,7 +455,7 @@ impl Catalog {
                 let (entries, bad) = parse(&text);
                 // What this run saw before the file was read stays.
                 for (h, e) in entries {
-                    let mine = self.entries.entry(h).or_default();
+                    let mine = self.slot(h);
                     *mine = merge(e, mine);
                 }
                 dlog!(
@@ -497,7 +519,13 @@ fn merge(file: Entry, run: &Entry) -> Entry {
         with_scene: file.with_scene + run.with_scene,
         boots: file.boots + run.boots,
         secs: file.secs + run.secs,
+        known: run.known,
     }
+}
+
+/// The kind the game's files give `hash`, `Unknown` when they don't.
+fn known_kind(hash: u32) -> Kind {
+    crate::script_names::known(hash).map_or(Kind::Unknown, |(_, k)| k)
 }
 
 fn clean_name(n: &str) -> String {
@@ -511,7 +539,7 @@ fn clean_name(n: &str) -> String {
 /// (the name last, so it may hold spaces; the judgment after `  #`).
 fn render(entries: &BTreeMap<u32, Entry>) -> String {
     let mut out = String::from(
-        "# gta6coop: which scripts are missions. kind=auto is the mod's guess from what the script did (after the #);\n\
+        "# gta6coop: which scripts are missions. kind=auto is the mod's judgment (after the #): the game's files, else what the script did;\n\
          # set kind=mission or kind=ambient (and a name=) by hand, or use `mod coop missions tag <hex> mission|ambient [name]`.\n",
     );
     for (h, e) in entries {
@@ -695,6 +723,50 @@ mod tests {
         assert_eq!(c.get(10).unwrap().starts, 0);
     }
 
+    /// `regions`: a world script the guess took for a mission in play.
+    const REGIONS: u32 = 0x2f44071a;
+
+    #[test]
+    fn the_game_files_beat_the_guess_and_a_tag_beats_both() {
+        let intro = crate::script_names::KNOWN.iter().find(|k| k.1 == "introprologue").unwrap().0;
+        let t = Instant::now();
+        let mut c = Catalog::default();
+        c.observe(&[1], t);
+        c.scene(at(t, 1));
+        c.observe(&[1, REGIONS], at(t, 5));
+        assert_eq!(c.kind(REGIONS), Kind::Ambient, "next to a scene, but the files say ambient");
+        assert_eq!(c.label(REGIONS), "regions (0x2f44071a)");
+        // A known mission is one from its first start, no scene needed.
+        c.observe(&[1, REGIONS, intro], at(t, 100));
+        assert_eq!(c.kind(intro), Kind::Mission);
+        assert_eq!(c.get(intro).unwrap().how(), "known");
+        // A hand tag wins; clearing it goes back to the files.
+        c.tag(REGIONS, Kind::Mission, None);
+        assert_eq!(c.kind(REGIONS), Kind::Mission);
+        c.tag(REGIONS, Kind::Unknown, None);
+        assert_eq!(c.kind(REGIONS), Kind::Ambient);
+        // A hand name wins for the label.
+        c.rename(REGIONS, "world");
+        assert_eq!(c.label(REGIONS), "world (0x2f44071a)");
+    }
+
+    #[test]
+    fn the_files_kind_survives_loading_and_is_not_written() {
+        let mut c = Catalog::default();
+        c.observe(&[REGIONS], Instant::now());
+        let text = render(&c.entries);
+        let line = text.lines().find(|l| l.starts_with("0x2f44071a")).unwrap();
+        assert_eq!(line, "0x2f44071a kind=auto starts=0 scene=0 boots=1 secs=0  # ambient");
+        let dir = std::env::temp_dir().join(format!("gta6coop-missions-known-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(FILE), &text).unwrap();
+        let mut d = Catalog::default();
+        d.load(&dir);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(d.kind(REGIONS), Kind::Ambient);
+        assert_eq!(d.get(REGIONS).unwrap().boots, 1);
+    }
+
     #[test]
     fn one_scene_does_not_make_a_boot_script_a_mission() {
         let mut c = Catalog::default();
@@ -721,7 +793,7 @@ mod tests {
         let mut m = BTreeMap::new();
         m.insert(
             0xdead_beef,
-            Entry { tagged: Some(Kind::Mission), name: "A name with spaces".into(), starts: 3, with_scene: 2, boots: 0, secs: 840 },
+            Entry { tagged: Some(Kind::Mission), name: "A name with spaces".into(), starts: 3, with_scene: 2, boots: 0, secs: 840, known: Kind::Unknown },
         );
         m.insert(0x10, Entry { boots: 4, secs: 9000, ..Entry::default() });
         let (back, bad) = parse(&render(&m));
