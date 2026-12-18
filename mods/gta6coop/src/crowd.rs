@@ -788,14 +788,14 @@ struct Orphan {
 
 /// Whether the guest is near enough the host to show the host's street.
 #[derive(Default)]
-struct Bubble {
-    inside: bool,
+pub(crate) struct Bubble {
+    pub(crate) inside: bool,
 }
 
 impl Bubble {
     /// Takes the flat distance to the host (`None`: unknown, outside); the
     /// new state when it changed.
-    fn update(&mut self, dist: Option<f32>) -> Option<bool> {
+    pub(crate) fn update(&mut self, dist: Option<f32>) -> Option<bool> {
         let now = match dist {
             None => false,
             Some(d) if self.inside => d <= BUBBLE_OUT,

@@ -96,7 +96,10 @@ const TOUR: &[Step] = &[
     Step { name: "bring", cmds: &["still", "bring"], secs: 20, see: "it asks you to come to it: walk off a little, then say yes: you are moved to where it stands" },
     Step { name: "fast car", cmds: &["fast on"], secs: 30, see: "it drives a car at 35 m/s in a wide circle round where you stood: the copy glides along, no jumps (needs a car model: get in a car once first)" },
     Step { name: "loading screen", cmds: &["fast off", "follow", "quiet 25"], secs: 32, see: "it goes silent for 25 s as on a loading screen: it stands frozen where it was and is NOT deleted and made again; then it carries on" },
-    Step { name: "mission", cmds: &["follow", "activity mission"], secs: 8, see: "its label says it is in a mission" },
+    Step { name: "swimming", cmds: &["still", "swim on"], secs: 10, see: "it says it swims: where there is water, the stand-in stays with it (on land, the game's log says \"they swim\")" },
+    Step { name: "diving", cmds: &["swim dive"], secs: 10, see: "it dives: the stand-in is held with it, and the log says \"they dive\"" },
+    Step { name: "melee", cmds: &["swim off", "melee on"], secs: 8, see: "it fights hand to hand: the game's log says so (the stand-in does not swing yet)" },
+    Step { name: "mission", cmds: &["melee off", "follow", "activity mission"], secs: 8, see: "its label says it is in a mission" },
     Step { name: "free roam", cmds: &["activity free"], secs: 6, see: "its label is back to free roaming" },
     Step { name: "done", cmds: &["follow"], secs: 1, see: "back to following. Send both logs" },
 ];
@@ -107,6 +110,8 @@ const CROWD_TOUR: &[Step] = &[
     Step { name: "crowd", cmds: &["crowd 12"], secs: 30, see: "12 people and cars (6 cars with drivers, 6 walking) appear 30-80 m round you, and none of your own street: your own peds and traffic go" },
     Step { name: "crowd dead", cmds: &["crowd kill"], secs: 10, see: "one of the walking people drops dead" },
     Step { name: "crowd police", cmds: &["crowd cops"], secs: 12, see: "one of the cars becomes a police car, siren on" },
+    Step { name: "explosion", cmds: &["crowd boom"], secs: 8, see: "an explosion 15 m north of you, seen and heard, hurting nobody (objects booms on)" },
+    Step { name: "pickup", cmds: &["crowd pickup"], secs: 20, see: "with objects on (mod coop objects on): the game's log looks for its own pickup 3 m east of you; walk over it and the bot prints COLLECTED" },
     Step { name: "crowd off", cmds: &["crowd off"], secs: 15, see: "the copies go and your own street comes back" },
 ];
 
@@ -253,6 +258,9 @@ enum Cmd {
     Activity(u8),
     Armour(i32),
     Crowd(CrowdCmd),
+    /// In the water: 0 no, 1 swimming, 2 diving.
+    Swim(u8),
+    Melee(Option<bool>),
     /// Send a file (the bot's own log without a path) to the game.
     SendLog(Option<String>),
     Rejoin,
@@ -269,10 +277,16 @@ enum CrowdCmd {
     Cops,
     Car(u64),
     Ped(u64),
+    /// A pickup 3 m east of the player (of this model).
+    Pickup(Option<u64>),
+    /// An object the host moved, 6 m west of the player.
+    Prop(Option<u64>),
+    /// An explosion 15 m north of the player (of this type).
+    Boom(Option<i32>),
 }
 
 fn parse_crowd(arg: &str) -> Result<CrowdCmd, String> {
-    const HOW: &str = "crowd [N], crowd off, crowd kill, crowd cops, crowd car HEX or crowd ped HEX";
+    const HOW: &str = "crowd [N], crowd off, crowd kill, crowd cops, crowd car HEX, crowd ped HEX, crowd pickup [HEX], crowd prop [HEX] or crowd boom [TYPE]";
     let (what, rest) = arg.split_once(char::is_whitespace).map_or((arg, ""), |(w, r)| (w, r.trim()));
     let hex = || parse_hex(rest).filter(|h| *h != 0).ok_or_else(|| format!("crowd {what} needs a hex model hash"));
     Ok(match what.to_ascii_lowercase().as_str() {
@@ -282,6 +296,9 @@ fn parse_crowd(arg: &str) -> Result<CrowdCmd, String> {
         "cops" | "cop" | "police" => CrowdCmd::Cops,
         "car" => CrowdCmd::Car(hex()?),
         "ped" => CrowdCmd::Ped(hex()?),
+        "pickup" => CrowdCmd::Pickup(if rest.is_empty() { None } else { Some(hex()?) }),
+        "prop" | "object" => CrowdCmd::Prop(if rest.is_empty() { None } else { Some(hex()?) }),
+        "boom" | "explosion" => CrowdCmd::Boom(if rest.is_empty() { None } else { Some(rest.parse::<i32>().ok().filter(|k| (-1..=coop_net::MAX_BOOM_KIND).contains(k)).ok_or("crowd boom TYPE: -1 to 255")?) }),
         n => match n.parse::<usize>() {
             Ok(0) => CrowdCmd::Off,
             Ok(n) => CrowdCmd::On(Some(n.min(crowd::MAX))),
@@ -321,6 +338,9 @@ commands:
   crowd [N] / crowd off                      when hosting: N (12, up to 48) fake people and cars round you, as the host's street
   crowd kill / crowd cops                    one of them drops dead / one car turns police, siren on
   crowd car HEX / crowd ped HEX              the models they use (default: your last car, the other protagonist)
+  crowd pickup [HEX] / crowd prop [HEX]      when hosting: a pickup 3 m east of you / an object the host moved, 6 m west
+  crowd boom [TYPE]                          when hosting: an explosion 15 m north of you (TYPE -1 unknown, the default)
+  swim on|off|dive / melee [on|off]          swim, dive, or fight hand to hand
   sendlog [PATH]                             send a file to the game (default: the bot's own log)
   tour [off]                                 every co-op feature in turn (about 3 minutes), marked in both logs
   lag MS / jitter MS / loss PCT              slow, uneven or lost position updates
@@ -464,6 +484,13 @@ fn parse_cmd(line: &str) -> Result<Cmd, String> {
         "activity" => Cmd::Activity(parse_activity(arg).ok_or("activity free, mission, cutscene, paused or loading")?),
         "armour" | "armor" => Cmd::Armour(num("armour, 0 to 100")?.min(MAX_ARMOUR as u32) as i32),
         "crowd" | "street" => Cmd::Crowd(parse_crowd(arg)?),
+        "swim" => Cmd::Swim(match arg {
+            "" | "on" => 1,
+            "off" => 0,
+            "dive" | "under" => 2,
+            _ => return Err("swim on, swim off or swim dive".into()),
+        }),
+        "melee" | "fight" => Cmd::Melee(parse_switch(arg)?),
         "sendlog" => Cmd::SendLog((!arg.is_empty()).then(|| arg.to_owned())),
         "rejoin" | "reconnect" => Cmd::Rejoin,
         "quit" | "exit" | "bye" | "q" => Cmd::Quit,
@@ -641,6 +668,13 @@ struct Bot {
     told_crowd_wait: bool,
     told_crowd_no_car: bool,
     log_out: Option<LogOut>,
+    /// The host's objects and pickups (`crowd pickup`, `crowd prop`), and
+    /// when their last round went.
+    props: crowd::Props,
+    last_props: Instant,
+    /// 0 on land, 1 swimming, 2 diving.
+    swim: u8,
+    melee: bool,
 }
 
 fn timing() -> Timing {
@@ -715,6 +749,10 @@ impl Bot {
             told_crowd_wait: false,
             told_crowd_no_car: false,
             log_out: None,
+            props: crowd::Props::default(),
+            last_props: now,
+            swim: 0,
+            melee: false,
         };
         if let Some(n) = bot.set.crowd {
             bot.command(Cmd::Crowd(CrowdCmd::On(Some(n))), now);
@@ -796,6 +834,8 @@ impl Bot {
                     self.log.say("net", &format!("{name} left: {reason}"))
                 }
                 Event::Impact { ent, amount, weapon } => self.impact(ent, amount, weapon),
+                Event::Collected { prop } => self.collected(prop),
+                Event::Boom(b) => self.log.say("crowd", &format!("the game's host sent an explosion (type {}) at ({:.1}, {:.1}, {:.1})", b.kind, b.pos[0], b.pos[1], b.pos[2])),
                 Event::LogReceived { name, bytes, missing } => self.log_received(&name, &bytes, missing),
                 e @ (Event::SaveAsked
                 | Event::SaveOffered(_)
@@ -871,6 +911,26 @@ impl Bot {
         self.log.say("crowd", &msg);
     }
 
+    /// The game took one of the bot's pickups: the bot (the host) decides.
+    fn collected(&mut self, id: u16) {
+        let msg = match self.props.collect(id) {
+            Ok(model) => format!("COLLECTED: you took pickup #{id} ({model:016x}); the bot (the host) says yes: it goes"),
+            Err(why) => format!("COLLECTED: you took #{id}, refused: {why}"),
+        };
+        self.log.say("crowd", &msg);
+    }
+
+    /// The next round of the host's objects, when due.
+    fn props_tick(&mut self, s: &Session, now: Instant, connected: bool) {
+        if !s.hosting() || !connected || now.duration_since(self.last_props) < crowd::PROPS_EVERY {
+            return;
+        }
+        self.last_props = now;
+        if let Some((round, list)) = self.props.next_round() {
+            s.send_props(round, &list);
+        }
+    }
+
     /// The game sent its log: saved beside the bot's.
     fn log_received(&mut self, name: &str, bytes: &[u8], missing: u16) {
         let who = self.session.as_ref().and_then(|s| s.view().partner).map_or_else(|| "the game".to_owned(), |p| p.name);
@@ -933,6 +993,7 @@ impl Bot {
             CrowdCmd::Off => {
                 let was = self.crowd.on;
                 self.crowd.stop();
+                self.props.clear();
                 self.log.say("crowd", if was { "crowd off: the copies should go and your own street come back" } else { "the crowd is off" });
             }
             CrowdCmd::Kill => match self.crowd.on.then(|| self.crowd.kill(ped)).flatten() {
@@ -951,6 +1012,32 @@ impl Bot {
             CrowdCmd::Ped(m) => {
                 self.crowd.ped_model = Some(m);
                 self.log.say("crowd", &format!("crowd peds are {m:016x} now"));
+            }
+            CrowdCmd::Pickup(model) | CrowdCmd::Prop(model) => {
+                let Some(at) = self.anchor.as_ref().map(|a| a.pos) else {
+                    self.log.say("crowd", "no position from your game yet: join first");
+                    return;
+                };
+                let pickup = matches!(c, CrowdCmd::Pickup(_));
+                let (made, what) = if pickup {
+                    (self.props.pickup(model.unwrap_or(crowd::SOME_PICKUP), [at[0] + 3.0, at[1], at[2]]), "a pickup 3 m east of you")
+                } else {
+                    (self.props.moved(model.unwrap_or(crowd::SOME_PROP), [at[0] - 6.0, at[1], at[2]], [at[0] - 6.0, at[1] + 2.0, at[2]]), "an object moved 2 m north, 6 m west of you")
+                };
+                let note = if model.is_none() { " (a made-up model: your game finds none of its own; give a real hash to see one)" } else { "" };
+                match made {
+                    Some(id) => self.log.say("crowd", &format!("#{id}: {what}{note}. Needs objects on in the game (mod coop objects on)")),
+                    None => self.log.say("crowd", &format!("already {} objects out: crowd off clears them", crowd::MAX_PROPS)),
+                }
+            }
+            CrowdCmd::Boom(kind) => {
+                let Some(at) = self.anchor.as_ref().map(|a| a.pos) else {
+                    self.log.say("crowd", "no position from your game yet: join first");
+                    return;
+                };
+                let b = crowd::boom(at, 15.0, kind.unwrap_or(-1));
+                let sent = self.session.as_ref().is_some_and(|s| s.send_boom(&b));
+                self.log.say("crowd", &format!("an explosion (type {}) 15 m north of you{}", b.kind, if sent { ": you should see and hear it, unhurt" } else { " [not sent]" }));
             }
         }
     }
@@ -1344,6 +1431,14 @@ impl Bot {
                 self.log.say("bot", &format!("armour {n} of {MAX_ARMOUR}"));
             }
             Cmd::Crowd(c) => self.crowd_command(c),
+            Cmd::Swim(how) => {
+                self.swim = how;
+                self.log.say("bot", ["out of the water", "swimming", "diving"][usize::from(how.min(2))]);
+            }
+            Cmd::Melee(on) => {
+                self.melee = on.unwrap_or(!self.melee);
+                self.log.say("bot", &format!("fighting hand to hand: {}", self.melee));
+            }
             Cmd::SendLog(path) => self.send_log(path),
             Cmd::Rejoin => {
                 self.close();
@@ -1468,6 +1563,7 @@ impl Bot {
 
         let connected = view.status == Status::Connected;
         self.crowd_tick(&s, now, connected);
+        self.props_tick(&s, now, connected);
         self.send_log_tick(&s, now);
         s.end_quiet_log(LOG_QUIET);
 
@@ -1701,6 +1797,17 @@ impl Bot {
         }
         if self.down {
             f |= flags::DOWNED;
+        }
+        if on_foot && self.swim > 0 {
+            // Swimming, not walking.
+            f &= !(flags::WALKING | flags::RUNNING | flags::SPRINTING);
+            f |= flags::SWIMMING;
+            if self.swim > 1 {
+                f |= flags::DIVING;
+            }
+        }
+        if on_foot && self.melee {
+            f |= flags::MELEE;
         }
         // Ten metres ahead, at chest height.
         let (fx, fy) = forward(self.heading);
@@ -1978,6 +2085,15 @@ mod tests {
         assert!(s.has(flags::DOWNED) && s.vel == [0.0; 3]);
         bot.command(Cmd::Wanted(2), now);
         assert_eq!(bot.state(None, now).wanted, 2);
+        bot.command(Cmd::Down(Some(false)), now);
+        bot.command(Cmd::Swim(2), now);
+        bot.command(Cmd::Melee(Some(true)), now);
+        let s = bot.state(None, now);
+        assert!(s.has(flags::SWIMMING) && s.has(flags::DIVING) && s.has(flags::MELEE) && !s.has(flags::WALKING), "{:#x}", s.flags);
+        bot.command(Cmd::Swim(0), now);
+        bot.command(Cmd::Melee(None), now);
+        let s = bot.state(None, now);
+        assert!(!s.has(flags::SWIMMING) && !s.has(flags::DIVING) && !s.has(flags::MELEE));
         assert!(bot.state(None, now).is_sane());
     }
 
@@ -2197,6 +2313,18 @@ mod tests {
         assert_eq!(parse_cmd("crowd ped 1234"), Ok(Cmd::Crowd(CrowdCmd::Ped(0x1234))));
         assert!(parse_cmd("crowd car").is_err());
         assert!(parse_cmd("crowd dance").is_err());
+        assert_eq!(parse_cmd("crowd pickup"), Ok(Cmd::Crowd(CrowdCmd::Pickup(None))));
+        assert_eq!(parse_cmd("crowd pickup 0xab"), Ok(Cmd::Crowd(CrowdCmd::Pickup(Some(0xab)))));
+        assert_eq!(parse_cmd("crowd prop"), Ok(Cmd::Crowd(CrowdCmd::Prop(None))));
+        assert_eq!(parse_cmd("crowd boom"), Ok(Cmd::Crowd(CrowdCmd::Boom(None))));
+        assert_eq!(parse_cmd("crowd boom 7"), Ok(Cmd::Crowd(CrowdCmd::Boom(Some(7)))));
+        assert!(parse_cmd("crowd boom 999").is_err());
+        assert_eq!(parse_cmd("swim"), Ok(Cmd::Swim(1)));
+        assert_eq!(parse_cmd("swim dive"), Ok(Cmd::Swim(2)));
+        assert_eq!(parse_cmd("swim off"), Ok(Cmd::Swim(0)));
+        assert!(parse_cmd("swim fast").is_err());
+        assert_eq!(parse_cmd("melee"), Ok(Cmd::Melee(None)));
+        assert_eq!(parse_cmd("melee off"), Ok(Cmd::Melee(Some(false))));
         assert_eq!(parse_cmd("sendlog"), Ok(Cmd::SendLog(None)));
         assert_eq!(parse_cmd("sendlog C:\\x.log"), Ok(Cmd::SendLog(Some("C:\\x.log".into()))));
         let a = |s: &str| parse_args(&s.split_whitespace().map(String::from).collect::<Vec<_>>());
@@ -2214,6 +2342,8 @@ mod tests {
         assert_eq!(host.len(), TOUR.len() + CROWD_TOUR.len());
         assert_eq!(host.last().map(|s| s.name), Some("done"));
         assert!(host.iter().any(|s| s.name == "crowd"));
+        assert!(host.iter().any(|s| s.name == "pickup") && host.iter().any(|s| s.name == "explosion"));
+        assert!(join.iter().any(|s| s.name == "swimming") && join.iter().any(|s| s.name == "melee"));
         for step in CROWD_TOUR {
             for line in step.cmds {
                 assert!(parse_cmd(line).is_ok(), "step {:?}: {line:?}", step.name);
@@ -2284,6 +2414,56 @@ mod tests {
         }
         assert!(!guest.view().partner.and_then(|p| p.world).unwrap().crowd, "crowd off reaches the guest");
         bot.command(Cmd::Quit, Instant::now());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_hosting_bot_sends_pickups_and_explosions_and_hears_collections() {
+        let mut set = settings("props");
+        set.host_port = Some(0);
+        let dir = set.log_dir.clone();
+        let mut bot = Bot::new(set);
+        let port = bot.session.as_ref().unwrap().port();
+        let guest = Session::join_on(SocketAddr::from(([127, 0, 0, 1], port)), Me { name: "Jason".into(), role: Some(Role::Jason), code: String::new(), version: String::new() }, quick(), Drive::Thread).unwrap();
+        let mut last = Instant::now();
+        let mut tick = |bot: &mut Bot| {
+            guest.send_state(&PlayerState { pos: [50.0, 60.0, 7.0], model: JASON, ..Default::default() });
+            let now = Instant::now();
+            bot.tick(now, now.duration_since(last).as_secs_f32());
+            last = now;
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_secs(5) && bot.anchor.is_none() {
+            tick(&mut bot);
+        }
+        bot.command(Cmd::Crowd(CrowdCmd::Pickup(Some(0xabc))), Instant::now());
+        bot.command(Cmd::Crowd(CrowdCmd::Boom(Some(4))), Instant::now());
+        let start = Instant::now();
+        let (mut props, mut booms) = (Vec::new(), Vec::new());
+        while start.elapsed() < Duration::from_secs(5) && (props.is_empty() || booms.is_empty()) {
+            tick(&mut bot);
+            if let Some((_, p)) = guest.take_props().pop() {
+                props = p;
+            }
+            booms.extend(guest.events().into_iter().filter_map(|e| if let Event::Boom(b) = e { Some(b) } else { None }));
+        }
+        assert_eq!(props.len(), 1, "{props:?}");
+        assert_eq!((props[0].kind, props[0].model, props[0].pos), (coop_net::prop::PICKUP, 0xabc, [53.0, 60.0, 7.0]));
+        assert_eq!(booms, vec![coop_net::Boom { pos: [50.0, 75.0, 7.0], kind: 4, scale: 1.0 }]);
+
+        // The game takes it: the bot says COLLECTED and the next rounds say it is gone.
+        assert!(guest.send_collect(props[0].id));
+        let start = Instant::now();
+        let mut gone = false;
+        while start.elapsed() < Duration::from_secs(5) && !gone {
+            tick(&mut bot);
+            gone = guest.take_props().iter().any(|(_, p)| p.iter().any(|q| q.has(coop_net::prop::GONE)));
+        }
+        assert!(gone, "the pickup never went");
+        bot.command(Cmd::Quit, Instant::now());
+        let log = std::fs::read_dir(&dir).unwrap().filter_map(Result::ok).map(|e| std::fs::read_to_string(e.path()).unwrap_or_default()).collect::<String>();
+        assert!(log.contains("COLLECTED: you took pickup"), "{log}");
         let _ = std::fs::remove_dir_all(dir);
     }
 

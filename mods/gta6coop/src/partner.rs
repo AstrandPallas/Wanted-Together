@@ -946,7 +946,9 @@ impl Partner {
             return;
         };
         self.hold_weapon(m, ped, s);
-        let order = foot_order(at, heading, s);
+        crate::moves::log_changes(self.prev_flags, s.flags);
+        // In the water a go-to cannot follow them down: see moves.rs.
+        let order = crate::moves::water_order(at, s).unwrap_or_else(|| foot_order(at, heading, s));
         // Down: kneel where they are.
         if s.has(flags::DOWNED) {
             if let Order::Snap { at: to, heading } = order {

@@ -20,7 +20,7 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use crate::{
-    Ask, Ent, Gift, MAX_ENTS, MAX_PACKET, MAX_SCRIPTS, Msg, PROTOCOL, PlayerState, Role,
+    Ask, Boom, Ent, Gift, MAX_ENTS, MAX_PROPS, Prop, MAX_PACKET, MAX_SCRIPTS, Msg, PROTOCOL, PlayerState, Role,
     LOG_CHUNK, MAX_LOG, MAX_LOG_NAME, SAVE_CHUNK, SCRIPTS_PER_MSG, SaveOffer, Signal, Test, WorldState, b64_decode, b64_encode,
     clean_code, clean_name, clean_note, clean_version, decode, encode, newer, wall_ms,
 };
@@ -142,6 +142,10 @@ pub enum Event {
         bytes: Vec<u8>,
         missing: u16,
     },
+    /// On the guest: an explosion went off in the host's game.
+    Boom(Boom),
+    /// On the host: the guest walked into its copy of pickup `prop`.
+    Collected { prop: u16 },
     /// The session ended without ever connecting, or was refused.
     Failed(String),
 }
@@ -252,6 +256,8 @@ struct Shared {
     closed_answers: u64,
     /// On a guest: the host's entity rounds not yet taken, oldest first.
     ents: VecDeque<(u32, Vec<Ent>)>,
+    /// On a guest: the host's prop rounds not yet taken, oldest first.
+    props: VecDeque<(u32, Vec<Prop>)>,
     /// On a guest: the script round being put together (round, parts, the
     /// parts so far), and the last whole one.
     scripts_building: Option<ScriptRound>,
@@ -354,6 +360,7 @@ impl Shared {
             once_seen: VecDeque::new(),
             closed_answers: 0,
             ents: VecDeque::new(),
+            props: VecDeque::new(),
             scripts_building: None,
             scripts: None,
             save_chunks: VecDeque::new(),
@@ -720,6 +727,49 @@ impl Session {
         lock(&self.shared).ents.drain(..).collect()
     }
 
+    /// On the host: one round of props, split into as many packets as it
+    /// takes. Gives the packets sent.
+    pub fn send_props(&self, round: u32, props: &[Prop]) -> usize {
+        let Some(to) = self.partner_addr().filter(|_| self.hosting) else {
+            return 0;
+        };
+        let mut packets = 0;
+        let mut batch: Vec<Prop> = Vec::new();
+        for p in props.iter().take(MAX_PROPS) {
+            batch.push(p.clone());
+            if encode(&Msg::Props { round, props: batch.clone() }).len() > MAX_PACKET {
+                let last = batch.pop().expect("just pushed");
+                if !batch.is_empty() {
+                    send(&self.socket, &self.sent, to, &Msg::Props { round, props: std::mem::take(&mut batch) });
+                    packets += 1;
+                }
+                batch.push(last);
+            }
+        }
+        // An empty round goes too: it says "nothing here now".
+        if !batch.is_empty() || packets == 0 {
+            send(&self.socket, &self.sent, to, &Msg::Props { round, props: batch });
+            packets += 1;
+        }
+        packets
+    }
+
+    /// On the guest: the host's prop rounds since the last call, oldest first.
+    pub fn take_props(&self) -> Vec<(u32, Vec<Prop>)> {
+        lock(&self.shared).props.drain(..).collect()
+    }
+
+    /// On the host: an explosion went off here.
+    pub fn send_boom(&self, boom: &Boom) -> bool {
+        self.hosting && boom.is_sane() && self.send_once(&Msg::Boom { id: self.next_id(), boom: boom.clone() })
+    }
+
+    /// On the guest: this player walked into the copy of the host's pickup
+    /// `prop`.
+    pub fn send_collect(&self, prop: u16) -> bool {
+        !self.hosting && prop != 0 && self.send_once(&Msg::Collect { id: self.next_id(), prop })
+    }
+
     /// On the guest: this player hurt the copy of the host's entity `ent`.
     pub fn send_impact(&self, ent: u16, amount: i32, weapon: u32) -> bool {
         let amount = amount.clamp(1, crate::MAX_HIT);
@@ -980,6 +1030,9 @@ fn kind(msg: &Msg) -> &'static str {
         Msg::SaveChunk { .. } => "save chunk",
         Msg::SaveDone { .. } => "save done",
         Msg::LogPart { .. } => "log part",
+        Msg::Props { .. } => "props",
+        Msg::Boom { .. } => "boom",
+        Msg::Collect { .. } => "collect",
         Msg::Punch => "punch",
         Msg::Bye => "bye",
     }
@@ -1333,6 +1386,7 @@ impl Link {
             once @ (Msg::Impact { .. } | Msg::SaveAsk { .. } | Msg::SaveDone { .. }) => {
                 take_once(&mut s, once)
             }
+            once @ Msg::Collect { .. } => take_once(&mut s, once),
             Msg::SaveWant { id, at } => s.event(Event::SaveWanted { id, at }),
             Msg::LogPart { id, part, parts, name, data } => take_log_part(&mut s, id, part, parts, name, data),
             Msg::Punch => {}
@@ -1349,6 +1403,8 @@ impl Link {
             | Msg::Reject { .. }
             | Msg::Hello { .. }
             | Msg::Ents { .. }
+            | Msg::Props { .. }
+            | Msg::Boom { .. }
             | Msg::Scripts { .. }
             | Msg::SaveOffer { .. }
             | Msg::SaveChunk { .. }) => {
@@ -1433,6 +1489,8 @@ impl Link {
                     | Msg::Test { .. }) => take_once(&mut s, once),
                     once @ Msg::SaveOffer { .. } => take_once(&mut s, once),
                     Msg::Ents { round, ents } => take_ents(&mut s, round, ents),
+                    Msg::Props { round, props } => take_props(&mut s, round, props),
+                    once @ Msg::Boom { .. } => take_once(&mut s, once),
                     Msg::Scripts {
                         round,
                         part,
@@ -1450,6 +1508,7 @@ impl Link {
                         _ => s.trace(format!("dropped a bad save chunk of save {id} at {at}")),
                     },
                     other @ (Msg::Impact { .. }
+                    | Msg::Collect { .. }
                     | Msg::SaveAsk { .. }
                     | Msg::SaveWant { .. }
                     | Msg::SaveDone { .. }) => {
@@ -1517,6 +1576,28 @@ fn take_ents(s: &mut Shared, round: u32, mut ents: Vec<Ent>) {
         s.ents.pop_front();
     }
     s.ents.push_back((round, ents));
+}
+
+/// A round (or part of one) of the host's props; impossible ones are dropped.
+/// An empty round is kept: it says the host has none near now.
+fn take_props(s: &mut Shared, round: u32, mut props: Vec<Prop>) {
+    let before = props.len();
+    props.retain(Prop::is_sane);
+    props.truncate(MAX_PROPS);
+    if props.len() != before {
+        s.trace(format!("dropped {} impossible props of round {round}", before - props.len()));
+    }
+    // A packet that came twice adds nothing new.
+    let seen: std::collections::HashSet<u16> = s.props.iter().filter(|(r, _)| *r == round).flat_map(|(_, b)| b.iter().map(|p| p.id)).collect();
+    let had_round = s.props.iter().any(|(r, _)| *r == round);
+    props.retain(|p| !seen.contains(&p.id));
+    if props.is_empty() && had_round {
+        return;
+    }
+    if s.props.len() >= 64 {
+        s.props.pop_front();
+    }
+    s.props.push_back((round, props));
 }
 
 /// A part of the host's script list. The round counts once every part has
@@ -1603,6 +1684,9 @@ fn take_once(s: &mut Shared, msg: Msg) {
         Msg::SaveAsk { id } => (9, id, Event::SaveAsked),
         Msg::SaveOffer { offer } if offer.is_sane() => (10, offer.id, Event::SaveOffered(offer)),
         Msg::SaveDone { id, ok } => (11, id, Event::SaveDone { id, ok }),
+        // Kinds from 20 up: room below for other one-offs.
+        Msg::Boom { id, boom } if boom.is_sane() => (20, id, Event::Boom(boom)),
+        Msg::Collect { id, prop } if prop != 0 => (21, id, Event::Collected { prop }),
         other => {
             s.trace(format!("dropped an impossible {}: {other:?}", kind(&other)));
             return;
