@@ -48,13 +48,16 @@ pub(crate) enum Action {
     LogNew,
     Mark(String),
     Dump,
+    /// A whole `mod coop` command typed into the menu (where there is no
+    /// console, as under ViceHook): parsed and run by the menu.
+    Typed(String),
 }
 
 /// The first words of the built-in commands; any other first word goes to
 /// the features.
 const BUILT_IN: &[&str] = &["fieldtest", "field-test", "punch", "set", "status", "host", "join", "leave", "role", "name", "code", "sync", "rule", "hud", "reset", "unstick", "selftest", "self-test", "test", "tp", "mark", "dump", "log"];
 
-const USAGE: &str = "mod coop [status | set <setting> <value> | punch host <friend ip> | punch join <host ip> | bring | accept | decline | catchup | ping | say <n> | give health|ammo|weapon | wheel | switch | spectate on|off | host [port] [code] | join <address[:port]> [code] | leave | role jason|lucia|auto | name <name> | code <code>|none | sync on|off | rule ff|wanted|revive|money on|off | hud on|off | reset | selftest | fieldtest [stop | learn car|police] | missions [status|now|list|tag <hex> mission|ambient|unknown [name]|name <hex> <name>] | companion [status|off|watch|drive|probe] | objects [status|on|off|booms on|off|spawn on|off] | tp | mark [note] | dump | log [level <error|warn|info|debug|trace> | tail [lines] | new | send [last|current]]]";
+const USAGE: &str = "mod coop [status | set <setting> <value> | punch host <friend ip> | punch join <host ip> | bring | accept | decline | catchup | ping | say <n> | give health|ammo|weapon | wheel | switch | spectate on|off | host [port] [code] | join <address[:port]> [code] | leave | role jason|lucia|auto | name <name> | code <code>|none | sync on|off | rule ff|wanted|revive|money on|off | hud on|off | reset | selftest | fieldtest [stop | learn car|police] | missions [status|now|list|tag <hex> mission|ambient|unknown [name]|name <hex> <name>] | companion [status|off|watch|drive|probe] | probe auto|stop|traffic|generators|clothes|native ... | objects [status|on|off|booms on|off|spawn on|off] | tp | mark [note] | dump | log [level <error|warn|info|debug|trace> | tail [lines] | new | send [last|current]]]";
 
 pub(crate) fn parse_command(args: &str) -> Result<Action, String> {
     let words: Vec<&str> = args.split_whitespace().collect();
@@ -146,6 +149,7 @@ pub(crate) fn run(m: &Mod, action: Action) -> Result<String, String> {
     let c = guard.as_mut().ok_or("not loaded")?;
     match action {
         Action::Status => Ok(status_line(c)),
+        Action::Typed(_) => Err("a typed command is run by the menu".into()),
         Action::Host { port, code } => {
             end_session(m, c, "a new session was started");
             if let Some(port) = port {

@@ -13,7 +13,7 @@ use super::{
     A_PLAYER, Counts, Crowd, HIDDEN_CHECKS, MISSION_ENTITY, NEARBY_MAX, NEARBY_PEDS, NEARBY_VEHICLES, POPULATION_TYPE, RANDOM_COPS,
     Reaper, THIS_FRAME, arr, call, hide, lead, mission_entity, v3,
 };
-use crate::debug::dlog;
+use crate::debug::{self, dlog};
 use crate::feature::Frame;
 use crate::partner::{self, Order};
 use crate::world::{self, Spawned};
@@ -78,6 +78,13 @@ const ORDER_MOVE_M: f32 = 1.5;
 /// this many of its entities are deleted a frame.
 const CLEAR_EVERY: Duration = Duration::from_millis(250);
 const HIDE_PER_FRAME: usize = 6;
+/// How far round this player CLEAR_AREA clears on entering the host's
+/// street.
+const CLEAR_RADIUS: f32 = 300.0;
+/// For this long after that, what is left is hidden even in sight.
+const JOIN_HIDE_ALL: Duration = Duration::from_secs(10);
+/// Peds further out whose nearby lists are also read, per look.
+const PROBES_PER_LOOK: usize = 2;
 /// The population switches are set again this often while inside, in case
 /// something else turned them back.
 const REASSERT_EVERY: Duration = Duration::from_secs(5);
@@ -210,6 +217,54 @@ fn worth_giving(last: Option<(Duration, Order)>, order: Order) -> bool {
     }
 }
 
+/// The guest's street starts a step at a time after this player enters
+/// it, a couple of seconds apart, each step logged (and the log flushed)
+/// before it: all at once, in the join's own frame beside the stand-in,
+/// the game crashed (0.3.0 test, 2026-12-18) and the log could not say
+/// which step it was.
+const WARM_STEPS: [&str; 4] = [
+    "turning the game's population switches off (density caps, random cops, trains, boats)",
+    "setting the *_DENSITY_MULTIPLIER_THIS_FRAME natives to 0 each frame",
+    "hiding this game's own people and cars near this player (freeze, invisible, no collision)",
+    "making copies of the host's people and cars",
+];
+const WARM_POPULATION: u8 = 1;
+const WARM_DENSITY: u8 = 2;
+const WARM_HIDE: u8 = 3;
+const WARM_DONE: u8 = 4;
+/// Seconds after entering when each step starts.
+/// The first comes after the stand-in (made 3 s after the join).
+const WARM_AT: [u64; 4] = [6, 8, 10, 12];
+
+/// The warm-up step reached this long after entering the host's street:
+/// 0 (nothing yet) to [`WARM_DONE`].
+pub(super) fn warmup(since: Duration) -> u8 {
+    WARM_AT.iter().filter(|s| since >= Duration::from_secs(**s)).count() as u8
+}
+
+/// At most this many copies of Jason's or Lucia's model at once. The bot
+/// sends its crowd's walkers as the other protagonist; under ViceHook the
+/// 6th such ped (with the stand-in, the 7th) faulted inside VISE's
+/// spawnPed and stopped the mod (2026-12-18). A real host's street is of
+/// ambient models, so this only holds the odd story ped back.
+const PROTAGONIST_COPIES: usize = 2;
+
+fn is_protagonist(model: u64) -> bool {
+    model == world::JASON || model == world::LUCIA
+}
+
+/// The host's mission entities may take the protagonist copies up to this
+/// many (5 of one model, with the stand-in, were made without trouble).
+const PROTAGONIST_COPIES_MISSION: usize = 4;
+/// Taken off a mission entity's distance so that it is made first.
+const MISSION_FIRST: f32 = 100_000.0;
+
+/// Whether one more copy of `model` (one of the host's mission entities,
+/// or not) may be made with `made` protagonist copies already about.
+fn protagonist_room(made: usize, model: u64, mission: bool) -> bool {
+    !is_protagonist(model) || made < if mission { PROTAGONIST_COPIES_MISSION } else { PROTAGONIST_COPIES }
+}
+
 /// What a copy's update needs from this frame.
 pub(super) struct Ctx {
     now: Instant,
@@ -246,6 +301,9 @@ impl Crowd {
         if let Some(inside) = self.bubble.update(dist) {
             if inside {
                 self.counts.bubble_in += 1;
+                self.entered_at = Some(now);
+                self.warm = 0;
+                self.area_cleared_at = None;
             } else {
                 self.counts.bubble_out += 1;
             }
@@ -271,6 +329,26 @@ impl Crowd {
             self.find_orphans(m, f.me);
             return;
         };
+        let since = now.saturating_duration_since(*self.entered_at.get_or_insert(now));
+        let step = warmup(since);
+        while self.warm < step {
+            self.warm += 1;
+            dlog!(
+                Info,
+                "crowd",
+                "warm-up {}/{}: {}",
+                self.warm,
+                WARM_DONE,
+                WARM_STEPS[self.warm as usize - 1]
+            );
+            debug::flush();
+        }
+        if step < WARM_POPULATION {
+            // Just entered: the stand-in and the rest of the join go first,
+            // the host's rounds are only kept.
+            self.take(m, rounds, now);
+            return;
+        }
         if !self.thinned
             || self
                 .thinned_at
@@ -287,7 +365,9 @@ impl Crowd {
             self.thinned = true;
             self.thinned_at = Some(now);
         }
-        self.suppress_this_frame(m);
+        if step >= WARM_DENSITY {
+            self.suppress_this_frame(m);
+        }
         self.speed = f.me_state.map_or(0.0, |s| {
             let [x, y, z] = s.vel;
             (x * x + y * y + z * z).sqrt()
@@ -335,7 +415,7 @@ impl Crowd {
             .me_state
             .map(|s| v3(s.pos))
             .or_else(|| world::coords(m, me));
-        if let Some(me_at) = me_at.filter(|_| !host_quiet) {
+        if let Some(me_at) = me_at.filter(|_| !host_quiet && step >= WARM_DONE) {
             self.spawn_next(m, me_at, now);
         }
         self.find_orphans(m, Some(me));
@@ -358,7 +438,43 @@ impl Crowd {
             }
         }
 
-        self.thin(m, me, now);
+        if step >= WARM_HIDE {
+            if self.area_cleared_at.is_none() {
+                self.area_cleared_at = Some(now);
+                self.clear_area(m, me);
+            }
+            self.thin(m, me, now);
+        }
+    }
+
+    /// On entering the host's street, before any copy is made: this
+    /// game's own people and cars round this player are cleared out at
+    /// once, as far as CLEAR_AREA reaches (much further than the nearby
+    /// lists). The mod's own (mission) entities are kept. What is left is
+    /// hidden by [`Self::thin`].
+    fn clear_area(&mut self, m: &Mod, me: Guid) {
+        let Some(at) = world::coords(m, me) else {
+            return;
+        };
+        let count = |c: &mut Self| {
+            let peds = c.lister.list(m, me, false).map_or(0, |l| l.len());
+            let cars = c.lister.list(m, me, true).map_or(0, |l| l.len());
+            (peds, cars)
+        };
+        let before = count(self);
+        let r = nat!(m, CLEAR_AREA, &Args::new().vector(at).float(CLEAR_RADIUS).bool(true));
+        let after = count(self);
+        dlog!(
+            Info,
+            "crowd",
+            "CLEAR_AREA {:.0} m round this player {}: near them before {} peds {} vehicles, after {} peds {} vehicles (not yet confirmed in this build)",
+            CLEAR_RADIUS,
+            if r.is_some() { "called" } else { "could not be called" },
+            before.0,
+            before.1,
+            after.0,
+            after.1
+        );
     }
 
     /// Takes the host's latest rounds in.
@@ -413,6 +529,19 @@ impl Crowd {
             return;
         }
         let have = |cid: u16| self.copies.get(&cid).and_then(Mirror::have);
+        let protagonists = self
+            .copies
+            .values()
+            .filter(|c| is_protagonist(c.ent.model) && matches!(c.slot, Slot::Have(_) | Slot::Asked { .. }))
+            .count();
+        if protagonists >= PROTAGONIST_COPIES && !self.protagonists_capped {
+            self.protagonists_capped = true;
+            dlog!(
+                Warn,
+                "crowd",
+                "the host sends people of Jason's or Lucia's model: only {PROTAGONIST_COPIES} are copied (VISE's spawnPed faulted on the 6th, 2026-12-18)"
+            );
+        }
         let cands: Vec<(u16, f32)> = self
             .copies
             .iter()
@@ -425,11 +554,14 @@ impl Crowd {
                 !c.ent.has(ent::DEAD) && now.saturating_duration_since(c.heard) < FRESH
             })
             .filter(|(_, c)| c.ent.car.is_none_or(|cid| have(cid).is_some()))
+            .filter(|(_, c)| protagonist_room(protagonists, c.ent.model, c.ent.has(ent::MISSION)))
             // Moving fast, people on foot are passed in a moment: only
             // vehicles (and the people in them) are made.
             .filter(|(_, c)| !fast || c.vehicle() || c.ent.car.is_some())
-            .map(|(id, c)| (*id, world::flat_distance(v3(c.ent.pos), me_at)))
-            .filter(|(_, d)| *d <= range)
+            .map(|(id, c)| (*id, world::flat_distance(v3(c.ent.pos), me_at), c.ent.has(ent::MISSION)))
+            .filter(|(_, d, _)| *d <= range)
+            // The host's mission people and cars are made first.
+            .map(|(id, d, mission)| (id, if mission { d - MISSION_FIRST } else { d }))
             .collect();
         for id in spawn_order(cands).into_iter().take(LOAD_AHEAD) {
             let Some(c) = self.copies.get(&id) else {
@@ -643,31 +775,68 @@ impl Crowd {
                 }
                 dlog!(Info, "crowd", "this player got into a hidden car {car}: shown again");
             }
-            for vehicles in [false, true] {
-                let (bit, name) = if vehicles {
-                    (NEARBY_VEHICLES, "GET_PED_NEARBY_VEHICLES")
-                } else {
-                    (NEARBY_PEDS, "GET_PED_NEARBY_PEDS")
-                };
-                let list = match self.lister.list(m, me, vehicles) {
-                    Ok(list) => {
-                        self.firsts
-                            .log(bit, name, || format!("{} near this player", list.len()));
-                        list
-                    }
-                    Err(e) => {
-                        self.firsts.log(bit, name, || format!("nothing read: {e}"));
-                        continue;
-                    }
-                };
-                for g in list {
-                    if !ours.contains(&g)
-                        && !self.hidden.contains_key(&g)
-                        && !self.reaper.spared(g)
-                        && !self.doomed.iter().any(|(d, _)| *d == g)
-                        && self.doomed.len() < NEARBY_MAX as usize
-                    {
-                        self.doomed.push_back((g, vehicles));
+            // The game's nearby lists reach only a short way round a ped:
+            // asked round this player alone, its street stays in sight a
+            // little further out and vanishes as one comes close. So they
+            // are also asked round a few peds further out (copies of the
+            // host's people and peds already hidden; never a vehicle), a
+            // couple a look in turn, which reaches past this player's own.
+            let mut far: Vec<Guid> = self
+                .copies
+                .values()
+                .filter(|c| !c.vehicle())
+                .filter_map(Mirror::have)
+                .chain(self.hidden.iter().filter(|(_, v)| !**v).map(|(g, _)| *g))
+                .filter(|g| *g != me)
+                .collect();
+            far.sort_unstable_by_key(|g| (g.low, g.high));
+            far.dedup();
+            let mut probes = vec![me];
+            if !far.is_empty() {
+                for i in 0..PROBES_PER_LOOK.min(far.len()) {
+                    probes.push(far[(self.probe_turn + i) % far.len()]);
+                }
+                self.probe_turn = self.probe_turn.wrapping_add(PROBES_PER_LOOK);
+            }
+            for (i, probe) in probes.into_iter().enumerate() {
+                let mine = i == 0;
+                for vehicles in [false, true] {
+                    let (bit, name) = if vehicles {
+                        (NEARBY_VEHICLES, "GET_PED_NEARBY_VEHICLES")
+                    } else {
+                        (NEARBY_PEDS, "GET_PED_NEARBY_PEDS")
+                    };
+                    let list = match self.lister.list(m, probe, vehicles) {
+                        Ok(list) => {
+                            if mine {
+                                self.firsts
+                                    .log(bit, name, || format!("{} near this player", list.len()));
+                            }
+                            list
+                        }
+                        Err(e) => {
+                            if mine {
+                                self.firsts.log(bit, name, || format!("nothing read: {e}"));
+                            }
+                            continue;
+                        }
+                    };
+                    for g in list {
+                        if g != me
+                            && !ours.contains(&g)
+                            && !self.hidden.contains_key(&g)
+                            && !self.reaper.spared(g)
+                            && !self.doomed.iter().any(|(d, _)| *d == g)
+                            && self.doomed.len() < NEARBY_MAX as usize
+                        {
+                            self.doomed.push_back((g, vehicles));
+                            if !mine {
+                                self.counts.found_far += 1;
+                                if self.counts.found_far == 1 {
+                                    dlog!(Info, "crowd", "asking round a ped further out ({probe}) found more of this game's street: the search reaches past this player's own");
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -694,6 +863,19 @@ impl Crowd {
             if mission != Some(false) {
                 continue;
             }
+            // Never hidden while this player can see it: it would vanish
+            // before their eyes. It is listed again on the next look and
+            // goes once it is off screen or behind something.
+            // (Right after joining everything goes at once: the street is
+            // being swapped for the host's.)
+            let joining = self.area_cleared_at.is_some_and(|t| now.saturating_duration_since(t) < JOIN_HIDE_ALL);
+            if !joining && world::in_sight(m, g) {
+                self.counts.waited_in_sight += 1;
+                if self.counts.waited_in_sight == 1 {
+                    dlog!(Info, "crowd", "this game's own {} {g} is in sight: it is hidden only once this player looks away", if vehicle { "vehicle" } else { "ped" });
+                }
+                continue;
+            }
             if self.types_logged < 8 {
                 self.types_logged += 1;
                 let kind =
@@ -702,10 +884,11 @@ impl Crowd {
                     .log(POPULATION_TYPE, "GET_ENTITY_POPULATION_TYPE", || {
                         format!("{kind:?}")
                     });
+                let model = world::model_of(m, g).map_or("?".into(), |h| format!("{h:016x}"));
                 dlog!(
                     Debug,
                     "crowd",
-                    "hiding this game's own {} {g}: population type {kind:?}",
+                    "hiding this game's own {} {g}: model {model}, population type {kind:?}",
                     if vehicle { "vehicle" } else { "ped" }
                 );
             }
@@ -797,6 +980,12 @@ impl Crowd {
             SET_PARKED_VEHICLE_DENSITY_MULTIPLIER_THIS_FRAME,
             &Args::new().float(0.0)
         );
+        // A fourth ped density, for ambient (wandering) peds.
+        nat!(
+            m,
+            _SET_AMBIENT_PED_DENSITY_MULTIPLIER_THIS_FRAME,
+            &Args::new().float(0.0)
+        );
         self.firsts.log(
             THIS_FRAME,
             "the *_DENSITY_MULTIPLIER_THIS_FRAME natives",
@@ -873,6 +1062,9 @@ impl Crowd {
     /// Deletes every copy (but one this player is in) and turns this game's
     /// street back on.
     pub(super) fn shutdown(&mut self, m: &Mod, why: &str) {
+        self.entered_at = None;
+        self.warm = 0;
+        self.area_cleared_at = None;
         if !self.copies.is_empty() {
             dlog!(
                 Info,
@@ -1175,6 +1367,30 @@ fn update_vehicle(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_couple_of_protagonist_copies_are_made() {
+        let walker = 0x1234_5678_9abc_def0;
+        assert!(protagonist_room(0, world::JASON, false));
+        assert!(protagonist_room(1, world::LUCIA, false));
+        assert!(!protagonist_room(PROTAGONIST_COPIES, world::JASON, false));
+        assert!(protagonist_room(PROTAGONIST_COPIES, world::JASON, true));
+        assert!(!protagonist_room(PROTAGONIST_COPIES_MISSION, world::JASON, true));
+        assert!(protagonist_room(50, walker, false));
+    }
+
+    #[test]
+    fn the_street_starts_a_step_at_a_time() {
+        let at = |ms: u64| warmup(Duration::from_millis(ms));
+        assert_eq!(at(0), 0);
+        assert_eq!(at(5_999), 0);
+        assert_eq!(at(6_000), WARM_POPULATION);
+        assert_eq!(at(8_000), WARM_DENSITY);
+        assert_eq!(at(10_500), WARM_HIDE);
+        assert_eq!(at(12_000), WARM_DONE);
+        assert_eq!(at(60_000), WARM_DONE);
+        assert_eq!(WARM_STEPS.len(), WARM_DONE as usize);
+    }
 
     #[test]
     fn copies_unheard_for_two_seconds_are_stale() {

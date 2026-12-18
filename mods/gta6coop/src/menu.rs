@@ -21,6 +21,8 @@ pub(crate) enum Field {
     PunchFriend,
     /// Joining without port forwarding: the host's address.
     PunchHost,
+    /// Any `mod coop` command, without the `mod coop` (no console under ViceHook).
+    Command,
 }
 
 impl Field {
@@ -31,6 +33,7 @@ impl Field {
             Field::Code => "Session code (empty: none)",
             Field::PunchFriend => "No port forwarding: your friend's public IP",
             Field::PunchHost => "No port forwarding: the host's public IP",
+            Field::Command => "Command (as after `mod coop`)",
         }
     }
 
@@ -40,6 +43,7 @@ impl Field {
             Field::Name => 24,
             Field::Code => 32,
             Field::PunchFriend | Field::PunchHost => 80,
+            Field::Command => 120,
         }
     }
 
@@ -55,6 +59,8 @@ impl Field {
             Field::PunchFriend | Field::PunchHost if text.is_empty() => None,
             Field::PunchFriend => Some(Action::HostPunch { friend: text.to_owned() }),
             Field::PunchHost => Some(Action::JoinPunch { address: text.to_owned() }),
+            Field::Command if text.is_empty() => None,
+            Field::Command => Some(Action::Typed(text.to_owned())),
         }
     }
 }
@@ -136,6 +142,9 @@ pub(crate) fn build_menu(ui: &mut larp_mod_api::menu::Ui, c: &mut Coop, actions:
     }
     if ui.button("Go to my partner") {
         actions.push(Action::GoToPartner);
+    }
+    if ui.button("Type a command...") {
+        *begin = Some(Field::Command);
     }
     let connected = c.session.as_ref().is_some_and(|s| s.view().partner.is_some());
     for f in c.features.all() {
@@ -322,6 +331,8 @@ mod tests {
         assert_eq!(t.text.len(), Field::Name.max());
         assert_eq!(edit(&mut t, &['\u{1b}']), Edit::Cancelled);
         assert_eq!(Field::Address.action("  "), None);
+        assert_eq!(Field::Command.action(" "), None);
+        assert_eq!(Field::Command.action(" probe clothes "), Some(Action::Typed("probe clothes".into())));
         assert_eq!(Field::Code.action(""), Some(Action::Code(String::new())));
     }
 }

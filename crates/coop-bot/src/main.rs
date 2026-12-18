@@ -31,6 +31,9 @@ use coop_net::{Ask, DEFAULT_PORT, LOG_CHUNK, MAX_LOG, Drive, Event, Gift, LINES,
 /// Story protagonist model hashes, as the mod has them (`world.rs`).
 const JASON: u64 = 0xfbf1_dae4_1545_b75d;
 const LUCIA: u64 = 0x6b13_b6b4_3f95_9856;
+/// A street walker's model, seen in the game (2026-12-18, near the
+/// beach at -1267, 813): the crowd's default ped.
+const STREET_PED: u64 = 0xc938_b3b0_2e22_482c;
 
 /// How often the bot reads the link: often, so its round trips are not
 /// longer than the game's.
@@ -379,7 +382,7 @@ commands:
   armour N                                   have N armour of 100
   crowd [N] / crowd off                      when hosting: N (12, up to 48) fake people and cars round you, as the host's street
   crowd kill / crowd cops                    one of them drops dead / one car turns police, siren on
-  crowd car HEX / crowd ped HEX              the models they use (default: your last car, the other protagonist)
+  crowd car HEX / crowd ped HEX              the models they use (default: your last car, a street walker)
   mission [NAME]                             when hosting: start a mission; some of the crowd become its people and cars, with blips
   mission pass|fail|end                      when hosting: the mission ends (passed, failed, or just ended)
   crowd pickup [HEX] / crowd prop [HEX]      when hosting: a pickup 3 m east of you / an object the host moved, 6 m west
@@ -1005,19 +1008,12 @@ impl Bot {
         }
     }
 
-    /// The model the crowd's peds use: `crowd ped HEX`, else the protagonist
-    /// the player is not (a ped of the player's own model would not show).
+    /// The model the crowd's peds use: `crowd ped HEX`, else a street
+    /// walker of the game's own. (The protagonist the player is not was
+    /// used before: several of them stopped the mod under ViceHook.)
     fn crowd_ped(&self) -> Option<u64> {
-        if let Some(m) = self.crowd.ped_model {
-            return Some(m);
-        }
-        let mine = self.anchor.as_ref()?.model;
-        Some(match mine {
-            JASON => LUCIA,
-            LUCIA => JASON,
-            _ if model_of(self.role) != mine => model_of(self.role),
-            _ => return None,
-        })
+        self.anchor.as_ref()?;
+        Some(self.crowd.ped_model.unwrap_or(STREET_PED))
     }
 
     /// The model the crowd's cars use: `crowd car HEX`, else the last car
@@ -2573,7 +2569,7 @@ mod tests {
         }
         assert_eq!(got.len(), 6, "2 cars, 2 drivers, 2 walkers: {got:?}");
         assert!(got.iter().all(|e| e.is_sane() && (e.kind == coop_net::ent::VEHICLE) == (e.model == 0xabcd)));
-        assert!(got.iter().filter(|e| e.kind == coop_net::ent::PED).all(|e| e.model == LUCIA), "never the player's own model");
+        assert!(got.iter().filter(|e| e.kind == coop_net::ent::PED).all(|e| e.model == STREET_PED), "a street walker, never a protagonist");
 
         // The guest shoots a walker dead; the next rounds say so.
         let walker = crowd::walker_id(0);

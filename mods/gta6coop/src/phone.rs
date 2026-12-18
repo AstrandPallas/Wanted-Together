@@ -384,6 +384,9 @@ impl Phone {
             }
         }
         let Some(v) = self.vise.as_ref() else { return };
+        if v.is_open() {
+            *lock_in_hand() = Some(std::time::Instant::now());
+        }
 
         if self.showing {
             if !menu.is_open() {
@@ -614,6 +617,18 @@ static SHOWN: std::sync::Mutex<Option<[f32; 4]>> = std::sync::Mutex::new(None);
 
 fn lock_shown() -> std::sync::MutexGuard<'static, Option<[f32; 4]>> {
     SHOWN.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+static IN_HAND: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
+
+fn lock_in_hand() -> std::sync::MutexGuard<'static, Option<std::time::Instant>> {
+    IN_HAND.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Whether the phone was out (open in this player's hand) within `within`.
+/// Copying the player (`CLONE_PED`) while it is crashed the game.
+pub fn in_hand_within(within: std::time::Duration) -> bool {
+    lock_in_hand().is_some_and(|t| t.elapsed() < within)
 }
 
 /// Where the app was drawn last, in thousandths.

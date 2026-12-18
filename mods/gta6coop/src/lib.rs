@@ -30,6 +30,7 @@ mod missions;
 mod moves;
 mod objects;
 mod phone;
+mod probe;
 mod report;
 mod savesync;
 mod selftest;
@@ -127,6 +128,8 @@ struct Coop {
     role: Option<Role>,
     /// The same-role warning has been shown for this pairing.
     warned_same_role: bool,
+    /// The last command typed into the menu, offered again next time.
+    last_command: String,
     // What the log needs.
     natives_checked: bool,
     marks: u32,
@@ -184,6 +187,7 @@ fn main(m: Mod) {
         last_role_check: None,
         role: None,
         warned_same_role: false,
+        last_command: String::new(),
         natives_checked: false,
         marks: 0,
         perf: Perf::default(),
@@ -332,7 +336,14 @@ fn tick(m: &Mod, menu: &mut Menu, typing: &mut Option<Typing>) {
                     Edit::Cancelled => Some(None),
                 };
                 if let Some(action) = done {
-                    dlog!(Info, "menu", "typed into {:?}: {}", t.field, if done_is_private(t.field) { "(hidden)".into() } else { format!("{:?}", t.text) });
+                    if action.is_none() {
+                        dlog!(Info, "menu", "{:?} field cancelled (or left empty)", t.field);
+                    } else {
+                        dlog!(Info, "menu", "typed into {:?}: {}", t.field, if done_is_private(t.field) { "(hidden)".into() } else { format!("{:?}", t.text) });
+                    }
+                    if t.field == Field::Command && !t.text.trim().is_empty() {
+                        c.last_command = t.text.trim().to_owned();
+                    }
                     actions.extend(action);
                     *typing = None;
                     m.want_text(false);
@@ -347,6 +358,7 @@ fn tick(m: &Mod, menu: &mut Menu, typing: &mut Option<Typing>) {
                         Field::Name => c.settings.name.clone(),
                         Field::Code => c.settings.code.clone(),
                         Field::PunchFriend | Field::PunchHost => String::new(),
+                        Field::Command => c.last_command.clone(),
                     };
                     dlog!(Info, "menu", "typing into {field:?}");
                     m.want_text(true);
@@ -361,10 +373,25 @@ fn tick(m: &Mod, menu: &mut Menu, typing: &mut Option<Typing>) {
     }
     for action in actions {
         dlog!(Info, "menu", "{action:?}");
-        let (text, tone) = match run(m, action) {
+        // A typed command's whole answer also goes to a notice: the menu's
+        // status line shows only its first line.
+        let typed = matches!(action, Action::Typed(_));
+        let result = match action {
+            Action::Typed(words) => parse_command(&words).and_then(|a| run(m, a)),
+            a => run(m, a),
+        };
+        let (text, tone) = match result {
             Ok(t) => (t, Tone::Good),
             Err(t) => (t, Tone::Warn),
         };
+        if typed {
+            dlog!(Info, "command", "typed in the menu -> {text}");
+            let mut shown: String = text.lines().map(str::trim).collect::<Vec<_>>().join(" | ");
+            if shown.chars().count() > 400 {
+                shown = shown.chars().take(400).collect::<String>() + "...";
+            }
+            m.notify(&shown, 10_000);
+        }
         dlog!(Info, "menu", "-> {}", text.lines().next().unwrap_or(""));
         menu.status(m, text.lines().next().unwrap_or("").to_owned(), tone);
     }

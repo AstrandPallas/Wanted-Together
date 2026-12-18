@@ -29,6 +29,42 @@ use crate::debug::{self, dlog};
 use crate::world::{self, Spawned};
 
 /// How long a spawned ped or car has to turn up before it is asked for again.
+/// Written in the data folder just before `CLONE_PED`, and removed once
+/// the game has lived on [`CLONE_SURVIVED`] after it. Found at the next
+/// copy, it means the copy crashed the game: it becomes [`CLONE_CRASHED`],
+/// and the player is not copied again while that file is there.
+const CLONE_MARK: &str = "clone_pending.txt";
+const CLONE_CRASHED: &str = "clone_crashed.txt";
+const CLONE_SURVIVED: Duration = Duration::from_secs(10);
+/// How long the phone must be away before the player is copied.
+const PHONE_SETTLE: Duration = Duration::from_secs(3);
+
+fn write_clone_mark() -> Instant {
+    let path = crate::vicehook::data_folder().join(CLONE_MARK);
+    let _ = std::fs::write(&path, "CLONE_PED was called and the game had not yet lived on 10 s after it\n");
+    Instant::now()
+}
+
+fn clear_clone_mark(marked: Option<Instant>) {
+    if marked.is_some() {
+        let _ = std::fs::remove_file(crate::vicehook::data_folder().join(CLONE_MARK));
+    }
+}
+
+/// Whether a copy crashed the game before: a mark left by an earlier run
+/// (turned into [`CLONE_CRASHED`] here), or that file already.
+fn clone_crashed_before() -> bool {
+    let dir = crate::vicehook::data_folder();
+    let crashed = dir.join(CLONE_CRASHED);
+    let mark = dir.join(CLONE_MARK);
+    if mark.exists() {
+        let _ = std::fs::rename(&mark, &crashed);
+    }
+    crashed.exists()
+}
+
+/// How long after the join the first stand-in is made.
+const FIRST_STAND_IN_DELAY: Duration = Duration::from_secs(3);
 const FIND_FOR: Duration = Duration::from_secs(3);
 /// How long after a failed spawn before trying again.
 const RETRY_AFTER: Duration = Duration::from_secs(3);
@@ -342,6 +378,13 @@ pub struct Partner {
     loading: Option<(u64, Instant)>,
     /// Copying the player failed once: plain spawns from then on.
     no_clone: bool,
+    /// When the first stand-in of this session was wanted: it is made
+    /// [`FIRST_STAND_IN_DELAY`] later, not in the join's own frame.
+    first_wanted: Option<Instant>,
+    /// When this run wrote [`CLONE_MARK`] before a `CLONE_PED`, and whether
+    /// waiting for the phone is logged.
+    clone_marked: Option<Instant>,
+    phone_wait_logged: bool,
     /// Their previous flags, for the moment a jump or climb starts.
     prev_flags: u16,
     /// No go-to orders until then (mid-jump).
@@ -390,6 +433,9 @@ impl Default for Partner {
             stale: false,
             loading: None,
             no_clone: false,
+            first_wanted: None,
+            clone_marked: None,
+            phone_wait_logged: false,
             prev_flags: 0,
             airborne_until: None,
             weapon_shown: 0,
@@ -516,6 +562,7 @@ impl Partner {
         if self.held {
             dlog!(Info, "partner", "the stand-in held through the dropped link is gone now");
         }
+        clear_clone_mark(self.clone_marked.take());
         *self = Partner { counts, no_clone: self.no_clone, ..Partner::default() };
     }
 
@@ -714,6 +761,10 @@ impl Partner {
     /// Spawns (or respawns, if the model changed) the stand-in ped. True
     /// once there is one of the right model.
     fn ped_ready(&mut self, m: &Mod, me: Option<Guid>, s: &PlayerState, role: Option<Role>) -> bool {
+        if self.clone_marked.is_some_and(|t| t.elapsed() > CLONE_SURVIVED) {
+            // The game lived on after the copy: the mark goes.
+            clear_clone_mark(self.clone_marked.take());
+        }
         let model = model_for(m, s, role);
         let at = v3(s.pos);
         match self.ped {
@@ -731,6 +782,16 @@ impl Partner {
         let not: Vec<Guid> = me.into_iter().collect();
         match self.ped {
             Slot::Empty | Slot::Failed { .. } => {
+                // The first stand-in waits a few seconds after the join, so
+                // that a crash it causes is told apart from the rest of the
+                // join (the game crashed in the join's frame, 2026-12-18).
+                let since = *self.first_wanted.get_or_insert_with(|| {
+                    dlog!(Info, "partner", "the first stand-in is made in {} s", FIRST_STAND_IN_DELAY.as_secs());
+                    Instant::now()
+                });
+                if since.elapsed() < FIRST_STAND_IN_DELAY {
+                    return false;
+                }
                 if !world::load_model(m, model) {
                     match self.loading {
                         Some((was, since)) if was == model => {
@@ -752,12 +813,31 @@ impl Partner {
                 // They play the same character as this player: a fresh ped
                 // of the player's own model comes out invisible, so copy
                 // the player instead. The copy turns up where they stand.
-                let mine = me.filter(|_| !self.no_clone).filter(|&p| world::model_of(m, p) == Some(model)).and_then(|p| world::coords(m, p).map(|c| (p, c)));
+                let same = me.filter(|&p| world::model_of(m, p) == Some(model));
+                if same.is_some() && !self.no_clone && self.clone_marked.is_none() && clone_crashed_before() {
+                    dlog!(Warn, "partner", "CLONE_PED crashed the game before ({} found): plain stand-ins from now, which may be invisible while you both play the same character; delete {} to try copying again", CLONE_MARK, CLONE_CRASHED);
+                    self.no_clone = true;
+                }
+                if same.is_some() && !self.no_clone && crate::phone::in_hand_within(PHONE_SETTLE) {
+                    // Copying the player while the phone is out crashed the
+                    // game (2026-12-18, three times): wait until it is away.
+                    if !self.phone_wait_logged {
+                        self.phone_wait_logged = true;
+                        dlog!(Info, "partner", "waiting for the phone to be put away before copying your ped for the stand-in");
+                    }
+                    return false;
+                }
+                let mine = same.filter(|_| !self.no_clone).and_then(|p| world::coords(m, p).map(|c| (p, c)));
                 let spot = mine.map_or(at, |(_, c)| c);
                 let before = world::closest_ped_of(m, spot, FIND_RADIUS, model, &not);
                 if let Some(b) = before {
                     dlog!(Info, "partner", "a ped of the same model ({b}) is already at the spot (the story's own Jason/Lucia?): it will not be taken for the stand-in");
                 }
+                if mine.is_some() {
+                    self.clone_marked = Some(write_clone_mark());
+                }
+                dlog!(Info, "partner", "about to call {} for the stand-in", if mine.is_some() { "CLONE_PED" } else { "CREATE_PED" });
+                debug::flush();
                 let asked_at = Instant::now();
                 let (got, spot, clone) = match mine {
                     Some((p, _)) => match world::clone_ped(m, p) {

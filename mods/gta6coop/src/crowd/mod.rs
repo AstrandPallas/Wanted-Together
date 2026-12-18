@@ -52,6 +52,8 @@ fn call(m: &Mod, hash: u64, name: &'static str, args: &Args) -> Option<Result4> 
 }
 
 const NATIVES: &[(&str, u64)] = &[
+    ("CLEAR_AREA", n::CLEAR_AREA),
+    ("_SET_AMBIENT_PED_DENSITY_MULTIPLIER_THIS_FRAME", n::_SET_AMBIENT_PED_DENSITY_MULTIPLIER_THIS_FRAME),
     ("GET_PED_NEARBY_PEDS", n::GET_PED_NEARBY_PEDS),
     ("GET_PED_NEARBY_VEHICLES", n::GET_PED_NEARBY_VEHICLES),
     (
@@ -320,6 +322,11 @@ impl Lister {
     }
 }
 
+/// The vehicles the game lists near `ped`, outside the crowd (for probes).
+pub(crate) fn vehicles_near(m: &Mod, ped: Guid) -> Result<Vec<Guid>, String> {
+    Lister::default().vehicles(m, ped)
+}
+
 /// The peds the game lists near `ped` (`GET_PED_NEARBY_PEDS`, tested).
 pub(crate) fn peds_near(m: &Mod, ped: Guid) -> Result<Vec<Guid>, String> {
     let mut out: u64 = 0;
@@ -453,6 +460,10 @@ struct Counts {
     snaps: u64,
     impacts_sent: u64,
     cleared: u64,
+    /// Entities of this game's street found round peds further out.
+    found_far: u64,
+    /// Times one of this game's street was left alone while in sight.
+    waited_in_sight: u64,
     bubble_in: u64,
     bubble_out: u64,
 }
@@ -476,6 +487,8 @@ pub struct Crowd {
     /// is what likely crashed guests in 0.2.0.
     hidden: HashMap<Guid, bool>,
     hidden_turn: usize,
+    /// Which peds further out the street is next looked for round.
+    probe_turn: usize,
     /// When the host's last round came, and whether its going quiet is
     /// logged.
     last_round: Option<Instant>,
@@ -492,6 +505,14 @@ pub struct Crowd {
     lister: Lister,
     reaper: Reaper,
     missing_since: Option<Instant>,
+    /// When this player last entered the host's street, and the warm-up
+    /// step reached since ([`guest::warmup`]).
+    entered_at: Option<Instant>,
+    /// When the street round this player was cleared on entering.
+    area_cleared_at: Option<Instant>,
+    warm: u8,
+    /// Whether holding protagonist copies back is logged.
+    protagonists_capped: bool,
 }
 
 impl Default for Crowd {
@@ -509,6 +530,7 @@ impl Default for Crowd {
             doomed: VecDeque::new(),
             hidden: HashMap::new(),
             hidden_turn: 0,
+            probe_turn: 0,
             last_round: None,
             quiet_logged: false,
             speed: 0.0,
@@ -521,6 +543,10 @@ impl Default for Crowd {
             lister: Lister::default(),
             reaper: Reaper::default(),
             missing_since: None,
+            entered_at: None,
+            area_cleared_at: None,
+            warm: 0,
+            protagonists_capped: false,
         }
     }
 }
@@ -671,7 +697,7 @@ impl Feature for Crowd {
             .filter(|c| c.vehicle() && c.have().is_some())
             .count();
         format!(
-            "sharing {}; host: {} sent in {} rounds (last {}, {} followed), hits taken {}; guest: copies {peds} peds {cars} vehicles of {} heard, made {}, failed {}, removed {}, remodelled {}, remade {}, lost {}, killed {}, snaps {}, hits sent {}, own street hidden {}, street entered {} left {}{}",
+            "sharing {}; host: {} sent in {} rounds (last {}, {} followed), hits taken {}; guest: copies {peds} peds {cars} vehicles of {} heard, made {}, failed {}, removed {}, remodelled {}, remade {}, lost {}, killed {}, snaps {}, hits sent {}, own street hidden {} ({} found round peds further out, {} waits while in sight), street entered {} left {}{}",
             if self.on { "on" } else { "off" },
             c.sent,
             c.rounds,
@@ -689,6 +715,8 @@ impl Feature for Crowd {
             c.snaps,
             c.impacts_sent,
             c.cleared,
+            c.found_far,
+            c.waited_in_sight,
             c.bubble_in,
             c.bubble_out,
             if self.thinned {

@@ -141,6 +141,7 @@ Under ViceHook:
 
 - **F1** opens the menu (VODKA uses F5 to F10 itself, and Kerosene uses F2 to F4, F11 and F12). **Home** marks a moment. Change them with `menu_key` and `mark_key` in `mods\gta6coop\settings.txt`, for example `menu_key=F1` or `mark_key=End`.
 - There's no console, so everything is in the menu. **Join an address...**, **Your name** and **Session code** open a field to type into: Enter to accept, Esc to cancel.
+- **Type a command...** in the menu takes any command from the table below, without the `mod coop` (for example `probe clothes`). Its answer shows as a notice and in the log, and the field offers your last command again next time.
 - The link is read once a frame. A loading screen pauses it, so a partner is only dropped after 60 s of silence (12 s under larp).
 - Insert (ViceHook's hot reload) ends the session. The stand-in stays in the world until the game clears it, because natives can't be called while a plugin unloads.
 - `ViceHook.log` in `mods` records whether `gta6coop.asi` loaded. The mod's own log is in `mods\gta6coop\logs`.
@@ -205,6 +206,7 @@ In the game, press **F7** for the menu (**F1** on VODKA, or the **Co-op** app on
 | `mod coop missions [status\|now\|list\|tag <hex> mission\|ambient\|unknown [name]\|name <hex> [name]]` | Which scripts are missions: the status, what runs now (the mission first), the list, tagging one by hand, or naming one. |
 | `mod coop mission [status\|blips on\|off]` | The host's missions on the guest: what runs, the counts, and the blips on the host's mission people and cars. |
 | `mod coop companion [status\|off\|watch\|drive\|probe]` | The story companion experiment (see What works now): its mode, or probing the story's ped. |
+| `mod coop probe auto\|stop\|traffic\|generators\|clothes\|native ...` | Try natives the game's code only hints at (see Experimental probes). Save first. |
 | `mod coop spectate on\|off` | Watching your partner while down, for this game run. |
 | `mod coop set <setting> <value>` | Changes a setting and saves it: `port`, `down_health`, `bleed_out`, `spectate`, `catch_up`, `companion_perschar`, `follow_strict_vodka`, `menu_key`, `mark_key`, `interact_key`, `ping_key`. All of them are in the menu under **Settings** too. |
 | `mod coop leave` | Ends the session. |
@@ -280,6 +282,12 @@ Two settings try out natives nobody has confirmed in this game build. Both are *
   - `terminate`: as `exit`, then `TERMINATE_THREAD` as a last resort. This kills the script without letting it clean up, so it can leave the story in a broken state. **Save first**, and only use it on a save you can lose.
 
 A test session: save, set `follow_strict_vodka=log` on the guest and `companion_perschar=log` on the host, play into a mission with both leads, and send both logs (look for `vodka` and `perschar:`). If `log` names only real missions, try `exit` next time.
+
+The `mod coop probe` commands try natives that the game's code only hints at. What they found, and what was ruled out, is in [docs/game-map-notes.md](docs/game-map-notes.md): read it before probing again. Each runs once, when typed (on VODKA: the menu's **Type a command...**, without `mod coop`), on the next frame with a player in the world. Answers go to a notice and the log's `probe` lines. **Save first:** a wrong guess at a native's arguments can crash the game.
+
+- `probe auto` (about a minute, beside a busy road): counts the new vehicles that turn up near you with traffic on, with traffic off and with the parked-car generators off, judges each, and switches them back on. `probe stop` ends it early.
+- `probe traffic off [a b]` / `probe traffic on`, `probe generators off|on [radius]`, `probe clothes`: the same probes one at a time.
+- `probe native <hash> [args]`: any native of this build, with `me`, `car`, `ped` (the nearest other ped), `here`, `i:N`, `f:X`, `b:0|1`, `h:HEX` or `q:HEX` as arguments. It refuses a hash that isn't in the catalogue. For trying a new candidate without a new build.
 
 ## The field test (with a real partner)
 
@@ -452,7 +460,7 @@ While it runs, type commands into its window (`help` lists them):
 | `activity paused`, `activity cutscene`, `activity free` | What the corner panel says your partner is doing. |
 | `crowd 12`, `crowd off` | When the bot hosts: **the host's street on the guest**. The bot tells the game to follow the host's crowd, then sends 12 made-up people and cars (up to 48) ten times a second, as a host's game sends its own: half are cars with a driver each, driving slow circles 30-80 m around you, the rest are people walking. Your game should hide its own street near you and show these instead. If you go over 150 m away, they move to you. `crowd off` should bring your own street back. |
 | `crowd kill`, `crowd cops` | One of the walkers drops dead; one car becomes a police car with its siren on. When you shoot or hit a copy, the bot's window prints `IMPACT` with what it has left, and a walker at 0 health dies. |
-| `crowd car HEX`, `crowd ped HEX` | The crowd's models. By default the cars are the last car you were in (get in one once), and the people are the protagonist you are *not* playing: a copy of your own model would be invisible. Until there's a car model, only the walkers are sent. |
+| `crowd car HEX`, `crowd ped HEX` | The crowd's models. By default the cars are the last car you were in (get in one once), and the people are an ordinary street walker (`c938b3b02e22482c`). The other protagonist was used before, but several Jason or Lucia peds stopped the mod under ViceHook, so the mod now copies at most 2 of them (4 when they are the host's mission people). Until there's a car model, only the walkers are sent. |
 | `mission NAME`, `mission pass`, `mission fail`, `mission end` | When the bot hosts: **the host's missions**. `mission NAME` (default "The Bot Job") starts a mission: your game should say so, and one crowd car and two walkers get blips (the car's driver is a mission entity without one). `pass`, `fail` and `end` end it: your game should say "Mission passed", "Mission failed" or "Mission ended", and the blips go. Needs a crowd for the blips (`crowd 12` first). |
 | `crowd boom`, `crowd boom TYPE` | When the bot hosts: an explosion 15 m north of you. You should see and hear it, and not be hurt. |
 | `crowd pickup`, `crowd prop` (each with an optional `HEX` model) | When the bot hosts, with `mod coop objects on` in the game: a pickup 3 m east of you, or an object the host moved 2 m, 6 m west of you. Without a real model hash your game finds none of its own to match (its log says so). Take the pickup in your game and the bot prints `COLLECTED`, says yes, and tells the game it's gone. `crowd off` clears them. |
