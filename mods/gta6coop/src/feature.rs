@@ -105,10 +105,11 @@ pub struct Features {
     pub companion: crate::companion::Companion,
     pub logshare: crate::logshare::LogShare,
     pub mission_sync: crate::mission_sync::MissionSync,
+    pub objects: crate::objects::Objects,
 }
 
 impl Features {
-    pub fn all(&mut self) -> [&mut dyn Feature; 12] {
+    pub fn all(&mut self) -> [&mut dyn Feature; 13] {
         [
             &mut self.together,
             &mut self.spectate,
@@ -122,10 +123,11 @@ impl Features {
             &mut self.companion,
             &mut self.logshare,
             &mut self.mission_sync,
+            &mut self.objects,
         ]
     }
 
-    pub fn all_ref(&self) -> [&dyn Feature; 12] {
+    pub fn all_ref(&self) -> [&dyn Feature; 13] {
         [
             &self.together,
             &self.spectate,
@@ -139,6 +141,7 @@ impl Features {
             &self.companion,
             &self.logshare,
             &self.mission_sync,
+            &self.objects,
         ]
     }
 }

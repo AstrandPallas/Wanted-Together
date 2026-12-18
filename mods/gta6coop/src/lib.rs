@@ -25,6 +25,8 @@ mod partner;
 mod logshare;
 mod mission_sync;
 mod missions;
+mod moves;
+mod objects;
 mod phone;
 mod savesync;
 mod selftest;
@@ -881,7 +883,7 @@ fn version() -> String {
 /// the features.
 const BUILT_IN: &[&str] = &["fieldtest", "field-test", "punch", "set", "status", "host", "join", "leave", "role", "name", "code", "sync", "rule", "hud", "reset", "unstick", "selftest", "self-test", "test", "tp", "mark", "dump", "log"];
 
-const USAGE: &str = "mod coop [status | set <setting> <value> | punch host <friend ip> | punch join <host ip> | bring | accept | decline | catchup | ping | say <n> | give health|ammo|weapon | wheel | switch | spectate on|off | host [port] [code] | join <address[:port]> [code] | leave | role jason|lucia|auto | name <name> | code <code>|none | sync on|off | rule ff|wanted|revive|money on|off | hud on|off | reset | selftest | fieldtest [stop | learn car|police] | missions [status|now|list|tag <hex> mission|ambient|unknown [name]|name <hex> <name>] | companion [status|off|watch|drive|probe] | tp | mark [note] | dump | log [level <error|warn|info|debug|trace> | tail [lines] | new | send [last|current]]]";
+const USAGE: &str = "mod coop [status | set <setting> <value> | punch host <friend ip> | punch join <host ip> | bring | accept | decline | catchup | ping | say <n> | give health|ammo|weapon | wheel | switch | spectate on|off | host [port] [code] | join <address[:port]> [code] | leave | role jason|lucia|auto | name <name> | code <code>|none | sync on|off | rule ff|wanted|revive|money on|off | hud on|off | reset | selftest | fieldtest [stop | learn car|police] | missions [status|now|list|tag <hex> mission|ambient|unknown [name]|name <hex> <name>] | companion [status|off|watch|drive|probe] | objects [status|on|off|booms on|off|spawn on|off] | tp | mark [note] | dump | log [level <error|warn|info|debug|trace> | tail [lines] | new | send [last|current]]]";
 
 fn parse_command(args: &str) -> Result<Action, String> {
     let words: Vec<&str> = args.split_whitespace().collect();
@@ -1453,6 +1455,7 @@ fn check_natives(m: &Mod, c: &Coop) {
     let mut all: Vec<(&str, u64)> = world::NATIVES.to_vec();
     all.extend_from_slice(sync::NATIVES);
     all.extend_from_slice(phone::NATIVES);
+    all.extend_from_slice(moves::NATIVES);
     for f in c.features.all_ref() {
         all.extend_from_slice(f.natives());
     }
@@ -1625,7 +1628,9 @@ fn frame(m: &Mod, c: &mut Coop) {
             | Event::SaveDone { .. }
             | Event::MissionStarted { .. }
             | Event::MissionEnded { .. }
-            | Event::LogReceived { .. }) => {
+            | Event::LogReceived { .. }
+            | Event::Boom(_)
+            | Event::Collected { .. }) => {
                 match &e {
                     Event::LogReceived { name, bytes, missing } => dlog!(Debug, "net", "for the features: a log {name} ({} bytes, {missing} parts missing)", bytes.len()),
                     _ => dlog!(Debug, "net", "for the features: {e:?}"),

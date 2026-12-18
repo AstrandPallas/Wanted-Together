@@ -54,11 +54,16 @@ On Larp, `mod coop missions now` shows the mission running now and the unknown s
 
 ## 6. Pickups, objects and explosions
 
-(Filled in when that work lands.)
+Explosions are shared by default; objects and pickups are off until you turn them on.
+
+- [ ] The host blows something up (a grenade, or shoot a car's tank) near the guest: the guest should see and hear it, and nobody on the guest's side is hurt by it.
+- [ ] Turn objects on (Co-op menu, or `mod coop objects on` on Larp) on both. The host knocks over or moves a prop (a bin, a cone) near the guest: the guest's matching prop should move to the same place.
+- [ ] The guest walks over a pickup near the host: the host's log should say the guest took it, and it should go from the host's world.
+- [ ] One of you swims and dives: the stand-in should stay with them in the water instead of walking on the bottom. (Fist fights are only logged: the stand-in doesn't swing yet.)
 
 ## Afterwards
 
 1. Close the game. Each player runs `tools\test.ps1 -LatestLog` (or `python tools\check_log.py <log>`).
-2. Look at **behaviour checks** (the companion, `perschar`, `vodka` and `mission` lines) and **first answers of natives not yet confirmed**. If the checker says the log ends just before a risky native call, that native crashed the game.
+2. Look at **behaviour checks** (the companion, `perschar`, `vodka`, `mission`, `objects` and `moves` lines) and **first answers of natives not yet confirmed**. If the checker says the log ends just before a risky native call, that native crashed the game.
 3. Swap logs and merge them: `python tools\merge_logs.py host.log guest.log`.
 4. Send both logs and the merged one, with a note on what you saw at each marker.

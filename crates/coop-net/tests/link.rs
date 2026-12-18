@@ -644,3 +644,57 @@ fn mission_starts_ends_and_blips_go_from_the_host_to_the_guest() {
     assert!(until(|| guest.host_mission_blips() == Some((3, vec![]))));
     assert!(host.events().is_empty(), "the host hears nothing back");
 }
+
+#[test]
+fn props_booms_and_collections_go_to_the_right_side_once() {
+    use coop_net::{Boom, Prop, prop};
+    let (host, guest) = connected();
+    let props: Vec<Prop> = (1..=40u16)
+        .map(|id| Prop {
+            id,
+            kind: if id % 4 == 0 { prop::PICKUP } else { prop::PROP },
+            model: 0x1234_5678_9abc_def0,
+            pos: [f32::from(id) * 1.5, -2000.25, 30.0],
+            rot: [0.0, 0.0, 90.0],
+            flags: 0,
+            from: (id % 5 == 0).then_some([1.0, 2.0, 3.0]),
+        })
+        .collect();
+    let packets = host.send_props(5, &props);
+    assert!(packets > 1, "40 props take several packets");
+    let mut got: Vec<Prop> = Vec::new();
+    assert!(until(|| {
+        for (round, batch) in guest.take_props() {
+            assert_eq!(round, 5);
+            got.extend(batch);
+        }
+        got.len() >= props.len()
+    }));
+    got.sort_by_key(|p| p.id);
+    assert_eq!(got, props);
+    assert_eq!(guest.send_props(1, &props), 0, "only a host sends props");
+    // An empty round still arrives: nothing near the host now.
+    assert_eq!(host.send_props(6, &[]), 1);
+    assert!(until(|| guest.take_props().iter().any(|(r, b)| *r == 6 && b.is_empty())));
+
+    let boom = Boom { pos: [10.0, 20.0, 5.0], kind: 2, scale: 1.0 };
+    assert!(host.send_boom(&boom));
+    assert!(!guest.send_boom(&boom), "only a host's explosions go");
+    assert!(!host.send_boom(&Boom { scale: f32::NAN, ..boom.clone() }));
+    assert!(guest.send_collect(4));
+    assert!(!host.send_collect(4), "only a guest collects");
+    assert!(!guest.send_collect(0));
+    let mut at_host = Vec::new();
+    let mut at_guest = Vec::new();
+    assert!(until(|| {
+        at_host.extend(host.events());
+        at_guest.extend(guest.events());
+        !at_host.is_empty() && !at_guest.is_empty()
+    }));
+    // Each is sent three times and taken once.
+    std::thread::sleep(Duration::from_millis(200));
+    at_host.extend(host.events());
+    at_guest.extend(guest.events());
+    assert_eq!(at_host, vec![Event::Collected { prop: 4 }]);
+    assert_eq!(at_guest, vec![Event::Boom(boom)]);
+}

@@ -166,6 +166,7 @@ pub fn sample(m: &Mod, me: Guid, latch: &mut Latch) -> Option<PlayerState> {
     });
     let (shots, aim) = latch.take();
     let mut flags = world::body_flags(m, me);
+    flags |= crate::moves::sample(m, me, flags);
     let aiming = world::free_aiming(m);
     if aiming {
         flags |= f::AIMING;

@@ -84,9 +84,18 @@ CHECKS = [
     ("mission: host blips not readable", "mission", "not reading the host's blips"),
     ("mission: first blip on a copy", "mission", "first blip on a copy"),
     ("mission: blips fell back to map markers", "mission", "using map markers on the host's mission"),
+    # Explosions, objects and pickups (objects.rs), swimming and fights (moves.rs).
+    ("objects: host found an explosion", "objects", "an explosion (type"),
+    ("objects: guest showed the host's explosion", "objects", "the host's explosion (type"),
+    ("objects: guest took the host's pickup", "objects", "this player took the host's pickup"),
+    ("objects: host gave the guest a pickup", "objects", "the guest took pickup"),
+    ("objects: explosions off for the run", "objects", "explosions are not shared for the rest"),
+    ("objects: objects off for the run", "objects", "objects are not shared for the rest"),
+    ("moves: diving off for the run", "moves", "diving is not sent for the rest"),
+    ("moves: melee off for the run", "moves", "melee is not sent for the rest"),
 ]
 # Feature lines of the session summary shown in the report.
-SUMMARY_KEYS = ("crowd", "savesync", "follow", "companion", "mission")
+SUMMARY_KEYS = ("crowd", "savesync", "follow", "companion", "mission", "objects")
 
 FAIL_MS = 1000.0
 WARN_MS = 250.0

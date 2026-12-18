@@ -12,7 +12,7 @@
 use std::collections::HashMap;
 use std::time::Duration;
 
-use coop_net::{Ent, ent};
+use coop_net::{Boom, Ent, Prop, ent, prop};
 
 /// How often a round goes out, as the mod's host samples its street.
 pub const ROUND_EVERY: Duration = Duration::from_millis(100);
@@ -260,9 +260,166 @@ impl Crowd {
     }
 }
 
+/// How often a round of props goes out, as the mod's host sends its own.
+pub const PROPS_EVERY: Duration = Duration::from_millis(300);
+/// The most props the bot keeps out.
+pub const MAX_PROPS: usize = 16;
+/// A pickup taken is sent as gone this many rounds (about 10 s), then
+/// dropped.
+const GONE_ROUNDS: u32 = 33;
+const FIRST_PROP: u16 = 300;
+/// Models for `crowd pickup` and `crowd prop` without one: made up. The
+/// guest finds no object of its own to match them, so it says so in its
+/// log (with `objects spawn on` it tries to make one, which the game will
+/// refuse). Give a real model hash to see one.
+pub const SOME_PICKUP: u64 = 0x0000_0000_c0de_0001;
+pub const SOME_PROP: u64 = 0x0000_0000_c0de_0002;
+
+/// The host's objects and pickups, made up (`crowd pickup`, `crowd prop`),
+/// and whether each was taken: rounds of [`Prop`].
+#[derive(Clone, Debug, Default)]
+pub struct Props {
+    pub list: Vec<Prop>,
+    /// Taken pickups: rounds left to say so.
+    pub gone: Vec<(u16, u32)>,
+    pub round: u32,
+    next: u16,
+    /// Sent anything since the last empty round (one empty round follows
+    /// the last prop going).
+    pub sent_any: bool,
+}
+
+impl Props {
+    fn id(&mut self) -> u16 {
+        // Never 0, never one in use.
+        loop {
+            self.next = self.next.wrapping_add(1);
+            let id = FIRST_PROP.wrapping_add(self.next);
+            if id != 0 && !self.list.iter().any(|p| p.id == id) {
+                return id;
+            }
+        }
+    }
+
+    /// A pickup of `model` at `at`: its id, or `None` when there are
+    /// [`MAX_PROPS`] already.
+    pub fn pickup(&mut self, model: u64, at: [f32; 3]) -> Option<u16> {
+        (self.list.len() < MAX_PROPS).then(|| {
+            let id = self.id();
+            self.list.push(Prop { id, kind: prop::PICKUP, model, pos: at, rot: [0.0; 3], flags: 0, from: None });
+            id
+        })
+    }
+
+    /// An object of `model` the host moved from `from` to `to` (the guest
+    /// should move its own there).
+    pub fn moved(&mut self, model: u64, from: [f32; 3], to: [f32; 3]) -> Option<u16> {
+        (self.list.len() < MAX_PROPS).then(|| {
+            let id = self.id();
+            self.list.push(Prop { id, kind: prop::PROP, model, pos: to, rot: [0.0, 0.0, 45.0], flags: 0, from: Some(from) });
+            id
+        })
+    }
+
+    /// The guest says it took `id`: the host's decision, and the pickup's
+    /// model when yes (it then goes out as gone, and goes).
+    pub fn collect(&mut self, id: u16) -> Result<u64, &'static str> {
+        let p = self.list.iter_mut().find(|p| p.id == id).ok_or("not one of the bot's")?;
+        if p.kind != prop::PICKUP {
+            return Err("not a pickup");
+        }
+        if p.has(prop::GONE) {
+            return Err("already taken");
+        }
+        p.flags |= prop::GONE;
+        self.gone.push((id, GONE_ROUNDS));
+        Ok(p.model)
+    }
+
+    /// Takes everything away (the next round is empty).
+    pub fn clear(&mut self) {
+        self.list.clear();
+        self.gone.clear();
+    }
+
+    /// The next round, or `None` when there is nothing to say: the props,
+    /// and one empty round after the last has gone. Taken pickups are said
+    /// gone for a while, then dropped.
+    pub fn next_round(&mut self) -> Option<(u32, Vec<Prop>)> {
+        for (_, left) in &mut self.gone {
+            *left = left.saturating_sub(1);
+        }
+        let done: Vec<u16> = self.gone.iter().filter(|(_, l)| *l == 0).map(|(id, _)| *id).collect();
+        self.list.retain(|p| !done.contains(&p.id));
+        self.gone.retain(|(_, l)| *l > 0);
+        if self.list.is_empty() && !self.sent_any {
+            return None;
+        }
+        self.sent_any = !self.list.is_empty();
+        self.round = self.round.wrapping_add(1);
+        Some((self.round, self.list.clone()))
+    }
+}
+
+/// An explosion `ahead` metres north of `at`, of `kind` (-1 unknown).
+pub fn boom(at: [f32; 3], ahead: f32, kind: i32) -> Boom {
+    Boom { pos: [at[0], at[1] + ahead, at[2]], kind, scale: 1.0 }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn props_go_out_and_pickups_are_taken_once() {
+        let mut p = Props::default();
+        assert_eq!(p.next_round(), None, "nothing to say");
+        let a = p.pickup(SOME_PICKUP, [1.0, 2.0, 3.0]).unwrap();
+        let b = p.moved(SOME_PROP, [0.0; 3], [2.0, 0.0, 0.0]).unwrap();
+        assert_ne!(a, b);
+        let (r1, round) = p.next_round().unwrap();
+        assert_eq!(round.len(), 2);
+        assert!(round.iter().all(Prop::is_sane));
+        assert!(round.iter().any(|q| q.id == b && q.from == Some([0.0; 3])));
+        assert_eq!(p.collect(b), Err("not a pickup"));
+        assert_eq!(p.collect(9), Err("not one of the bot's"));
+        assert_eq!(p.collect(a), Ok(SOME_PICKUP));
+        assert_eq!(p.collect(a), Err("already taken"), "the host decides once");
+        let (r2, round) = p.next_round().unwrap();
+        assert_ne!(r1, r2);
+        assert!(round.iter().find(|q| q.id == a).unwrap().has(prop::GONE));
+        for _ in 0..GONE_ROUNDS {
+            p.next_round();
+        }
+        let (_, round) = p.next_round().unwrap();
+        assert!(round.iter().all(|q| q.id != a), "a taken pickup goes after a while");
+        p.clear();
+        let (_, round) = p.next_round().unwrap();
+        assert!(round.is_empty(), "one empty round when the last goes");
+        assert_eq!(p.next_round(), None);
+    }
+
+    #[test]
+    fn there_is_a_most() {
+        let mut p = Props::default();
+        for _ in 0..MAX_PROPS {
+            assert!(p.pickup(1, [0.0; 3]).is_some());
+        }
+        assert_eq!(p.pickup(1, [0.0; 3]), None);
+        let (_, round) = p.next_round().unwrap();
+        let mut ids: Vec<u16> = round.iter().map(|q| q.id).collect();
+        ids.sort_unstable();
+        ids.dedup();
+        assert_eq!(ids.len(), MAX_PROPS);
+        assert!(!ids.contains(&0));
+    }
+
+    #[test]
+    fn a_boom_is_north_of_the_player() {
+        let b = boom([10.0, 20.0, 3.0], 15.0, -1);
+        assert_eq!(b.pos, [10.0, 35.0, 3.0]);
+        assert!(b.is_sane());
+    }
 
     const PED: u64 = 0x1234;
     const CAR: u64 = 0xabcd;

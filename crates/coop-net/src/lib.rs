@@ -16,7 +16,6 @@ mod session;
 use serde::{Deserialize, Serialize};
 
 pub use session::{Drive, Event, Me, NetStats, PartnerView, Session, Status, Timing, View};
-
 /// Longest version string kept, in characters.
 pub const MAX_VERSION: usize = 48;
 /// The most health, armour or ammo one gift may carry.
@@ -27,7 +26,7 @@ pub const MAX_TEST_TEXT: usize = 120;
 /// Bumped whenever a message changes shape. Host and guest must match.
 /// 5: the host-authoritative world (entities, scripts, the save).
 /// 6: logs sent to the partner (`LogPart`)
-pub const PROTOCOL: u32 = 6;
+pub const PROTOCOL: u32 = 7;
 /// The UDP port a host listens on unless told otherwise.
 pub const DEFAULT_PORT: u16 = 30140;
 /// The largest packet sent or read. Well under a typical path MTU.
@@ -91,6 +90,10 @@ pub mod flags {
     pub const DOWNED: u16 = 1 << 11;
     /// Watching the partner through a spectator camera (down or dead).
     pub const SPECTATING: u16 = 1 << 12;
+    /// In a fist fight or swinging a melee weapon.
+    pub const MELEE: u16 = 1 << 13;
+    /// Swimming under the water (with [`SWIMMING`]).
+    pub const DIVING: u16 = 1 << 14;
 }
 
 /// What the story has a player doing ([`PlayerState::activity`]).
@@ -522,6 +525,94 @@ impl Ent {
     }
 }
 
+/// What a [`Prop`] is, and its flags.
+pub mod prop {
+    /// A loose object: a box, a barrier, a bin.
+    pub const PROP: u8 = 0;
+    /// Something a player picks up (a weapon, ammo, health, money).
+    pub const PICKUP: u8 = 1;
+
+    /// [`super::Prop::flags`] bits: it is broken (smashed, knocked down).
+    pub const BROKEN: u8 = 1;
+    /// It was here and is not now (a pickup someone took): the guest hides
+    /// its own.
+    pub const GONE: u8 = 1 << 1;
+}
+
+/// One of the host's objects or pickups near the players. The guest draws a
+/// copy of each ([`Msg::Props`]) where the host has it; a pickup the guest
+/// walks into is reported ([`Msg::Collect`]) and the host decides. Kept
+/// apart from [`Ent`] (and its own message) so the crowd's rules stay as
+/// they are: objects are few, mostly still, and sent less often.
+#[derive(Clone, Debug, PartialEq, Default, Serialize, Deserialize)]
+pub struct Prop {
+    /// The host's number for it, kept while it lasts (never 0).
+    #[serde(rename = "i")]
+    pub id: u16,
+    /// A [`prop`] kind.
+    #[serde(rename = "k")]
+    pub kind: u8,
+    /// 64-bit model hash.
+    #[serde(rename = "m")]
+    pub model: u64,
+    #[serde(rename = "p")]
+    pub pos: [f32; 3],
+    /// Pitch, roll, yaw in degrees.
+    #[serde(rename = "r")]
+    pub rot: [f32; 3],
+    /// [`prop`] flag bits.
+    #[serde(rename = "f", default)]
+    pub flags: u8,
+    /// Where the host first saw it, when it has moved since: the guest's
+    /// own one is likely still there.
+    #[serde(rename = "o", default, skip_serializing_if = "Option::is_none")]
+    pub from: Option<[f32; 3]>,
+}
+
+impl Prop {
+    pub fn has(&self, flag: u8) -> bool {
+        self.flags & flag != 0
+    }
+
+    pub fn is_sane(&self) -> bool {
+        let ok = |v: &[f32; 3], limit: f32| v.iter().all(|c| c.is_finite() && c.abs() < limit);
+        self.id != 0
+            && self.kind <= prop::PICKUP
+            && self.model != 0
+            && ok(&self.pos, 100_000.0)
+            && ok(&self.rot, 100_000.0)
+            && self.from.as_ref().is_none_or(|o| ok(o, 100_000.0))
+    }
+}
+
+/// The most props one [`Msg::Props`] round may carry in all.
+pub const MAX_PROPS: usize = 64;
+
+/// An explosion on the host's game ([`Msg::Boom`]), made again on the
+/// guest's with the same type and size. Only seen and felt there: the host's
+/// game decides who it hurts.
+#[derive(Clone, Debug, PartialEq, Default, Serialize, Deserialize)]
+pub struct Boom {
+    pub pos: [f32; 3],
+    /// The game's explosion type (0 a grenade, as GTA numbers them); -1
+    /// unknown.
+    pub kind: i32,
+    /// How big, 1 the game's own size.
+    pub scale: f32,
+}
+
+/// The highest explosion type taken; anything above is someone's bug.
+pub const MAX_BOOM_KIND: i32 = 255;
+
+impl Boom {
+    pub fn is_sane(&self) -> bool {
+        self.pos.iter().all(|c| c.is_finite() && c.abs() < 100_000.0)
+            && (-1..=MAX_BOOM_KIND).contains(&self.kind)
+            && self.scale.is_finite()
+            && (0.0..=10.0).contains(&self.scale)
+    }
+}
+
 /// The most entities one [`Msg::Ents`] round may carry in all.
 pub const MAX_ENTS: usize = 128;
 /// The most script hashes one [`Msg::Scripts`] message carries.
@@ -778,6 +869,15 @@ pub enum Msg {
     /// Either way: part `part` of `parts` of a log file `name` this player
     /// chose to send (`id` new for each sending), base64.
     LogPart { id: u32, part: u16, parts: u16, name: String, data: String },
+    /// Host to guest, a few rounds a second: the host's objects and pickups
+    /// near either player. One round may take several messages; a prop
+    /// missing from rounds for a while is gone.
+    Props { round: u32, props: Vec<Prop> },
+    /// Host to guest: an explosion went off in the host's game.
+    Boom { id: u32, boom: Boom },
+    /// Guest to host: this player walked into the copy of pickup `prop`.
+    /// The host decides whether it is collected.
+    Collect { id: u32, prop: u16 },
     /// Hole punching: sent to the other side's address before the link is
     /// up, so each router lets the other's packets in. Ignored on arrival.
     Punch,
@@ -1011,6 +1111,9 @@ mod tests {
             Msg::MissionEnd { id: 21, script: 1, outcome: Outcome::Passed, reason: String::new() },
             Msg::MissionBlips { round: u32::MAX, blips: vec![MissionBlip { ent: u16::MAX, sprite: u32::MAX }; MAX_MISSION_BLIPS] },
             Msg::LogPart { id: 4, part: 341, parts: 342, name: "coop-20261217-142648.log".into(), data: b64_encode(&[b'x'; LOG_CHUNK]) },
+            Msg::Props { round: 3, props: vec![busy_prop(1), Prop { id: 2, kind: prop::PROP, model: 9, ..Prop::default() }] },
+            Msg::Boom { id: 19, boom: Boom { pos: [-1000.5, 2000.25, 30.0], kind: 7, scale: 1.5 } },
+            Msg::Collect { id: 20, prop: 65_535 },
             Msg::Punch,
             Msg::Bye,
         ] {
@@ -1035,6 +1138,81 @@ mod tests {
             seat: 15,
             weapon: u32::MAX,
         }
+    }
+
+    /// A prop with every field long, for size checks.
+    fn busy_prop(id: u16) -> Prop {
+        Prop {
+            id,
+            kind: prop::PICKUP,
+            model: u64::MAX - 1,
+            pos: round2([-12_345.68, 23_456.79, -123.456]),
+            rot: round2([-179.99, 179.99, 359.99]),
+            flags: u8::MAX,
+            from: Some(round2([-12_345.68, 23_456.79, -123.456])),
+        }
+    }
+
+    #[test]
+    fn eight_busy_props_fit_in_one_packet() {
+        let msg = Msg::Props { round: u32::MAX, props: (1..=8).map(busy_prop).collect() };
+        let len = encode(&msg).len();
+        assert!(len <= MAX_PACKET, "{len} bytes");
+        assert!(busy_prop(1).is_sane());
+    }
+
+    #[test]
+    fn insane_props_and_booms_are_caught() {
+        assert!(!Prop { id: 0, ..busy_prop(1) }.is_sane());
+        assert!(!Prop { kind: 2, ..busy_prop(1) }.is_sane());
+        assert!(!Prop { model: 0, ..busy_prop(1) }.is_sane());
+        assert!(!Prop { pos: [0.0, f32::NAN, 0.0], ..busy_prop(1) }.is_sane());
+        assert!(!Prop { from: Some([0.0, 0.0, f32::INFINITY]), ..busy_prop(1) }.is_sane());
+        let boom = Boom { pos: [1.0, 2.0, 3.0], kind: 2, scale: 1.0 };
+        assert!(boom.is_sane());
+        assert!(Boom { kind: -1, ..boom.clone() }.is_sane(), "unknown type");
+        assert!(!Boom { kind: MAX_BOOM_KIND + 1, ..boom.clone() }.is_sane());
+        assert!(!Boom { scale: f32::INFINITY, ..boom.clone() }.is_sane());
+        assert!(!Boom { scale: 11.0, ..boom.clone() }.is_sane());
+        assert!(!Boom { pos: [1e9, 0.0, 0.0], ..boom }.is_sane());
+    }
+
+    #[test]
+    fn a_prop_without_flags_still_reads() {
+        let old = br#"{"t":"props","round":1,"props":[{"i":4,"k":1,"m":77,"p":[1,2,3],"r":[0,0,90]}]}"#;
+        let Some(Msg::Props { props, .. }) = decode(old) else { panic!() };
+        assert_eq!((props[0].flags, props[0].from), (0, None));
+        assert!(props[0].is_sane() && props[0].kind == prop::PICKUP);
+    }
+
+    #[test]
+    fn melee_and_diving_are_their_own_bits() {
+        let all = [
+            flags::WALKING,
+            flags::RUNNING,
+            flags::SPRINTING,
+            flags::JUMPING,
+            flags::CLIMBING,
+            flags::FALLING,
+            flags::SWIMMING,
+            flags::RAGDOLL,
+            flags::AIMING,
+            flags::SHOOTING,
+            flags::RELOADING,
+            flags::DOWNED,
+            flags::SPECTATING,
+            flags::MELEE,
+            flags::DIVING,
+        ];
+        let mut seen = 0u16;
+        for f in all {
+            assert_eq!(f.count_ones(), 1);
+            assert_eq!(seen & f, 0, "{f:#x} used twice");
+            seen |= f;
+        }
+        let s = PlayerState { flags: flags::SWIMMING | flags::DIVING | flags::MELEE, ..Default::default() };
+        let Some(Msg::State { state, .. }) = decode(&encode(&Msg::State { seq: 1, role: None, state: s.clone() })) else { panic!() };
+        assert!(state.has(flags::DIVING) && state.has(flags::MELEE) && state == s);
     }
 
     fn test_offer() -> SaveOffer {
