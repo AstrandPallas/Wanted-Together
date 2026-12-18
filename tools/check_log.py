@@ -63,7 +63,30 @@ CHECKS = [
     ("phone: app opened", "phone", "the Co-op app was opened"),
     ("phone: app left with Back", "phone", "left the Co-op app"),
     ("phone: closed with the phone", "phone", "the phone was put away"),
+    # The story companion and its PERSCHAR lookup (host).
+    ("companion: story ped found", "companion", "found the story's ped"),
+    ("companion: taken over", "companion", "took over the story's ped"),
+    ("companion: let go", "companion", "let go of the story's ped"),
+    ("perschar: about to call (last one before a crash names it)", "companion", "perschar: about to call"),
+    ("perschar: index -> ped gave the found ped", "companion", "(index -> ped works)"),
+    ("perschar: switched off for the run", "companion", "not asking the PERSCHAR natives again"),
+    # Ending the guest's own missions on VODKA (follow_strict_vodka).
+    ("vodka: would end (log only)", "follow", "vodka (log only): would end"),
+    ("vodka: about to call an end native", "follow", "vodka: about to call"),
+    ("vodka: script ended after an ask", "follow", "that native works in this build"),
+    ("vodka: left running after asks", "follow", "still runs after"),
+    ("vodka: switched off for the run", "follow", "no longer ending scripts this game run"),
+    # The mission channel (host to guest).
+    ("mission: host told the guest of a start", "mission", "told the guest the host's mission"),
+    ("mission: guest heard a start", "mission", "started a mission:"),
+    ("mission: host guessed an end", "mission", "stopped: guessing how it ended"),
+    ("mission: host blips readable", "mission", "the host's mission blips can be read"),
+    ("mission: host blips not readable", "mission", "not reading the host's blips"),
+    ("mission: first blip on a copy", "mission", "first blip on a copy"),
+    ("mission: blips fell back to map markers", "mission", "using map markers on the host's mission"),
 ]
+# Feature lines of the session summary shown in the report.
+SUMMARY_KEYS = ("crowd", "savesync", "follow", "companion", "mission")
 
 FAIL_MS = 1000.0
 WARN_MS = 250.0
@@ -110,6 +133,7 @@ class Report:
         self.missing_natives = []
         self.natives_ok = None
         self.firsts = OrderedDict()  # msg -> (area, count, first time)
+        self.last_msg = None  # the last line's message: "about to call X" there means X crashed the game
         self.summary = OrderedDict()  # "crowd" -> latest summary line
         self.crowd_lines = Counter()
         self.checks = Counter()
@@ -179,9 +203,10 @@ class Report:
                 self.firsts[msg] = (a, n + 1, t)
             elif len(self.firsts) < 200:
                 self.firsts[msg] = (area, 1, when)
+        self.last_msg = msg
         if area == "summary":
             word = msg.split(":", 1)[0].strip()
-            if word in ("crowd", "savesync", "follow"):
+            if word in SUMMARY_KEYS:
                 self.summary[word] = f"{when} {msg}"
         if area == "crowd":
             for key in ("the guest hit", "sending the host's entities", "first round"):
@@ -223,6 +248,8 @@ class Report:
         errors = self.levels.get("ERROR", 0)
         if errors:
             fails.append(f"{errors} ERROR line(s)")
+        if self.last_msg and "about to call" in self.last_msg:
+            fails.append(f"the log ends just before a risky native call, so it most likely crashed the game: {self.last_msg[:160]}")
         if self.missing_natives:
             fails.append(f"{len(self.missing_natives)} line(s) about natives missing in this build")
         bad_gaps = [g for g in self.gaps if not g[2] and g[1] > FAIL_MS]
@@ -337,7 +364,7 @@ class Report:
         say(f"car copy: {cs['count']} snap(s), worst {cs['worst_per_min']} in a minute, gap average {cs['avg_gap_m']} m, worst {cs['worst_gap_m']:.1f} m")
 
         say("")
-        say("behaviour checks (0.2.1):")
+        say("behaviour checks:")
         for k, n in d["checks"].items():
             say(f"  {k}: {n}")
 
@@ -356,7 +383,7 @@ class Report:
 
         say("")
         say("session summary:")
-        for k in ("crowd", "savesync", "follow"):
+        for k in SUMMARY_KEYS:
             say(f"  {d['summary'].get(k, k + ': (no summary line: no session ended in this log)')[:400]}")
         if d["crowd"]:
             say("  crowd lines: " + ", ".join(f"{k} {v}" for k, v in d["crowd"].items()))
@@ -395,6 +422,9 @@ GOOD = """\
 2026-12-17T14:53:57.381Z +1628.394 INFO  summary  crowd: sharing on; host: 0 sent in 0 rounds
 2026-12-17T14:53:57.381Z +1628.394 INFO  summary  savesync: follow off; idle
 2026-12-17T14:53:57.381Z +1628.394 INFO  summary  follow: listing not yet working
+2026-12-17T14:53:57.390Z +1628.403 INFO  companion perschar: about to call _GET_PERSCHAR_INDEX_FROM_PED_INDEX(ped 1) (IDA-only: a crash here is the answer)
+2026-12-17T14:53:57.391Z +1628.404 INFO  follow   vodka (log only): would end your own mission script 0x0199cf00: the host isn't running it (set follow_strict_vodka exit to end it)
+2026-12-17T14:53:57.392Z +1628.405 INFO  mission  told the guest the host's mission 0x0c5eab74 started
 2026-12-17T15:07:04.540Z +2415.542 WARN  state    both players play Lucia
 2026-12-17T15:07:05.000Z +2416.000 INFO  partner  nothing new from them for 15.1 s (a loading screen?): the stand-in waits where it is
 2026-12-17T15:07:06.000Z +2417.000 DEBUG partner  car snap: the copy was 12.50 m away (0.10 m up/down), their speed 30.0 m/s
@@ -423,7 +453,7 @@ BAD = """\
 def selftest():
     good = check(io.StringIO(GOOD)).as_dict()
     assert good["result"] == "WARN", good  # one WARN line and a 300 ms gap
-    assert good["lines"] == 25, good["lines"]
+    assert good["lines"] == 28, good["lines"]
     assert good["car_snaps"] == {"count": 1, "worst_per_min": 1, "worst_gap_m": 12.5, "avg_gap_m": 12.5}, good["car_snaps"]
     ch = good["checks"]
     assert ch["stand-in held through silence"] == 1 and ch["stand-in deleted for silence (0.2.0 behaviour)"] == 0, ch
@@ -438,6 +468,9 @@ def selftest():
     firsts = {f["msg"]: f["count"] for f in good["first_answers"]}
     assert firsts == {"GET_GAME_TIMER answers (true now; not yet confirmed in this build)": 2, "GET_PED_NEARBY_PEDS first answer: 20 listed (not yet confirmed in this build)": 1}, firsts
     assert set(good["summary"]) == {"crowd", "savesync", "follow"}
+    assert ch["perschar: about to call (last one before a crash names it)"] == 1, ch
+    assert ch["vodka: would end (log only)"] == 1 and ch["vodka: about to call an end native"] == 0, ch
+    assert ch["mission: host told the guest of a start"] == 1 and ch["mission: guest heard a start"] == 0, ch
     assert good["problems_by_area"] == {"WARN state": 1}
     assert not good["fails"]
 
@@ -457,6 +490,10 @@ def selftest():
     since = check(io.StringIO(BAD), parse_time("2026-12-17T10:00:03Z")).as_dict()
     assert since["lines"] == 3 and since["skipped_before_since"] == 4, since
     assert since["result"] == "WARN" and not since["panics"], since
+
+    crashed = check(io.StringIO(GOOD.strip() + "\n2026-12-17T14:53:58.000Z +1629.000 INFO  follow   vodka: about to call TERMINATE_THREAD(7) on your own mission script 0x1\n")).as_dict()
+    assert any("TERMINATE_THREAD" in f for f in crashed["fails"]), crashed["fails"]
+    assert not any("about to call" in f for f in good["fails"]), good["fails"]
 
     empty = check(io.StringIO("")).as_dict()
     assert empty["result"] == "FAIL"
