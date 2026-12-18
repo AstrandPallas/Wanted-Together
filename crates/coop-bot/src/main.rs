@@ -26,7 +26,7 @@ mod crowd;
 
 use crowd::{Crowd, Who};
 
-use coop_net::{Ask, DEFAULT_PORT, LOG_CHUNK, MAX_LOG, Drive, Event, Gift, LINES, Me, PROTOCOL, PlayerState, Role, Rules, Session, Signal, Status, Test, Timing, Vehicle, WorldState, activity, clean_code, clean_name, clean_note, flags, wall_ms};
+use coop_net::{Ask, DEFAULT_PORT, LOG_CHUNK, MAX_LOG, Drive, Event, Gift, LINES, Me, MissionBlip, Outcome, PROTOCOL, PlayerState, Role, Rules, Session, Signal, Status, Test, Timing, Vehicle, WorldState, activity, clean_code, clean_name, clean_note, flags, wall_ms};
 
 /// Story protagonist model hashes, as the mod has them (`world.rs`).
 const JASON: u64 = 0xfbf1_dae4_1545_b75d;
@@ -66,6 +66,10 @@ const LOG_ROUND_EVERY: Duration = Duration::from_millis(50);
 const LOG_QUIET: Duration = Duration::from_secs(5);
 /// How often the crowd's sending goes in the log.
 const CROWD_LOG_EVERY: Duration = Duration::from_secs(1);
+/// How often a running `mission` sends its blips, as the mod's host does.
+const MISSION_BLIPS_EVERY: Duration = Duration::from_secs(1);
+/// The name `mission` gives a mission without one.
+const MISSION_NAME: &str = "The Bot Job";
 
 /// One step of the `tour`: the commands it runs, how long it lasts, and
 /// what the player should see.
@@ -107,6 +111,10 @@ const CROWD_TOUR: &[Step] = &[
     Step { name: "crowd", cmds: &["crowd 12"], secs: 30, see: "12 people and cars (6 cars with drivers, 6 walking) appear 30-80 m round you, and none of your own street: your own peds and traffic go" },
     Step { name: "crowd dead", cmds: &["crowd kill"], secs: 10, see: "one of the walking people drops dead" },
     Step { name: "crowd police", cmds: &["crowd cops"], secs: 12, see: "one of the cars becomes a police car, siren on" },
+    Step { name: "mission start", cmds: &["mission The Bot Job"], secs: 15, see: "a notice that the host started a mission (The Bot Job), and blips on one car and two of the walking people" },
+    Step { name: "mission passed", cmds: &["mission pass"], secs: 8, see: "a \"Mission passed\" notice, and those blips go" },
+    Step { name: "mission again", cmds: &["mission Second Try"], secs: 10, see: "a notice for Second Try, and the blips come back" },
+    Step { name: "mission failed", cmds: &["mission fail"], secs: 8, see: "a \"Mission failed\" notice, and the blips go" },
     Step { name: "crowd off", cmds: &["crowd off"], secs: 15, see: "the copies go and your own street comes back" },
 ];
 
@@ -253,6 +261,8 @@ enum Cmd {
     Activity(u8),
     Armour(i32),
     Crowd(CrowdCmd),
+    /// When hosting: a mission starts (with a name) or ends.
+    Mission(MissionCmd),
     /// Send a file (the bot's own log without a path) to the game.
     SendLog(Option<String>),
     Rejoin,
@@ -269,6 +279,38 @@ enum CrowdCmd {
     Cops,
     Car(u64),
     Ped(u64),
+}
+
+/// `mission ...`: the host's mission, when the bot hosts.
+#[derive(Clone, Debug, PartialEq)]
+enum MissionCmd {
+    Start(String),
+    End(Outcome),
+}
+
+fn parse_mission(arg: &str) -> MissionCmd {
+    match arg.to_ascii_lowercase().as_str() {
+        "pass" | "passed" | "win" => MissionCmd::End(Outcome::Passed),
+        "fail" | "failed" | "lose" => MissionCmd::End(Outcome::Failed),
+        "end" | "off" | "stop" => MissionCmd::End(Outcome::Unknown),
+        "" => MissionCmd::Start(MISSION_NAME.to_owned()),
+        _ => MissionCmd::Start(coop_net::clean_mission_name(arg)),
+    }
+}
+
+/// A script hash for a mission name: Jenkins one-at-a-time, as the game
+/// hashes its names (never 0).
+fn joaat(text: &str) -> u32 {
+    let mut h: u32 = 0;
+    for b in text.to_ascii_lowercase().bytes() {
+        h = h.wrapping_add(u32::from(b));
+        h = h.wrapping_add(h << 10);
+        h ^= h >> 6;
+    }
+    h = h.wrapping_add(h << 3);
+    h ^= h >> 11;
+    h = h.wrapping_add(h << 15);
+    h.max(1)
 }
 
 fn parse_crowd(arg: &str) -> Result<CrowdCmd, String> {
@@ -321,6 +363,8 @@ commands:
   crowd [N] / crowd off                      when hosting: N (12, up to 48) fake people and cars round you, as the host's street
   crowd kill / crowd cops                    one of them drops dead / one car turns police, siren on
   crowd car HEX / crowd ped HEX              the models they use (default: your last car, the other protagonist)
+  mission [NAME]                             when hosting: start a mission; some of the crowd become its people and cars, with blips
+  mission pass|fail|end                      when hosting: the mission ends (passed, failed, or just ended)
   sendlog [PATH]                             send a file to the game (default: the bot's own log)
   tour [off]                                 every co-op feature in turn (about 3 minutes), marked in both logs
   lag MS / jitter MS / loss PCT              slow, uneven or lost position updates
@@ -464,6 +508,7 @@ fn parse_cmd(line: &str) -> Result<Cmd, String> {
         "activity" => Cmd::Activity(parse_activity(arg).ok_or("activity free, mission, cutscene, paused or loading")?),
         "armour" | "armor" => Cmd::Armour(num("armour, 0 to 100")?.min(MAX_ARMOUR as u32) as i32),
         "crowd" | "street" => Cmd::Crowd(parse_crowd(arg)?),
+        "mission" | "job" => Cmd::Mission(parse_mission(arg)),
         "sendlog" => Cmd::SendLog((!arg.is_empty()).then(|| arg.to_owned())),
         "rejoin" | "reconnect" => Cmd::Rejoin,
         "quit" | "exit" | "bye" | "q" => Cmd::Quit,
@@ -640,6 +685,13 @@ struct Bot {
     /// Said once each: the crowd waits for the player, or for a car model.
     told_crowd_wait: bool,
     told_crowd_no_car: bool,
+    /// When hosting: the mission running (its script hash, name, and
+    /// whether the game has been told), the blips it puts on the crowd, and
+    /// when they last went.
+    mission: Option<(u32, String, bool)>,
+    mission_blips: Vec<MissionBlip>,
+    mission_round: u32,
+    last_mission_blips: Option<Instant>,
     log_out: Option<LogOut>,
 }
 
@@ -714,6 +766,10 @@ impl Bot {
             last_crowd_log: None,
             told_crowd_wait: false,
             told_crowd_no_car: false,
+            mission: None,
+            mission_blips: Vec::new(),
+            mission_round: 0,
+            last_mission_blips: None,
             log_out: None,
         };
         if let Some(n) = bot.set.crowd {
@@ -855,6 +911,8 @@ impl Bot {
                     }
                 }
                 Event::Payout { amount } => self.log.say("team", &format!("you shared ${amount} with the bot")),
+                Event::MissionStarted { script, name, .. } => self.log.say("mission", &format!("your game started a mission: {} ({script:#010x})", if name.is_empty() { "no name" } else { &name })),
+                Event::MissionEnded { script, outcome, reason } => self.log.say("mission", &format!("your game's mission {script:#010x} {} ({reason})", outcome.word())),
             }
         }
     }
@@ -953,6 +1011,65 @@ impl Bot {
                 self.log.say("crowd", &format!("crowd peds are {m:016x} now"));
             }
         }
+    }
+
+    fn mission_command(&mut self, c: MissionCmd) {
+        if self.set.host_port.is_none() {
+            self.log.say("mission", "a mission is the host's: it works only when the bot hosts (coop-bot host)");
+            return;
+        }
+        let sent = |s: bool| if s { "" } else { " [not sent: nobody joined yet]" };
+        match c {
+            MissionCmd::Start(name) => {
+                if let Some((h, old, _)) = self.mission.take() {
+                    let s = self.session.as_ref().is_some_and(|s| s.send_mission_end(h, Outcome::Unknown, "another mission started"));
+                    self.log.say("mission", &format!("{old} ended first{}", sent(s)));
+                }
+                let script = joaat(&name);
+                let s = self.session.as_ref().is_some_and(|s| s.send_mission_start(script, &name, wall_ms()));
+                let ids = self.crowd.mark_mission();
+                self.mission_blips = ids.iter().map(|&ent| MissionBlip { ent, sprite: 0 }).collect();
+                self.last_mission_blips = None;
+                let crowd = if self.crowd.on {
+                    format!("crowd {} are its people and cars now, with blips (#{} has none: the driver)", ids.iter().map(|i| format!("#{i}")).collect::<Vec<_>>().join(", "), crowd::driver_id(0))
+                } else {
+                    "no blips: the crowd is off (crowd 12 first)".to_owned()
+                };
+                self.log.say("mission", &format!("mission \"{name}\" ({script:#010x}) started{}: your game should say so; {crowd}", sent(s)));
+                self.mission = Some((script, name, s));
+            }
+            MissionCmd::End(outcome) => {
+                let Some((script, name, _)) = self.mission.take() else {
+                    self.log.say("mission", "no mission runs: start one with mission [NAME]");
+                    return;
+                };
+                let s = self.session.as_ref().is_some_and(|s| s.send_mission_end(script, outcome, "the bot said so"));
+                self.crowd.mission.clear();
+                self.mission_blips.clear();
+                if let Some(s) = &self.session {
+                    self.mission_round = self.mission_round.wrapping_add(1);
+                    s.send_mission_blips(self.mission_round, &[]);
+                }
+                self.log.say("mission", &format!("mission \"{name}\" {}{}: your game should say so and take its blips off", outcome.word(), sent(s)));
+            }
+        }
+    }
+
+    /// The running mission's blips, once a second, while the game is there.
+    fn mission_tick(&mut self, s: &Session, now: Instant, connected: bool) {
+        if self.mission.is_none() || !s.hosting() || !connected || self.last_mission_blips.is_some_and(|t| now.duration_since(t) < MISSION_BLIPS_EVERY) {
+            return;
+        }
+        self.last_mission_blips = Some(now);
+        if let Some((script, name, told @ false)) = &mut self.mission
+            && s.send_mission_start(*script, name, wall_ms())
+        {
+            *told = true;
+            self.log.say("mission", &format!("told your game that mission \"{name}\" runs"));
+        }
+        self.mission_round = self.mission_round.wrapping_add(1);
+        let blips: Vec<MissionBlip> = if self.crowd.on { self.mission_blips.clone() } else { Vec::new() };
+        s.send_mission_blips(self.mission_round, &blips);
     }
 
     /// A round of the crowd, when it is due and the game has joined.
@@ -1344,6 +1461,7 @@ impl Bot {
                 self.log.say("bot", &format!("armour {n} of {MAX_ARMOUR}"));
             }
             Cmd::Crowd(c) => self.crowd_command(c),
+            Cmd::Mission(c) => self.mission_command(c),
             Cmd::SendLog(path) => self.send_log(path),
             Cmd::Rejoin => {
                 self.close();
@@ -1376,6 +1494,10 @@ impl Bot {
             view.status, self.sent, self.dropped, st.states, self.mode.name(), self.pos[0], self.pos[1], self.pos[2], self.lag_ms, self.jitter_ms, self.loss_pct
         );
         let line = if self.crowd.on { format!("{line} | crowd {} ({} entities sent in {} rounds)", self.crowd.n, self.crowd.sent, self.crowd.round) } else { line };
+        let line = match &self.mission {
+            Some((h, name, _)) => format!("{line} | mission \"{name}\" ({h:#010x}), {} blips", self.mission_blips.len()),
+            None => line,
+        };
         self.log.info("status", &line);
         println!("{line}");
     }
@@ -1468,6 +1590,7 @@ impl Bot {
 
         let connected = view.status == Status::Connected;
         self.crowd_tick(&s, now, connected);
+        self.mission_tick(&s, now, connected);
         self.send_log_tick(&s, now);
         s.end_quiet_log(LOG_QUIET);
 
@@ -2204,6 +2327,75 @@ mod tests {
         assert_eq!(a("host --crowd 99").unwrap().crowd, Some(crowd::MAX));
         assert!(a("host --crowd 0").is_err());
         assert!(a("join --crowd 12").is_err(), "only the host has a street");
+    }
+
+    #[test]
+    fn mission_commands_parse() {
+        assert_eq!(parse_cmd("mission"), Ok(Cmd::Mission(MissionCmd::Start(MISSION_NAME.into()))));
+        assert_eq!(parse_cmd("mission  The Heist "), Ok(Cmd::Mission(MissionCmd::Start("The Heist".into()))));
+        assert_eq!(parse_cmd("mission pass"), Ok(Cmd::Mission(MissionCmd::End(Outcome::Passed))));
+        assert_eq!(parse_cmd("mission FAIL"), Ok(Cmd::Mission(MissionCmd::End(Outcome::Failed))));
+        assert_eq!(parse_cmd("mission end"), Ok(Cmd::Mission(MissionCmd::End(Outcome::Unknown))));
+        let long = "x".repeat(100);
+        assert_eq!(parse_cmd(&format!("mission {long}")), Ok(Cmd::Mission(MissionCmd::Start("x".repeat(coop_net::MAX_MISSION_NAME)))));
+        // The game's own hash for a known name, and never 0.
+        assert_eq!(joaat("adder"), 0xb779_a091);
+        assert_ne!(joaat(""), 0);
+    }
+
+    #[test]
+    fn a_hosting_bot_runs_a_mission_with_blips() {
+        let mut set = settings("mission");
+        set.host_port = Some(0);
+        set.crowd = Some(4);
+        let dir = set.log_dir.clone();
+        let mut bot = Bot::new(set);
+        bot.command(Cmd::Crowd(CrowdCmd::Car(0xabcd)), Instant::now());
+        // Started before the game joins: it is told once it does.
+        bot.command(Cmd::Mission(MissionCmd::Start("The Heist".into())), Instant::now());
+        let port = bot.session.as_ref().unwrap().port();
+        let guest = Session::join_on(SocketAddr::from(([127, 0, 0, 1], port)), Me { name: "Jason".into(), role: Some(Role::Jason), code: String::new(), version: String::new() }, quick(), Drive::Thread).unwrap();
+        let mut last = Instant::now();
+        let mut events = Vec::new();
+        let mut ents = Vec::new();
+        let mut tick = |bot: &mut Bot, events: &mut Vec<Event>, ents: &mut Vec<coop_net::Ent>| {
+            guest.send_state(&PlayerState { pos: [50.0, 60.0, 7.0], model: JASON, ..Default::default() });
+            let now = Instant::now();
+            bot.tick(now, now.duration_since(last).as_secs_f32());
+            last = now;
+            events.extend(guest.events());
+            if let Some((_, e)) = guest.take_ents().pop() {
+                *ents = e;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        let blips = vec![crowd::car_id(0), crowd::walker_id(0), crowd::walker_id(1)];
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_secs(5) && !(events.iter().any(|e| matches!(e, Event::MissionStarted { .. })) && guest.host_mission_blips().is_some_and(|(_, b)| !b.is_empty()) && !ents.is_empty()) {
+            tick(&mut bot, &mut events, &mut ents);
+        }
+        let started = events.iter().find_map(|e| match e {
+            Event::MissionStarted { script, name, wall } => Some((*script, name.clone(), *wall)),
+            _ => None,
+        });
+        let (script, name, wall) = started.expect("the start never came");
+        assert_eq!((script, name.as_str()), (joaat("The Heist"), "The Heist"));
+        assert!(wall > 1_700_000_000_000, "the host's clock: {wall}");
+        let (_, got) = guest.host_mission_blips().expect("no blips");
+        assert_eq!(got.iter().map(|b| b.ent).collect::<Vec<_>>(), blips);
+        let flagged: Vec<u16> = ents.iter().filter(|e| e.has(coop_net::ent::MISSION)).map(|e| e.id).collect();
+        assert_eq!(flagged.len(), 4, "the car, its driver and two walkers: {flagged:?}");
+
+        bot.command(Cmd::Mission(MissionCmd::End(Outcome::Failed)), Instant::now());
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_secs(5) && !(events.iter().any(|e| matches!(e, Event::MissionEnded { .. })) && guest.host_mission_blips().is_some_and(|(_, b)| b.is_empty())) {
+            tick(&mut bot, &mut events, &mut ents);
+        }
+        assert!(events.contains(&Event::MissionEnded { script: joaat("The Heist"), outcome: Outcome::Failed, reason: "the bot said so".into() }), "{events:?}");
+        assert_eq!(guest.host_mission_blips().map(|(_, b)| b), Some(vec![]), "the blips go with it");
+        assert!(bot.crowd.mission.is_empty());
+        bot.command(Cmd::Quit, Instant::now());
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

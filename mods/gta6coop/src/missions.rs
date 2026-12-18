@@ -30,6 +30,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use crate::debug::dlog;
@@ -161,6 +162,9 @@ static IN_MISSION: AtomicBool = AtomicBool::new(false);
 /// That mission's hash (the first of them), 0 when none.
 static MISSION: AtomicU32 = AtomicU32::new(0);
 
+/// That mission's name in the list ("" for none).
+static MISSION_NAME: Mutex<String> = Mutex::new(String::new());
+
 /// Whether a mission runs in this game now, as far as the list knows.
 pub fn in_mission() -> bool {
     IN_MISSION.load(Ordering::Relaxed)
@@ -169,6 +173,11 @@ pub fn in_mission() -> bool {
 /// The running mission's hash, when one runs.
 pub fn mission() -> Option<u32> {
     Some(MISSION.load(Ordering::Relaxed)).filter(|&h| h != 0)
+}
+
+/// The running mission's name in the list, "" when it has none (or none runs).
+pub fn mission_name() -> String {
+    MISSION_NAME.lock().unwrap_or_else(PoisonError::into_inner).clone()
 }
 
 impl Catalog {
@@ -314,6 +323,10 @@ impl Catalog {
             .find(|&h| self.kind(h) == Kind::Mission);
         IN_MISSION.store(first.is_some(), Ordering::Relaxed);
         MISSION.store(first.unwrap_or(0), Ordering::Relaxed);
+        *MISSION_NAME.lock().unwrap_or_else(PoisonError::into_inner) = first
+            .and_then(|h| self.get(h))
+            .map(|e| e.name.clone())
+            .unwrap_or_default();
     }
 
     fn count(&self, k: Kind) -> usize {

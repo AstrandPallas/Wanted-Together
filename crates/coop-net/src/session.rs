@@ -21,8 +21,8 @@ use std::time::{Duration, Instant};
 
 use crate::{
     Ask, Ent, Gift, MAX_ENTS, MAX_PACKET, MAX_SCRIPTS, Msg, PROTOCOL, PlayerState, Role,
-    LOG_CHUNK, MAX_LOG, MAX_LOG_NAME, SAVE_CHUNK, SCRIPTS_PER_MSG, SaveOffer, Signal, Test, WorldState, b64_decode, b64_encode,
-    clean_code, clean_name, clean_note, clean_version, decode, encode, newer, wall_ms,
+    LOG_CHUNK, MAX_LOG, MAX_LOG_NAME, MAX_MISSION_BLIPS, MissionBlip, Outcome, SAVE_CHUNK, SCRIPTS_PER_MSG, SaveOffer, Signal, Test, WorldState, b64_decode, b64_encode,
+    clean_code, clean_mission_name, clean_mission_reason, clean_name, clean_note, clean_version, decode, encode, newer, wall_ms,
 };
 
 /// Who this end is.
@@ -134,6 +134,19 @@ pub enum Event {
     SaveDone {
         id: u32,
         ok: bool,
+    },
+    /// On the guest: the host's game started a mission (see
+    /// [`Session::send_mission_start`]). `wall` is the host's clock.
+    MissionStarted {
+        script: u32,
+        name: String,
+        wall: u64,
+    },
+    /// On the guest: the host's mission ended, as best the host can tell.
+    MissionEnded {
+        script: u32,
+        outcome: Outcome,
+        reason: String,
     },
     /// The partner sent a log: `missing` parts never came (filled with a
     /// note in `bytes`).
@@ -256,6 +269,8 @@ struct Shared {
     /// parts so far), and the last whole one.
     scripts_building: Option<ScriptRound>,
     scripts: Option<(u32, Vec<u32>)>,
+    /// On a guest: the host's last mission blip list, by round.
+    mission_blips: Option<(u32, Vec<MissionBlip>)>,
     /// On a guest: save bytes not yet taken: (save id, offset, bytes).
     save_chunks: VecDeque<(u32, u32, Vec<u8>)>,
     /// A log the partner is sending.
@@ -356,6 +371,7 @@ impl Shared {
             ents: VecDeque::new(),
             scripts_building: None,
             scripts: None,
+            mission_blips: None,
             save_chunks: VecDeque::new(),
             log: None,
             log_done: None,
@@ -764,6 +780,49 @@ impl Session {
         lock(&self.shared).scripts.clone()
     }
 
+    /// On the host: its game started mission `script` (`name` from its
+    /// mission list, "" for none) at `wall` (Unix ms). False when there is
+    /// nobody to tell.
+    pub fn send_mission_start(&self, script: u32, name: &str, wall: u64) -> bool {
+        self.hosting
+            && script != 0
+            && self.send_once(&Msg::MissionStart {
+                id: self.next_id(),
+                script,
+                name: clean_mission_name(name),
+                wall,
+            })
+    }
+
+    /// On the host: mission `script` ended, with its guessed `outcome` and why.
+    pub fn send_mission_end(&self, script: u32, outcome: Outcome, reason: &str) -> bool {
+        self.hosting
+            && script != 0
+            && self.send_once(&Msg::MissionEnd {
+                id: self.next_id(),
+                script,
+                outcome,
+                reason: clean_mission_reason(reason),
+            })
+    }
+
+    /// On the host: the mission entities with a blip now, as round `round`
+    /// (at most [`MAX_MISSION_BLIPS`]; entity 0 is left out). Sent once:
+    /// the next round replaces it.
+    pub fn send_mission_blips(&self, round: u32, blips: &[MissionBlip]) -> bool {
+        let Some(to) = self.partner_addr().filter(|_| self.hosting) else {
+            return false;
+        };
+        let blips: Vec<MissionBlip> = blips.iter().filter(|b| b.ent != 0).take(MAX_MISSION_BLIPS).copied().collect();
+        send(&self.socket, &self.sent, to, &Msg::MissionBlips { round, blips });
+        true
+    }
+
+    /// On the guest: the host's newest mission blip list and its round.
+    pub fn host_mission_blips(&self) -> Option<(u32, Vec<MissionBlip>)> {
+        lock(&self.shared).mission_blips.clone()
+    }
+
     /// On the guest: asks the host for its newest save.
     pub fn send_save_ask(&self) -> bool {
         !self.hosting && self.send_once(&Msg::SaveAsk { id: self.next_id() })
@@ -979,6 +1038,9 @@ fn kind(msg: &Msg) -> &'static str {
         Msg::SaveWant { .. } => "save want",
         Msg::SaveChunk { .. } => "save chunk",
         Msg::SaveDone { .. } => "save done",
+        Msg::MissionStart { .. } => "mission start",
+        Msg::MissionEnd { .. } => "mission end",
+        Msg::MissionBlips { .. } => "mission blips",
         Msg::LogPart { .. } => "log part",
         Msg::Punch => "punch",
         Msg::Bye => "bye",
@@ -1351,7 +1413,10 @@ impl Link {
             | Msg::Ents { .. }
             | Msg::Scripts { .. }
             | Msg::SaveOffer { .. }
-            | Msg::SaveChunk { .. }) => {
+            | Msg::SaveChunk { .. }
+            | Msg::MissionStart { .. }
+            | Msg::MissionEnd { .. }
+            | Msg::MissionBlips { .. }) => {
                 s.trace(format!(
                     "ignored a {} from the guest: only a host sends those",
                     kind(&other)
@@ -1431,7 +1496,8 @@ impl Link {
                     | Msg::Signal { .. }
                     | Msg::Give { .. }
                     | Msg::Test { .. }) => take_once(&mut s, once),
-                    once @ Msg::SaveOffer { .. } => take_once(&mut s, once),
+                    once @ (Msg::SaveOffer { .. } | Msg::MissionStart { .. } | Msg::MissionEnd { .. }) => take_once(&mut s, once),
+                    Msg::MissionBlips { round, blips } => take_mission_blips(&mut s, round, blips),
                     Msg::Ents { round, ents } => take_ents(&mut s, round, ents),
                     Msg::Scripts {
                         round,
@@ -1552,6 +1618,19 @@ fn take_scripts(s: &mut Shared, round: u32, part: u16, parts: u16, hashes: Vec<u
     }
 }
 
+/// A mission blip round from the host: kept if it is newer than the last
+/// and sane (at most [`MAX_MISSION_BLIPS`], no entity 0).
+fn take_mission_blips(s: &mut Shared, round: u32, blips: Vec<MissionBlip>) {
+    if blips.len() > MAX_MISSION_BLIPS || blips.iter().any(|b| b.ent == 0) {
+        s.trace(format!("dropped an impossible mission blip round {round} ({} blips)", blips.len()));
+        return;
+    }
+    if s.mission_blips.as_ref().is_some_and(|(r, _)| !newer(round, *r)) {
+        return;
+    }
+    s.mission_blips = Some((round, blips));
+}
+
 fn take_pong(s: &mut Shared, id: u32, their_wall: u64) {
     let Some(i) = s.pings.iter().position(|(pid, _, _)| *pid == id) else { return };
     let (_, sent_at, our_wall) = s.pings.remove(i).expect("a found index");
@@ -1603,6 +1682,12 @@ fn take_once(s: &mut Shared, msg: Msg) {
         Msg::SaveAsk { id } => (9, id, Event::SaveAsked),
         Msg::SaveOffer { offer } if offer.is_sane() => (10, offer.id, Event::SaveOffered(offer)),
         Msg::SaveDone { id, ok } => (11, id, Event::SaveDone { id, ok }),
+        Msg::MissionStart { id, script, name, wall } if script != 0 => {
+            (12, id, Event::MissionStarted { script, name: clean_mission_name(&name), wall })
+        }
+        Msg::MissionEnd { id, script, outcome, reason } if script != 0 => {
+            (13, id, Event::MissionEnded { script, outcome, reason: clean_mission_reason(&reason) })
+        }
         other => {
             s.trace(format!("dropped an impossible {}: {other:?}", kind(&other)));
             return;
@@ -1708,6 +1793,39 @@ mod tests {
         assert_eq!(s.scripts, Some((7, vec![7, 8])));
         take_scripts(&mut s, 8, 0, 1, vec![]);
         assert_eq!(s.scripts, Some((8, vec![])));
+    }
+
+    #[test]
+    fn mission_blip_rounds_keep_the_newest_sane_one() {
+        let mut s = Shared::new(me());
+        let b = |ent, sprite| MissionBlip { ent, sprite };
+        take_mission_blips(&mut s, 4, vec![b(1, 9), b(2, 0)]);
+        assert_eq!(s.mission_blips, Some((4, vec![b(1, 9), b(2, 0)])));
+        // An older round arriving late, entity 0 and too many are dropped.
+        take_mission_blips(&mut s, 3, vec![b(5, 5)]);
+        take_mission_blips(&mut s, 5, vec![b(0, 1)]);
+        take_mission_blips(&mut s, 6, vec![b(1, 1); MAX_MISSION_BLIPS + 1]);
+        assert_eq!(s.mission_blips, Some((4, vec![b(1, 9), b(2, 0)])));
+        take_mission_blips(&mut s, 7, vec![]);
+        assert_eq!(s.mission_blips, Some((7, vec![])));
+    }
+
+    #[test]
+    fn mission_starts_and_ends_are_taken_once_and_checked() {
+        let mut s = Shared::new(me());
+        for _ in 0..3 {
+            take_once(&mut s, Msg::MissionStart { id: 1, script: 0xabcd, name: "Bank\n job".into(), wall: 5 });
+        }
+        take_once(&mut s, Msg::MissionStart { id: 2, script: 0, name: String::new(), wall: 5 });
+        take_once(&mut s, Msg::MissionEnd { id: 3, script: 0xabcd, outcome: Outcome::Passed, reason: "cutscene".into() });
+        let got: Vec<Event> = s.events.drain(..).collect();
+        assert_eq!(
+            got,
+            vec![
+                Event::MissionStarted { script: 0xabcd, name: "Bank job".into(), wall: 5 },
+                Event::MissionEnded { script: 0xabcd, outcome: Outcome::Passed, reason: "cutscene".into() },
+            ]
+        );
     }
 
     #[test]

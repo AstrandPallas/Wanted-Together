@@ -967,6 +967,26 @@ impl Crowd {
         self.on
     }
 
+    /// The mission entities ([`ent::MISSION`]) by their ids, for
+    /// `mission_sync.rs`: on the host the ones sent last round, on the guest
+    /// the copies made of them.
+    pub fn mission_ents(&self, hosting: bool) -> Vec<(u16, Guid)> {
+        if hosting {
+            self.host
+                .tracked
+                .iter()
+                .filter(|(_, t)| self.host.chosen.contains(&t.id) && t.detail.is_some_and(|d| d.flags & ent::MISSION != 0))
+                .map(|(g, t)| (t.id, *g))
+                .collect()
+        } else {
+            self.copies
+                .iter()
+                .filter(|(_, c)| c.ent.has(ent::MISSION))
+                .filter_map(|(id, c)| c.have().map(|g| (*id, g)))
+                .collect()
+        }
+    }
+
     /// The guard without a frame: this player and their vehicle, and the
     /// stand-in and car copy last known (they may still be about).
     fn keep_guard(&mut self, m: &Mod, me: Option<Guid>) {
