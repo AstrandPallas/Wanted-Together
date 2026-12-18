@@ -17,6 +17,9 @@
 //!
 //! A judgment by hand (`mod coop missions tag <hex> mission|ambient [name]`)
 //! always wins, and gives the script a name for the log and the notices.
+//! `mod coop missions name <hex> <name>` names a script without judging
+//! it (no name clears it); `mod coop missions now` puts the mission
+//! running now first.
 //! The guesses are a start: the log says each, so a wrong one can be put
 //! right by hand.
 //!
@@ -43,6 +46,8 @@ const AMBIENT_BOOTS: u32 = 2;
 const SAVE_EVERY: Duration = Duration::from_secs(60);
 /// The longest name kept.
 const NAME_MAX: usize = 48;
+/// The most unknown scripts `missions now` names (the rest are counted).
+const NOW_UNKNOWN_MAX: usize = 12;
 /// More scripts than this starting between two listings is a save load,
 /// a retry or a respawn restarting the world's scripts, not a mission:
 /// that listing is taken as a new start of the game run.
@@ -327,28 +332,60 @@ impl Catalog {
         self.publish();
     }
 
-    /// The scripts running now, each with its judgment.
+    /// Names `hash` without judging it; an empty name clears it.
+    pub fn rename(&mut self, hash: u32, name: &str) {
+        self.entries.entry(hash).or_default().name = clean_name(name);
+        self.dirty = true;
+    }
+
+    /// One script with how it was judged and what it did, for `now`.
+    fn detail(&self, h: u32) -> String {
+        match self.get(h) {
+            Some(e) => format!(
+                "{} ({}; {} starts, {} next to a scene, {} min seen)",
+                self.label(h),
+                e.how(),
+                e.starts,
+                e.with_scene,
+                e.secs / 60
+            ),
+            None => self.label(h),
+        }
+    }
+
+    /// The scripts running now: the suspected mission first, then the other
+    /// missions, the unknown ones (the ones to name or tag) and a count of
+    /// the ambient ones.
     pub fn current(&self) -> String {
         if self.running.is_empty() {
             return "no listing yet".into();
         }
+        let of = |k: Kind| -> Vec<u32> { self.running.iter().copied().filter(|&h| self.kind(h) == k).collect() };
+        let (missions, unknown, ambient) = (of(Kind::Mission), of(Kind::Unknown), of(Kind::Ambient));
         let mut out = String::new();
-        for k in [Kind::Mission, Kind::Unknown, Kind::Ambient] {
-            let of: Vec<String> = self
-                .running
-                .iter()
-                .filter(|&&h| self.kind(h) == k)
-                .map(|&h| self.label(h))
-                .collect();
-            let _ = writeln!(
-                out,
-                "{} ({}): {}",
-                k.word(),
-                of.len(),
-                if of.is_empty() { "none".into() } else { of.join(", ") }
-            );
+        match missions.split_first() {
+            Some((first, rest)) => {
+                let _ = writeln!(out, "MISSION NOW: {}", self.detail(*first));
+                if !rest.is_empty() {
+                    let _ = writeln!(out, "other missions running: {}", rest.iter().map(|&h| self.detail(h)).collect::<Vec<_>>().join(", "));
+                }
+            }
+            None => {
+                let _ = writeln!(out, "no mission running (as far as the list knows)");
+            }
         }
-        out.trim_end().to_owned()
+        let named: Vec<String> = unknown.iter().take(NOW_UNKNOWN_MAX).map(|&h| self.label(h)).collect();
+        let more = unknown.len().saturating_sub(NOW_UNKNOWN_MAX);
+        let _ = writeln!(
+            out,
+            "unknown ({}): {}{}",
+            unknown.len(),
+            if named.is_empty() { "none".into() } else { named.join(", ") },
+            if more > 0 { format!(" and {more} more") } else { String::new() }
+        );
+        let _ = writeln!(out, "ambient: {} running", ambient.len());
+        let _ = write!(out, "name one: mod coop missions name <hex> <name>; judge one: mod coop missions tag <hex> mission|ambient [name]");
+        out
     }
 
     /// One line on the list as a whole.
@@ -565,7 +602,21 @@ pub fn command(c: &mut Catalog, rest: &[&str]) -> Result<String, String> {
             dlog!(Info, "missions", "script {} tagged {} by hand", c.label(hash), kind.word());
             Ok(format!("script {} is now {}", c.label(hash), kind.word()))
         }
-        _ => Err("mod coop missions [status | now | list | tag <hex> mission|ambient|unknown [name]]".into()),
+        ["name", hex, ..] => {
+            let hash = parse_hash(hex)
+                .filter(|&h| h != 0)
+                .ok_or_else(|| format!("not a script hash: {hex} (hex, like 0x1a2b3c4d)"))?;
+            // The name keeps its own case; none clears it.
+            let name = rest[2..].join(" ");
+            c.rename(hash, &name);
+            dlog!(Info, "missions", "script {hash:#010x} named {:?} by hand ({})", c.get(hash).map_or("", |e| e.name.as_str()), c.kind(hash).word());
+            Ok(if name.trim().is_empty() {
+                format!("script {hash:#010x} has no name now")
+            } else {
+                format!("script {} ({})", c.label(hash), c.kind(hash).word())
+            })
+        }
+        _ => Err("mod coop missions [status | now | list | tag <hex> mission|ambient|unknown [name] | name <hex> [name]]".into()),
     }
 }
 
@@ -686,6 +737,45 @@ mod tests {
         // A long gap adds only a little.
         c.observe(&[1, 2], at(t, 600));
         assert_eq!(c.get(2).unwrap().secs, 4 + RAN_MAX);
+    }
+
+    #[test]
+    fn naming_keeps_the_judgment() {
+        let mut c = Catalog::default();
+        c.entries.insert(0x2a, Entry { tagged: Some(Kind::Mission), ..Entry::default() });
+        assert!(command(&mut c, &["name", "0x2A", "The", "Docks"]).is_ok());
+        assert_eq!(c.label(0x2a), "The Docks (0x0000002a)");
+        assert_eq!(c.kind(0x2a), Kind::Mission);
+        // An unknown script can be named too, and stays unknown.
+        assert!(command(&mut c, &["name", "77", "maybe", "a", "heist"]).is_ok());
+        assert_eq!(c.kind(0x77), Kind::Unknown);
+        assert_eq!(c.get(0x77).unwrap().name, "maybe a heist");
+        // No name clears it.
+        assert!(command(&mut c, &["name", "0x2a"]).is_ok());
+        assert_eq!(c.label(0x2a), "0x0000002a");
+        assert!(command(&mut c, &["name", "nope", "x"]).is_err());
+        assert!(command(&mut c, &["name"]).is_err());
+    }
+
+    #[test]
+    fn now_puts_the_mission_first() {
+        let t = Instant::now();
+        let mut c = Catalog::default();
+        assert_eq!(c.current(), "no listing yet");
+        c.entries.insert(1, Entry { boots: 5, ..Entry::default() });
+        let unknown: Vec<u32> = (100..120).collect();
+        let mut list = vec![1, 7];
+        list.extend(&unknown);
+        c.observe(&list, t);
+        c.tag(7, Kind::Mission, Some("Heist"));
+        let now = c.current();
+        let first = now.lines().next().unwrap();
+        assert!(first.starts_with("MISSION NOW: Heist (0x00000007) (tagged"), "{first}");
+        assert!(now.contains("unknown (20): "), "{now}");
+        assert!(now.contains(" and 8 more"), "{now}");
+        assert!(now.contains("ambient: 1 running"), "{now}");
+        c.tag(7, Kind::Unknown, None);
+        assert!(c.current().starts_with("no mission running"));
     }
 
     #[test]

@@ -264,6 +264,10 @@ struct Settings {
     /// Where the phone's screen is, in thousandths of the window (x, y, w,
     /// h), when set by hand; None: VISE's, made right for the screen's shape.
     phone_screen: Option<[u16; 4]>,
+    /// The IDA-only PERSCHAR lookup of the story's companion (companion.rs).
+    companion_perschar: companion::Perschar,
+    /// On VODKA, ending the guest's own mission scripts (follow.rs).
+    follow_strict_vodka: follow::Vodka,
 }
 
 /// A setting that can be changed in the game (Settings menu, `mod coop set`).
@@ -277,6 +281,8 @@ enum Set {
     PhoneApp(bool),
     PhoneScreen(Option<[u16; 4]>),
     Key(KeyFor, u32),
+    CompanionPerschar(companion::Perschar),
+    FollowStrictVodka(follow::Vodka),
 }
 
 /// Which key a [`Set::Key`] changes.
@@ -330,9 +336,11 @@ fn parse_set(name: &str, value: &str) -> Result<Set, String> {
         "phone_app" => Set::PhoneApp(on(value)?),
         "phone_screen" if value.eq_ignore_ascii_case("auto") => Set::PhoneScreen(None),
         "phone_screen" => Set::PhoneScreen(Some(phone::parse_rect(value).ok_or("phone_screen is auto, or x,y,w,h as fractions of the window (0.705,0.445,0.130,0.485)")?)),
+        "companion_perschar" => Set::CompanionPerschar(companion::Perschar::parse(value).ok_or("companion_perschar is off, log or use")?),
+        "follow_strict_vodka" => Set::FollowStrictVodka(follow::Vodka::parse(value).ok_or("follow_strict_vodka is off, log, exit or terminate")?),
         n => match KeyFor::ALL.iter().find(|k| k.name() == n) {
             Some(k) => Set::Key(*k, key(value)?),
-            None => return Err("set port|down_health|bleed_out|spectate|catch_up|phone_app|phone_screen|menu_key|mark_key|interact_key|ping_key <value>".into()),
+            None => return Err("set port|down_health|bleed_out|spectate|catch_up|phone_app|phone_screen|companion_perschar|follow_strict_vodka|menu_key|mark_key|interact_key|ping_key <value>".into()),
         },
     })
 }
@@ -380,6 +388,17 @@ impl Settings {
                     Some(r) => format!("the Co-op app is drawn at {}", phone::rect_text(r)),
                     None => "the Co-op app is drawn where VISE says the phone's screen is".into(),
                 }
+            }
+            Set::CompanionPerschar(p) => {
+                self.companion_perschar = p;
+                match p {
+                    companion::Perschar::Off => "the story companion's PERSCHAR lookup: off".into(),
+                    _ => format!("the story companion's PERSCHAR lookup: {} (IDA-only natives that may crash the game: save first)", p.word()),
+                }
+            }
+            Set::FollowStrictVodka(v) => {
+                self.follow_strict_vodka = v;
+                format!("as the guest, your own mission scripts the host isn't running: {}{}", v.describe(), if v == follow::Vodka::Terminate { " (save first)" } else { "" })
             }
             Set::Key(k, code) => {
                 match k {
@@ -477,6 +496,8 @@ impl Settings {
             test_police: s.get("test_police").and_then(|v| u64::from_str_radix(v.trim_start_matches("0x"), 16).ok()).unwrap_or(0),
             phone_app: s.get_parsed("phone_app").unwrap_or(true),
             phone_screen: s.get("phone_screen").and_then(phone::parse_rect),
+            companion_perschar: s.get("companion_perschar").and_then(companion::Perschar::parse).unwrap_or_default(),
+            follow_strict_vodka: s.get("follow_strict_vodka").and_then(follow::Vodka::parse).unwrap_or_default(),
         }
     }
 
@@ -522,6 +543,8 @@ impl Settings {
             Some(r) => s.set("phone_screen", phone::rect_text(r)),
             None => s.remove("phone_screen"),
         }
+        s.set("companion_perschar", self.companion_perschar.word());
+        s.set("follow_strict_vodka", self.follow_strict_vodka.word());
         if let Err(e) = s.save() {
             dlog!(Warn, "mod", "settings not saved: {e}");
         }
@@ -530,7 +553,7 @@ impl Settings {
     /// For the log. The session code itself is left out.
     fn describe(&self) -> String {
         format!(
-            "name {:?}, role {}, session code {}, port {}, last join {:?}, follow host world {}, log level {}, menu key {}, mark key {}, interact key {}, ping key {}, hud {}, down at {} health, bleed out {} s, spectate {}, catch up {}, phone app {}, phone screen {}; rules when hosting: {}",
+            "name {:?}, role {}, session code {}, port {}, last join {:?}, follow host world {}, log level {}, menu key {}, mark key {}, interact key {}, ping key {}, hud {}, down at {} health, bleed out {} s, spectate {}, catch up {}, phone app {}, phone screen {}, companion_perschar {}, follow_strict_vodka {}; rules when hosting: {}",
             self.name,
             role_word(self.role),
             if self.code.is_empty() { "none" } else { "set" },
@@ -549,6 +572,8 @@ impl Settings {
             on_off(self.catch_up),
             on_off(self.phone_app),
             self.phone_screen.map_or_else(|| "auto".into(), phone::rect_text),
+            self.companion_perschar.word(),
+            self.follow_strict_vodka.word(),
             describe_rules(self.rules())
         )
     }
@@ -855,7 +880,7 @@ fn version() -> String {
 /// the features.
 const BUILT_IN: &[&str] = &["fieldtest", "field-test", "punch", "set", "status", "host", "join", "leave", "role", "name", "code", "sync", "rule", "hud", "reset", "unstick", "selftest", "self-test", "test", "tp", "mark", "dump", "log"];
 
-const USAGE: &str = "mod coop [status | set <setting> <value> | punch host <friend ip> | punch join <host ip> | bring | accept | decline | catchup | ping | say <n> | give health|ammo|weapon | wheel | switch | spectate on|off | host [port] [code] | join <address[:port]> [code] | leave | role jason|lucia|auto | name <name> | code <code>|none | sync on|off | rule ff|wanted|revive|money on|off | hud on|off | reset | selftest | fieldtest [stop | learn car|police] | missions [status|now|list|tag <hex> mission|ambient|unknown [name]] | companion [status|off|watch|drive|probe] | tp | mark [note] | dump | log [level <error|warn|info|debug|trace> | tail [lines] | new | send [last|current]]]";
+const USAGE: &str = "mod coop [status | set <setting> <value> | punch host <friend ip> | punch join <host ip> | bring | accept | decline | catchup | ping | say <n> | give health|ammo|weapon | wheel | switch | spectate on|off | host [port] [code] | join <address[:port]> [code] | leave | role jason|lucia|auto | name <name> | code <code>|none | sync on|off | rule ff|wanted|revive|money on|off | hud on|off | reset | selftest | fieldtest [stop | learn car|police] | missions [status|now|list|tag <hex> mission|ambient|unknown [name]|name <hex> <name>] | companion [status|off|watch|drive|probe] | tp | mark [note] | dump | log [level <error|warn|info|debug|trace> | tail [lines] | new | send [last|current]]]";
 
 fn parse_command(args: &str) -> Result<Action, String> {
     let words: Vec<&str> = args.split_whitespace().collect();
@@ -1995,6 +2020,16 @@ fn build_menu(ui: &mut larp_mod_api::menu::Ui, c: &mut Coop, actions: &mut Vec<A
             }
             ui.info(if settings.phone_screen.is_some() { "Set by hand" } else { "Automatic" }, phone::rect_text(start));
         });
+        ui.submenu("Experimental probes (save first)", |ui| {
+            let mut i = companion::Perschar::ALL.iter().position(|p| *p == settings.companion_perschar).unwrap_or(0);
+            if ui.choice("Companion PERSCHAR lookup (host)", &mut i, &companion::Perschar::LABELS) {
+                actions.push(Action::Set(Set::CompanionPerschar(companion::Perschar::ALL[i.min(2)])));
+            }
+            let mut i = follow::Vodka::ALL.iter().position(|v| *v == settings.follow_strict_vodka).unwrap_or(0);
+            if ui.choice("End own missions (guest, VODKA)", &mut i, &follow::Vodka::LABELS) {
+                actions.push(Action::Set(Set::FollowStrictVodka(follow::Vodka::ALL[i.min(3)])));
+            }
+        });
         for k in KeyFor::ALL {
             let now = key_name(settings.key(k));
             let mut options: Vec<&str> = MENU_KEYS.to_vec();
@@ -2100,6 +2135,10 @@ mod tests {
         assert_eq!(parse_command("set bleed_out 60"), Ok(Action::Set(Set::BleedOut(60))));
         assert_eq!(parse_command("set spectate off"), Ok(Action::Set(Set::Spectate(false))));
         assert_eq!(parse_command("set ping_key K"), Ok(Action::Set(Set::Key(KeyFor::Ping, vk::key('k')))));
+        assert_eq!(parse_command("set companion_perschar LOG"), Ok(Action::Set(Set::CompanionPerschar(companion::Perschar::Log))));
+        assert_eq!(parse_command("set follow_strict_vodka exit"), Ok(Action::Set(Set::FollowStrictVodka(follow::Vodka::Exit))));
+        assert!(parse_command("set companion_perschar maybe").is_err());
+        assert!(parse_command("set follow_strict_vodka kill").is_err());
         assert!(parse_command("set bleed_out 5").is_err());
         assert!(parse_command("set nothing 1").is_err());
         assert!(parse_command("set").is_err());

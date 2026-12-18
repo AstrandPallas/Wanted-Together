@@ -453,6 +453,7 @@ impl Mod {
             let args = if args.is_null() { String::new() } else { unsafe { CStr::from_ptr(args) }.to_string_lossy().into_owned() };
             let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| command(&args)));
         }
+        #[allow(clippy::type_complexity)]
         let boxed: Box<Box<dyn FnMut(&str) + Send>> = Box::new(Box::new(command));
         let name = cstring(name);
         (self.api.on_command)(name.as_ptr(), trampoline, Box::into_raw(boxed) as *mut c_void);
