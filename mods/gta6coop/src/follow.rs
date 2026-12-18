@@ -17,8 +17,26 @@
 //! guest, a script start the host is not running, that was not running at
 //! the start, and that the player has not allowed. Under ViceHook (VODKA)
 //! the game cannot refuse a script start, so strict mode is not offered.
+//!
+//! The VODKA path (`follow_strict_vodka` in `settings.txt`, Settings menu;
+//! off by default): on the guest, a script that started after the first
+//! comparison, that the host's game does not run, that was not running at
+//! the start nor has run on both, that was not allowed by hand, and that the
+//! mission list judges a **mission** (by hand or by its guess; never an
+//! ambient or unknown one) is, after it has run for 3 s:
+//! - **log**: only named in the log, as what would be ended;
+//! - **exit**: asked to end with `_REQUEST_THREAD_EXIT` on each of its
+//!   threads (found with the thread iterator), up to 3 times 10 s apart;
+//! - **terminate**: as exit, then `TERMINATE_THREAD` as a last resort.
+//!
+//! Never while the guest has no player, is in a cutscene, fade, loading
+//! screen or the pause menu, nor for 15 s after; never more than one end
+//! every 5 s, nor more than 30 a game run. Every step is logged, the native
+//! named and the log flushed before each call. Anything odd (a native that
+//! can't be called, a script still running after `TERMINATE_THREAD`) turns
+//! it off for the game run.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
@@ -26,7 +44,9 @@ use std::time::{Duration, Instant};
 use larp_mod_api::natives as n;
 use larp_mod_api::{Args, Guid, Mod, Result4};
 
-use crate::debug::dlog;
+use coop_net::activity;
+
+use crate::debug::{self, dlog};
 use crate::feature::{Feature, Frame};
 use crate::missions::{self, Kind};
 
@@ -53,7 +73,178 @@ const NATIVES: &[(&str, u64)] = &[
         n::SCRIPT_THREAD_ITERATOR_GET_NEXT_THREAD_ID,
     ),
     ("_GET_HASH_OF_THREAD", n::_GET_HASH_OF_THREAD),
+    ("_REQUEST_THREAD_EXIT", n::_REQUEST_THREAD_EXIT),
+    ("TERMINATE_THREAD", n::TERMINATE_THREAD),
 ];
+
+/// `follow_strict_vodka` in `settings.txt`: what the guest does about its
+/// own mission scripts the host isn't running, where a script start can't
+/// be refused (VODKA). Off by default.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Vodka {
+    #[default]
+    Off,
+    /// Say in the log what would be ended.
+    Log,
+    /// Ask it to end (`_REQUEST_THREAD_EXIT`).
+    Exit,
+    /// Ask it to end, then `TERMINATE_THREAD` when it doesn't.
+    Terminate,
+}
+
+impl Vodka {
+    pub const ALL: [Vodka; 4] = [Vodka::Off, Vodka::Log, Vodka::Exit, Vodka::Terminate];
+    pub const LABELS: [&'static str; 4] = ["Off", "Log only", "Ask to exit", "Exit, then terminate (save first)"];
+
+    pub fn word(self) -> &'static str {
+        match self {
+            Vodka::Off => "off",
+            Vodka::Log => "log",
+            Vodka::Exit => "exit",
+            Vodka::Terminate => "terminate",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Vodka> {
+        Vodka::ALL.into_iter().find(|v| v.word().eq_ignore_ascii_case(s.trim()))
+    }
+
+    pub fn describe(self) -> &'static str {
+        match self {
+            Vodka::Off => "left alone",
+            Vodka::Log => "named in the log only",
+            Vodka::Exit => "asked to end (_REQUEST_THREAD_EXIT)",
+            Vodka::Terminate => "asked to end, then terminated (TERMINATE_THREAD) as a last resort",
+        }
+    }
+}
+
+/// A script is asked to end at most this often, and this many times.
+const EXIT_WAIT: Duration = Duration::from_secs(10);
+const EXIT_TRIES: u32 = 3;
+/// At most one end (of any script) this often.
+const END_EVERY: Duration = Duration::from_secs(5);
+/// Nothing is ended for this long after a cutscene, fade, loading screen or
+/// pause on the guest.
+const CALM_FOR: Duration = Duration::from_secs(15);
+/// Ends asked for in one game run before the VODKA path stops.
+const MAX_ENDS: u32 = 30;
+/// More threads of one script than this is odd: not ended.
+const MAX_THREADS_OF_ONE: usize = 4;
+
+/// What is known of one script the guest runs and the host doesn't.
+#[derive(Clone, Copy, Debug)]
+pub struct Case {
+    pub kind: Kind,
+    /// The host's game runs it.
+    pub host_runs: bool,
+    /// Running at the first comparison, or run by both since.
+    pub shared: bool,
+    /// Allowed by hand (`mod coop follow allow <hex>`).
+    pub allowed: bool,
+    /// The guest is loading, in a cutscene, fade or pause, or was lately.
+    pub busy: bool,
+    pub mode: Vodka,
+    /// Times it was asked to exit, and how long ago the last ask (or the
+    /// terminate) was.
+    pub exits: u32,
+    pub since_last: Option<Duration>,
+    pub terminated: bool,
+}
+
+/// What to do about it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum End {
+    /// Never ended, and why.
+    Leave(&'static str),
+    /// Not now, and why.
+    Wait(&'static str),
+    /// Name it in the log (mode log).
+    Log,
+    Exit,
+    Terminate,
+    /// Asked enough: left running.
+    GiveUp,
+}
+
+/// The VODKA path's decision for one script. Pure, so it is tested
+/// without the game.
+pub fn decide(c: &Case) -> End {
+    if c.mode == Vodka::Off {
+        End::Leave("follow_strict_vodka is off")
+    } else if c.kind != Kind::Mission {
+        End::Leave("not judged a mission")
+    } else if c.host_runs {
+        End::Leave("the host runs it")
+    } else if c.shared {
+        End::Leave("running at the start or run by both")
+    } else if c.allowed {
+        End::Leave("allowed by hand")
+    } else if c.busy {
+        End::Wait("loading, a cutscene, fade or pause")
+    } else if c.mode == Vodka::Log {
+        End::Log
+    } else if c.since_last.is_some_and(|d| d < EXIT_WAIT) {
+        End::Wait("waiting for it to end")
+    } else if c.exits < EXIT_TRIES {
+        End::Exit
+    } else if c.mode == Vodka::Terminate && !c.terminated {
+        End::Terminate
+    } else {
+        End::GiveUp
+    }
+}
+
+/// Whether the guest is too busy for a script to be ended: no player, a
+/// cutscene or fade, or (from its own sample) loading, a cutscene or the
+/// pause menu. No sample counts as busy.
+pub fn guest_busy(has_player: bool, local_scene: bool, act: Option<u8>) -> bool {
+    !has_player
+        || local_scene
+        || act.is_none_or(|a| matches!(a, activity::LOADING | activity::CUTSCENE | activity::PAUSED))
+}
+
+/// What has been done about one script.
+#[derive(Clone, Copy, Debug, Default)]
+struct Ending {
+    exits: u32,
+    last: Option<Instant>,
+    terminated: bool,
+    logged: bool,
+    gave_up: bool,
+    /// The last wait logged, so each is logged once.
+    waited: Option<&'static str>,
+}
+
+/// Walks the thread iterator for the threads of script `want`: their ids.
+fn collect_ids(
+    mut next: impl FnMut() -> Option<i32>,
+    mut hash_of: impl FnMut(i32) -> Option<u32>,
+    want: u32,
+) -> Result<Vec<i32>, String> {
+    let mut out = Vec::new();
+    for _ in 0..MAX_THREADS {
+        let id = next().ok_or("SCRIPT_THREAD_ITERATOR_GET_NEXT_THREAD_ID could not be called")?;
+        if id == 0 {
+            return Ok(out);
+        }
+        if hash_of(id).ok_or("_GET_HASH_OF_THREAD could not be called")? == want {
+            out.push(id);
+        }
+    }
+    Err(format!("the thread iterator did not end in {MAX_THREADS} steps"))
+}
+
+/// The thread ids of script `want` in this game now.
+fn threads_of(m: &Mod, want: u32) -> Result<Vec<i32>, String> {
+    nat!(m, SCRIPT_THREAD_ITERATOR_RESET, &Args::new())
+        .ok_or("SCRIPT_THREAD_ITERATOR_RESET could not be called")?;
+    collect_ids(
+        || nat!(m, SCRIPT_THREAD_ITERATOR_GET_NEXT_THREAD_ID, &Args::new()).map(|r| r.int()),
+        |id| nat!(m, _GET_HASH_OF_THREAD, &Args::new().int(id)).map(|r| r.uint()),
+        want,
+    )
+}
 
 /// How often each game lists its scripts (and the host sends its list).
 const LIST_EVERY: Duration = Duration::from_secs(2);
@@ -383,6 +574,23 @@ pub struct Follow {
     catalog: missions::Catalog,
     /// When a cutscene or fade was last looked for while not connected.
     scene_checked: Option<Instant>,
+    /// `follow_strict_vodka`, as last read from the settings.
+    vodka: Vodka,
+    /// Why the VODKA path is off for the game run, once it is.
+    vodka_off: Option<String>,
+    /// The guest's own scripts it is dealing with.
+    ending: BTreeMap<u32, Ending>,
+    /// When anything was last ended, and when the guest was last busy.
+    last_end: Option<Instant>,
+    busy_at: Option<Instant>,
+    /// What it has done this game run.
+    would_end: u32,
+    exits_asked: u32,
+    terminates: u32,
+    ended_after: u32,
+    /// The natives whose first answer has been logged.
+    told_exit: bool,
+    told_terminate: bool,
 }
 
 /// How often a cutscene or fade is looked for while not connected.
@@ -519,6 +727,184 @@ impl Follow {
                 }
             }
         }
+        self.vodka_step(m, mine, now);
+    }
+
+    /// The VODKA path: see the module's doc and [`decide`].
+    fn vodka_step(&mut self, m: &Mod, mine: &[u32], now: Instant) {
+        if self.vodka == Vodka::Off || self.vodka_off.is_some() {
+            self.ending.clear();
+            return;
+        }
+        let running: BTreeSet<u32> = mine.iter().copied().collect();
+        // What ended since: the answer to an ask.
+        let gone: Vec<u32> = self.ending.keys().copied().filter(|h| !running.contains(h)).collect();
+        for h in gone {
+            let Some(e) = self.ending.remove(&h) else { continue };
+            if e.exits > 0 || e.terminated {
+                self.ended_after += 1;
+                let label = self.catalog.label(h);
+                let ago = e.last.map_or(0.0, |t| now.saturating_duration_since(t).as_secs_f32());
+                dlog!(
+                    Info,
+                    "follow",
+                    "vodka: script {label} ended {ago:.0} s after {} (after {} exit asks): that native works in this build",
+                    if e.terminated { "TERMINATE_THREAD" } else { "_REQUEST_THREAD_EXIT" },
+                    e.exits
+                );
+                m.notify(&format!("co-op: ended your own mission {label} (the host isn't in it)"), 6000);
+            }
+        }
+        let busy = self.busy_at.is_some_and(|t| now.saturating_duration_since(t) < CALM_FOR);
+        let known = self.tracker.known();
+        let allowed = strict().allowed.clone();
+        let steady: Vec<u32> = self
+            .tracker
+            .new_guest_only()
+            .into_iter()
+            .filter(|h| {
+                self.tracker
+                    .guest_side
+                    .since
+                    .get(h)
+                    .is_some_and(|t| now.saturating_duration_since(*t) >= STEADY_FOR)
+            })
+            .chain(self.ending.keys().copied().filter(|h| running.contains(h)))
+            .collect::<BTreeSet<u32>>()
+            .into_iter()
+            .collect();
+        for h in steady {
+            let e = self.ending.get(&h).copied().unwrap_or_default();
+            let kind = self.catalog.kind(h);
+            let case = Case {
+                kind,
+                host_runs: self.tracker.host.contains(&h),
+                shared: known.contains(&h),
+                allowed: allowed.contains(&h),
+                busy,
+                mode: self.vodka,
+                exits: e.exits,
+                since_last: e.last.map(|t| now.saturating_duration_since(t)),
+                terminated: e.terminated,
+            };
+            let label = self.catalog.label(h);
+            match decide(&case) {
+                End::Leave(why) => {
+                    if self.ending.remove(&h).is_some() {
+                        dlog!(Info, "follow", "vodka: leaving script {label} alone now: {why}");
+                    }
+                }
+                End::Wait(why) => {
+                    let e = self.ending.entry(h).or_default();
+                    if e.waited != Some(why) {
+                        e.waited = Some(why);
+                        dlog!(Debug, "follow", "vodka: script {label} (mission, not run by the host): not now, {why}");
+                    }
+                }
+                End::Log => {
+                    let e = self.ending.entry(h).or_default();
+                    if !std::mem::replace(&mut e.logged, true) {
+                        self.would_end += 1;
+                        dlog!(Info, "follow", "vodka (log only): would end your own mission script {label}: the host isn't running it (set follow_strict_vodka exit to end it)");
+                    }
+                }
+                End::GiveUp => {
+                    if e.terminated {
+                        self.vodka_switch_off(format!("script {label} still runs {} s after TERMINATE_THREAD", EXIT_WAIT.as_secs()));
+                        return;
+                    }
+                    let e = self.ending.entry(h).or_default();
+                    if !std::mem::replace(&mut e.gave_up, true) {
+                        dlog!(Info, "follow", "vodka: script {label} still runs after {} exit asks: left running (follow_strict_vodka terminate would end it)", e.exits);
+                        m.notify(&format!("co-op: your own mission {label} would not end: leave it by hand"), 8000);
+                    }
+                }
+                how @ (End::Exit | End::Terminate) => {
+                    if self.last_end.is_some_and(|t| now.saturating_duration_since(t) < END_EVERY) {
+                        continue;
+                    }
+                    if self.exits_asked + self.terminates >= MAX_ENDS {
+                        self.vodka_switch_off(format!("{MAX_ENDS} ends asked for this game run"));
+                        return;
+                    }
+                    self.last_end = Some(now);
+                    let terminate = how == End::Terminate;
+                    match self.end_script(m, h, &label, terminate, e.exits + 1) {
+                        Err(why) => {
+                            self.vodka_switch_off(why);
+                            return;
+                        }
+                        Ok(0) => {
+                            dlog!(Info, "follow", "vodka: script {label} has no thread now (it ended)");
+                        }
+                        Ok(_) => {
+                            let e = self.ending.entry(h).or_default();
+                            e.last = Some(now);
+                            e.waited = None;
+                            if terminate {
+                                e.terminated = true;
+                                self.terminates += 1;
+                            } else {
+                                e.exits += 1;
+                                self.exits_asked += 1;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Asks each thread of script `h` to end (or terminates it). The
+    /// threads it was asked of, or why the game's answers make no sense.
+    fn end_script(&mut self, m: &Mod, h: u32, label: &str, terminate: bool, attempt: u32) -> Result<usize, String> {
+        let ids = threads_of(m, h)?;
+        if ids.len() > MAX_THREADS_OF_ONE {
+            return Err(format!("script {label} has {} threads (more than {MAX_THREADS_OF_ONE}): not ending it", ids.len()));
+        }
+        let name = if terminate { "TERMINATE_THREAD" } else { "_REQUEST_THREAD_EXIT" };
+        for &id in &ids {
+            dlog!(
+                Info,
+                "follow",
+                "vodka: about to call {name}({id}) on your own mission script {label} ({}): the host isn't running it",
+                if terminate { "last resort".to_owned() } else { format!("ask {attempt}/{EXIT_TRIES}") }
+            );
+            debug::flush();
+            let r = if terminate {
+                nat!(m, TERMINATE_THREAD, &Args::new().int(id))
+            } else {
+                nat!(m, _REQUEST_THREAD_EXIT, &Args::new().int(id))
+            };
+            if r.is_none() {
+                return Err(format!("{name} could not be called"));
+            }
+            let told = if terminate { &mut self.told_terminate } else { &mut self.told_exit };
+            if !std::mem::replace(told, true) {
+                dlog!(Info, "follow", "vodka: {name} ran (not yet confirmed in this build: whether the script ends shows in the next listings)");
+            }
+        }
+        Ok(ids.len())
+    }
+
+    fn vodka_switch_off(&mut self, why: String) {
+        dlog!(Warn, "follow", "vodka: {why}: no longer ending scripts this game run");
+        self.vodka_off = Some(why);
+        self.ending.clear();
+    }
+
+    fn vodka_status(&self) -> String {
+        match &self.vodka_off {
+            Some(why) => format!("vodka {} but off for this run ({why})", self.vodka.word()),
+            None => format!(
+                "vodka {}: would end {}, exit asks {}, terminates {}, ended after an ask {}",
+                self.vodka.word(),
+                self.would_end,
+                self.exits_asked,
+                self.terminates,
+                self.ended_after
+            ),
+        }
     }
 
     /// Logs the strict-mode refusals since the last step.
@@ -561,7 +947,7 @@ impl Follow {
             )
         };
         format!(
-            "{}; host lists {}, this game {}; new host-only now {}, guest-only now {}; told host-started {}, guest-started {}; strict {mode}; missions: {}",
+            "{}; host lists {}, this game {}; new host-only now {}, guest-only now {}; told host-started {}, guest-started {}; strict {mode}; {}; missions: {}",
             match &self.lister.off {
                 Some(why) => format!("listing off ({why})"),
                 None if self.lister.good == 0 => "listing not yet working".into(),
@@ -573,6 +959,7 @@ impl Follow {
             self.tracker.new_guest_only().len(),
             self.host_started,
             self.guest_started,
+            self.vodka_status(),
             self.catalog.status(),
         )
     }
@@ -610,6 +997,13 @@ impl Feature for Follow {
         self.register(m);
         self.log_refusals();
         let now = Instant::now();
+        if self.vodka != f.settings.follow_strict_vodka {
+            self.vodka = f.settings.follow_strict_vodka;
+            dlog!(Info, "follow", "follow_strict_vodka {}: as the guest, your own mission scripts the host isn't running are {}", self.vodka.word(), self.vodka.describe());
+        }
+        if guest_busy(f.me.is_some(), f.local_scene, f.me_state.map(|s| s.activity)) {
+            self.busy_at = Some(now);
+        }
         let mine = self.lister.list(m, now);
         self.learn(m, f.local_scene, mine.as_deref(), now);
         let mine = mine?;
@@ -650,7 +1044,7 @@ impl Feature for Follow {
             ["strict", on @ ("on" | "off")] => {
                 let on = *on == "on";
                 if on && crate::vicehook::active() {
-                    Err("strict mode is unavailable under ViceHook (VODKA): the game cannot refuse a script start there; the host's new scripts are still watched and told".into())
+                    Err("strict mode is unavailable under ViceHook (VODKA): the game cannot refuse a script start there; the host's new scripts are still watched and told. See follow_strict_vodka in settings.txt (Settings > Experimental probes)".into())
                 } else {
                     strict().on = on;
                     self.want_filter |= on;
@@ -689,12 +1083,30 @@ impl Feature for Follow {
             self.guest_started,
             std::mem::take(&mut self.catalog),
         );
+        let (vodka, vodka_off, would_end, exits_asked, terminates, ended_after, told_exit, told_terminate) = (
+            self.vodka,
+            self.vodka_off.take(),
+            self.would_end,
+            self.exits_asked,
+            self.terminates,
+            self.ended_after,
+            self.told_exit,
+            self.told_terminate,
+        );
         *self = Follow {
             lister,
             want_filter,
             host_started,
             guest_started,
             catalog,
+            vodka,
+            vodka_off,
+            would_end,
+            exits_asked,
+            terminates,
+            ended_after,
+            told_exit,
+            told_terminate,
             ..Follow::default()
         };
     }
@@ -830,6 +1242,108 @@ mod tests {
         assert!(may_start(3, true, Some(&host), &known, &allowed));
         assert!(may_start(4, true, Some(&host), &known, &allowed));
         assert!(!may_start(9, true, Some(&host), &known, &allowed));
+    }
+
+    fn case(kind: Kind, host_runs: bool, mode: Vodka, busy: bool) -> Case {
+        Case {
+            kind,
+            host_runs,
+            shared: false,
+            allowed: false,
+            busy,
+            mode,
+            exits: 0,
+            since_last: None,
+            terminated: false,
+        }
+    }
+
+    #[test]
+    fn vodka_ends_only_missions_the_host_lacks_when_calm() {
+        use End::*;
+        let kinds = [Kind::Mission, Kind::Ambient, Kind::Unknown];
+        for kind in kinds {
+            for host_runs in [false, true] {
+                for mode in Vodka::ALL {
+                    for busy in [false, true] {
+                        let d = decide(&case(kind, host_runs, mode, busy));
+                        let want = if mode == Vodka::Off || kind != Kind::Mission || host_runs {
+                            "leave"
+                        } else if busy {
+                            "wait"
+                        } else if mode == Vodka::Log {
+                            "log"
+                        } else {
+                            "exit"
+                        };
+                        let got = match d {
+                            Leave(_) => "leave",
+                            Wait(_) => "wait",
+                            Log => "log",
+                            Exit => "exit",
+                            Terminate => "terminate",
+                            GiveUp => "give up",
+                        };
+                        assert_eq!(got, want, "{kind:?} host_runs {host_runs} {mode:?} busy {busy}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn vodka_never_ends_shared_or_allowed_scripts() {
+        let c = Case { shared: true, ..case(Kind::Mission, false, Vodka::Terminate, false) };
+        assert!(matches!(decide(&c), End::Leave(_)));
+        let c = Case { allowed: true, ..case(Kind::Mission, false, Vodka::Terminate, false) };
+        assert!(matches!(decide(&c), End::Leave(_)));
+    }
+
+    #[test]
+    fn vodka_asks_three_times_then_terminates_only_when_set() {
+        let wait = Some(EXIT_WAIT / 2);
+        let late = Some(EXIT_WAIT * 2);
+        let exit = case(Kind::Mission, false, Vodka::Exit, false);
+        assert_eq!(decide(&Case { exits: 1, since_last: wait, ..exit }), End::Wait("waiting for it to end"));
+        assert_eq!(decide(&Case { exits: 1, since_last: late, ..exit }), End::Exit);
+        assert_eq!(decide(&Case { exits: EXIT_TRIES, since_last: late, ..exit }), End::GiveUp);
+        let term = Case { mode: Vodka::Terminate, ..exit };
+        assert_eq!(decide(&Case { exits: EXIT_TRIES, since_last: late, ..term }), End::Terminate);
+        assert_eq!(decide(&Case { exits: EXIT_TRIES, since_last: wait, terminated: true, ..term }), End::Wait("waiting for it to end"));
+        assert_eq!(decide(&Case { exits: EXIT_TRIES, since_last: late, terminated: true, ..term }), End::GiveUp);
+    }
+
+    #[test]
+    fn the_guest_is_busy_without_a_player_or_in_a_scene() {
+        assert!(!guest_busy(true, false, Some(activity::FREE)));
+        assert!(!guest_busy(true, false, Some(activity::MISSION)));
+        assert!(guest_busy(false, false, Some(activity::FREE)));
+        assert!(guest_busy(true, true, Some(activity::FREE)));
+        assert!(guest_busy(true, false, None), "no sample is busy");
+        for a in [activity::LOADING, activity::CUTSCENE, activity::PAUSED] {
+            assert!(guest_busy(true, false, Some(a)));
+        }
+    }
+
+    #[test]
+    fn thread_ids_of_one_script() {
+        let threads = [(5, 30), (6, 10), (7, 30)];
+        let mut it = threads.iter().map(|t| t.0).chain(std::iter::once(0));
+        let ids = collect_ids(|| it.next(), |id| threads.iter().find(|t| t.0 == id).map(|t| t.1), 30);
+        assert_eq!(ids, Ok(vec![5, 7]));
+        assert!(collect_ids(|| Some(1), |_| Some(1), 1).is_err(), "never ends");
+        assert!(collect_ids(|| None, |_| Some(1), 1).is_err());
+        assert_eq!(collect_ids(|| Some(0), |_| Some(1), 1), Ok(vec![]));
+    }
+
+    #[test]
+    fn vodka_modes_parse() {
+        for v in Vodka::ALL {
+            assert_eq!(Vodka::parse(v.word()), Some(v));
+        }
+        assert_eq!(Vodka::parse(" EXIT "), Some(Vodka::Exit));
+        assert_eq!(Vodka::parse("kill"), None);
+        assert_eq!(Vodka::default(), Vodka::Off);
     }
 
     #[test]

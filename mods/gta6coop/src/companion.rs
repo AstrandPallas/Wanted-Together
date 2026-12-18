@@ -29,12 +29,29 @@
 //! fight the go-to orders (the log says how far the ped drifts from the
 //! guest), and what the `PERSCHAR` natives say about it
 //! (`mod coop companion probe`, IDA-only natives: may crash the game).
+//!
+//! The `PERSCHAR` lookup (`companion_perschar` in `settings.txt`, Settings
+//! menu; off by default). With **log**, each ped found by its model is
+//! asked, one IDA-only native at a time and only while the answers make
+//! sense, what the persistent-character natives say about it:
+//! ped -> index (`_GET_PERSCHAR_INDEX_FROM_PED_INDEX`), is the index valid
+//! (`_IS_PERSISTENT_CHARACTER_VALID`), index -> ped
+//! (`_GET_PERSCHAR_PED_INDEX`, compared with the found ped), its model
+//! (`_GET_PERSCHAR_MODEL_NAME`) and whether it is dead
+//! (`_IS_PERSISTENT_CHARACTER_DEAD`). Before each call the log says which
+//! native comes next and is flushed, so a crash leaves its name as the last
+//! line. A nonsense answer switches the lookup off for the game run. With
+//! **use**, an index that gave the found ped back (kept in `companion.txt`)
+//! is asked for the ped first, on this and later runs, before the search by
+//! model; a ped it gives that isn't the right model is not taken.
 
+use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
 use coop_net::{PlayerState, flags};
 use larp_mod_api::menu::Ui;
 use larp_mod_api::natives as n;
+use larp_mod_api::store::Store;
 use larp_mod_api::{Args, Guid, Mod, Result4, Vector3};
 
 use crate::debug::{self, dlog};
@@ -67,7 +84,176 @@ const NATIVES: &[(&str, u64)] = &[
         n::_GET_PERSCHAR_INDEX_FROM_PED_INDEX,
     ),
     ("_IS_PERSISTENT_CHARACTER_VALID", n::_IS_PERSISTENT_CHARACTER_VALID),
+    ("_GET_PERSCHAR_PED_INDEX", n::_GET_PERSCHAR_PED_INDEX),
+    ("_GET_PERSCHAR_MODEL_NAME", n::_GET_PERSCHAR_MODEL_NAME),
+    ("_IS_PERSISTENT_CHARACTER_DEAD", n::_IS_PERSISTENT_CHARACTER_DEAD),
 ];
+
+/// A ped found by its model is asked about at most this often.
+const PERSCHAR_EVERY: Duration = Duration::from_secs(30);
+/// The most rounds of `PERSCHAR` questions in one game run.
+const PERSCHAR_ROUNDS: u32 = 20;
+/// The kept index is asked for the ped at most this often (`use`).
+const USE_EVERY: Duration = Duration::from_secs(10);
+/// The file the index that gave the found ped back is kept in.
+const PERSCHAR_STORE: &str = "companion";
+
+/// `companion_perschar` in `settings.txt`: what the IDA-only `PERSCHAR`
+/// natives are used for. Off by default: wrong arguments can crash the game.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Perschar {
+    #[default]
+    Off,
+    /// Ask them about each ped found by its model, and log the answers.
+    Log,
+    /// As `Log`, and look the ped up by its index (once one gave it back)
+    /// before searching by model.
+    Use,
+}
+
+impl Perschar {
+    pub const ALL: [Perschar; 3] = [Perschar::Off, Perschar::Log, Perschar::Use];
+    pub const LABELS: [&'static str; 3] = ["Off", "Log (IDA-only, save first)", "Use (IDA-only, save first)"];
+
+    pub fn word(self) -> &'static str {
+        match self {
+            Perschar::Off => "off",
+            Perschar::Log => "log",
+            Perschar::Use => "use",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Perschar> {
+        Perschar::ALL.into_iter().find(|p| p.word().eq_ignore_ascii_case(s.trim()))
+    }
+}
+
+/// A native's bool answer, when it looks like one (the low 32 bits 0 or 1).
+fn sane_bool(raw: u64) -> Option<bool> {
+    match raw as u32 {
+        0 => Some(false),
+        1 => Some(true),
+        _ => None,
+    }
+}
+
+/// A 16-byte answer (an `Entity` or `Ped` in the catalogue): `Ok(None)` for
+/// all zero (no such thing), `Err` when the native could not be called.
+fn judge_handle(name: &str, r: Option<Result4>) -> Result<Option<Guid>, String> {
+    let r = r.ok_or_else(|| format!("{name} could not be called"))?;
+    let g = r.guid();
+    Ok(g.is_some().then_some(g))
+}
+
+/// A bool answer: `Err` when it could not be called or isn't 0 or 1.
+fn judge_bool(name: &str, r: Option<Result4>) -> Result<bool, String> {
+    let r = r.ok_or_else(|| format!("{name} could not be called"))?;
+    sane_bool(r.0[0]).ok_or_else(|| format!("{name} gave {:#x}, not a bool", r.0[0]))
+}
+
+/// Whether `_GET_PERSCHAR_MODEL_NAME`'s raw answer is `model`: the whole
+/// slot, or its low 32 bits (a joaat hash). Its return type is `Any`, so it
+/// may also be a pointer to a name: it is never read as one.
+fn model_matches(raw: u64, model: u64) -> bool {
+    raw == model || (raw as u32 != 0 && raw as u32 == model as u32)
+}
+
+/// A persistent-character index as `companion.txt` keeps it.
+fn handle_text(g: Guid) -> String {
+    format!("{:016x}:{:016x}", g.high, g.low)
+}
+
+fn parse_handle(s: &str) -> Option<Guid> {
+    let (high, low) = s.trim().split_once(':')?;
+    let g = Guid { high: u64::from_str_radix(high, 16).ok()?, low: u64::from_str_radix(low, 16).ok()? };
+    g.is_some().then_some(g)
+}
+
+/// The `PERSCHAR` questions: what has been asked and learned this run.
+#[derive(Default)]
+struct PerscharProbe {
+    /// Why it is off for the game run, once it is.
+    off: Option<String>,
+    /// The ped last asked about, and when.
+    ped: Option<Guid>,
+    last: Option<Instant>,
+    rounds: u32,
+    /// The natives whose first answer has been logged (by bit).
+    told: u8,
+    /// Indexes that gave the found ped back, by model (also in the file).
+    known: BTreeMap<u64, Guid>,
+    loaded: bool,
+    /// Rounds in which index -> ped gave the found ped back, or another.
+    same: u32,
+    other: u32,
+    /// Peds found by their index (`use`), and lookups that gave none.
+    used: u32,
+    use_missed: u32,
+    told_use: bool,
+    /// When the kept index was last asked for the ped.
+    use_last: Option<Instant>,
+}
+
+impl PerscharProbe {
+    fn load(&mut self, m: &Mod) {
+        if std::mem::replace(&mut self.loaded, true) {
+            return;
+        }
+        let s = Store::open(m, PERSCHAR_STORE);
+        for key in s.keys_with("perschar_") {
+            let model = key.strip_prefix("perschar_").and_then(|h| u64::from_str_radix(h, 16).ok());
+            if let (Some(model), Some(g)) = (model, s.get(&key).and_then(parse_handle)) {
+                self.known.insert(model, g);
+            }
+        }
+        if !self.known.is_empty() {
+            dlog!(Info, "companion", "perschar: {} index(es) kept from earlier runs", self.known.len());
+        }
+    }
+
+    fn remember(&mut self, m: &Mod, model: u64, g: Guid) {
+        if self.known.insert(model, g) == Some(g) {
+            return;
+        }
+        let mut s = Store::open(m, PERSCHAR_STORE);
+        s.set(&format!("perschar_{model:016x}"), handle_text(g));
+        match s.save() {
+            Ok(()) => dlog!(Info, "companion", "perschar: kept index {} for model {model:016x} (used with companion_perschar=use)", handle_text(g)),
+            Err(e) => dlog!(Warn, "companion", "perschar: could not keep the index: {e}"),
+        }
+    }
+
+    /// Logs a native's first answer once.
+    fn first(&mut self, bit: u8, name: &str, answer: &str) {
+        if self.told & (1 << bit) == 0 {
+            self.told |= 1 << bit;
+            dlog!(Info, "companion", "perschar: {name} answers ({answer}; not yet confirmed in this build)");
+        }
+    }
+
+    fn switch_off(&mut self, why: String) {
+        dlog!(Warn, "companion", "perschar: {why}: not asking the PERSCHAR natives again this game run");
+        self.off = Some(why);
+    }
+
+    fn status(&self) -> String {
+        match &self.off {
+            Some(why) => format!("perschar off ({why})"),
+            None => format!(
+                "perschar: {} rounds, index -> ped gave it back {} times, another {}; found by index {}, missed {}",
+                self.rounds, self.same, self.other, self.used, self.use_missed
+            ),
+        }
+    }
+}
+
+/// Says which IDA-only native comes next and flushes the log (a crash then
+/// leaves its name as the last line), then calls it.
+fn risky(m: &Mod, hash: u64, name: &'static str, args: &Args, on: &str) -> Option<Result4> {
+    dlog!(Info, "companion", "perschar: about to call {name}({on}) (IDA-only: a crash here is the answer)");
+    debug::flush();
+    call(m, hash, name, args)
+}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Mode {
@@ -165,9 +351,15 @@ pub struct Companion {
     pub marks: Vec<String>,
     finds: u32,
     takes: u32,
-    let_goes: u32,
     orders: u64,
     snaps: u64,
+    /// Why it was let go, and how often (for the session summary).
+    let_go_why: BTreeMap<&'static str, u32>,
+    /// The furthest the taken-over ped has been from the guest this session.
+    drift_max: f32,
+    perschar: PerscharProbe,
+    /// `companion_perschar`, as last read from the settings.
+    perschar_mode: Perschar,
 }
 
 impl Companion {
@@ -181,13 +373,14 @@ impl Companion {
     /// are left alone (the scene drives it); otherwise they are cleared, so
     /// the mission tasks it afresh. Its weapon is put back; whether it
     /// ignored events before can't be read, so it is set to not ignoring.
-    fn let_go(&mut self, m: &Mod, why: &str) {
+    fn let_go(&mut self, m: &Mod, why: &'static str) {
         self.let_go_in(m, why, false);
     }
 
-    fn let_go_in(&mut self, m: &Mod, why: &str, scene: bool) {
+    fn let_go_in(&mut self, m: &Mod, why: &'static str, scene: bool) {
         let Some(t) = self.taken.take() else { return };
-        self.let_goes += 1;
+        *self.let_go_why.entry(why).or_default() += 1;
+        self.drift_max = self.drift_max.max(t.drift_max);
         self.let_go_at = Some(Instant::now());
         if let Some(f) = self.found
             && world::exists(m, f.ped)
@@ -209,7 +402,7 @@ impl Companion {
         self.marks.push(format!("companion: let go ({why})"));
     }
 
-    fn forget(&mut self, m: &Mod, why: &str) {
+    fn forget(&mut self, m: &Mod, why: &'static str) {
         self.let_go(m, why);
         if let Some(f) = self.found.take() {
             dlog!(Info, "companion", "no longer following the story's ped {}: {why}", f.ped);
@@ -258,9 +451,16 @@ impl Companion {
         if f.stand_in.is_none() {
             return;
         }
-        let Ok(near) = crate::crowd::peds_near(m, me) else { return };
         let Some(my_at) = world::coords(m, me) else { return };
         let not = [Some(me), f.stand_in];
+        if let Some(ped) = self.by_index(m, model, &not) {
+            let d = world::coords(m, ped).map_or(f32::NAN, |at| world::flat_distance(at, my_at));
+            self.finds += 1;
+            self.found = Some(Found { ped, model, since: now });
+            dlog!(Info, "companion", "found the story's ped {ped} of model {model:016x} by its PERSCHAR index, {d:.1} m from you");
+            return;
+        }
+        let Ok(near) = crate::crowd::peds_near(m, me) else { return };
         let best = near
             .into_iter()
             .filter(|g| g.is_some() && !not.contains(&Some(*g)))
@@ -289,6 +489,162 @@ impl Companion {
             ),
             6000,
         );
+    }
+
+    /// With `companion_perschar=use`: the ped the kept index for `model`
+    /// gives, when it is valid, exists, is alive, is that model and is not
+    /// one of `not`. `None` otherwise (the search by model follows).
+    fn by_index(&mut self, m: &Mod, model: u64, not: &[Option<Guid>]) -> Option<Guid> {
+        if self.perschar_mode != Perschar::Use || self.perschar.off.is_some() {
+            return None;
+        }
+        self.perschar.load(m);
+        let g = *self.perschar.known.get(&model)?;
+        let now = Instant::now();
+        if self.perschar.use_last.is_some_and(|t| now.saturating_duration_since(t) < USE_EVERY) {
+            return None;
+        }
+        self.perschar.use_last = Some(now);
+        let on = handle_text(g);
+        let valid = risky(m, n::_IS_PERSISTENT_CHARACTER_VALID, "_IS_PERSISTENT_CHARACTER_VALID", &Args::new().guid(g), &on);
+        match judge_bool("_IS_PERSISTENT_CHARACTER_VALID", valid) {
+            Err(why) => {
+                self.perschar.switch_off(why);
+                return None;
+            }
+            Ok(false) => {
+                self.perschar.use_missed += 1;
+                if !std::mem::replace(&mut self.perschar.told_use, true) {
+                    dlog!(Info, "companion", "perschar use: the kept index {on} is not valid now: searching by model");
+                }
+                return None;
+            }
+            Ok(true) => {}
+        }
+        let r = risky(m, n::_GET_PERSCHAR_PED_INDEX, "_GET_PERSCHAR_PED_INDEX", &Args::new().guid(g), &on);
+        let ped = match judge_handle("_GET_PERSCHAR_PED_INDEX", r) {
+            Err(why) => {
+                self.perschar.switch_off(why);
+                return None;
+            }
+            Ok(p) => p,
+        };
+        let ok = ped.filter(|&p| {
+            !not.contains(&Some(p)) && world::exists(m, p) && world::model_of(m, p) == Some(model) && !world::is_dead(m, p)
+        });
+        if ok.is_some() {
+            self.perschar.used += 1;
+        } else {
+            self.perschar.use_missed += 1;
+        }
+        if !std::mem::replace(&mut self.perschar.told_use, true) {
+            dlog!(
+                Info,
+                "companion",
+                "perschar use: the kept index {on} gave ped {} ({})",
+                ped.map_or("none".into(), |p| p.to_string()),
+                if ok.is_some() { "taken" } else { "not the story's ped of that model: searching by model" }
+            );
+        }
+        ok
+    }
+
+    /// With `companion_perschar=log|use`: asks the IDA-only `PERSCHAR`
+    /// natives about the found ped, one at a time, each only after the one
+    /// before gave a sane answer. At most once a [`PERSCHAR_EVERY`] (at once
+    /// for a newly found ped), [`PERSCHAR_ROUNDS`] times a run.
+    ///
+    /// Argument shapes, from the catalogue (`natives.rs`, IDA only):
+    /// - `Ped _GET_PERSCHAR_INDEX_FROM_PED_INDEX(Entity p0)`: the ped's
+    ///   16-byte guid in; a 16-byte answer out. Guess: the index is the same
+    ///   16-byte persistent-character handle `_CREATE_PERSISTENT_CHARACTER`
+    ///   gives (two slots), so it is kept whole.
+    /// - `bool _IS_PERSISTENT_CHARACTER_VALID(Entity p0)`,
+    ///   `Ped _GET_PERSCHAR_PED_INDEX(Entity p0)` and
+    ///   `bool _IS_PERSISTENT_CHARACTER_DEAD(Entity p0)`: that handle in.
+    /// - `Any _GET_PERSCHAR_MODEL_NAME(int p0)`: an int in. Guess: the
+    ///   handle's low 32 bits. The answer is logged raw and compared with
+    ///   the model hash; it is never read as a string pointer.
+    fn perschar_round(&mut self, m: &Mod, found: Found, now: Instant) {
+        let p = &mut self.perschar;
+        if self.perschar_mode == Perschar::Off || p.off.is_some() {
+            return;
+        }
+        let fresh = p.ped != Some(found.ped);
+        if !fresh && p.last.is_some_and(|t| now.saturating_duration_since(t) < PERSCHAR_EVERY) {
+            return;
+        }
+        if p.rounds >= PERSCHAR_ROUNDS {
+            return;
+        }
+        p.ped = Some(found.ped);
+        p.last = Some(now);
+        p.rounds += 1;
+        p.load(m);
+        let ped = found.ped;
+        let on = ped.to_string();
+        // 1. ped -> index.
+        let r = risky(m, n::_GET_PERSCHAR_INDEX_FROM_PED_INDEX, "_GET_PERSCHAR_INDEX_FROM_PED_INDEX", &Args::new().guid(ped), &on);
+        let index = match judge_handle("_GET_PERSCHAR_INDEX_FROM_PED_INDEX", r) {
+            Err(why) => return p.switch_off(why),
+            Ok(None) => {
+                p.first(0, "_GET_PERSCHAR_INDEX_FROM_PED_INDEX", "none for this ped");
+                dlog!(Info, "companion", "perschar: ped {ped} has no persistent-character index (not a PERSCHAR, or the guess at the shape is wrong)");
+                return;
+            }
+            Ok(Some(g)) => g,
+        };
+        let on = handle_text(index);
+        p.first(0, "_GET_PERSCHAR_INDEX_FROM_PED_INDEX", &format!("index {on}"));
+        dlog!(Info, "companion", "perschar: ped {ped} -> index {on}");
+        // 2. Is it valid?
+        let r = risky(m, n::_IS_PERSISTENT_CHARACTER_VALID, "_IS_PERSISTENT_CHARACTER_VALID", &Args::new().guid(index), &on);
+        match judge_bool("_IS_PERSISTENT_CHARACTER_VALID", r) {
+            Err(why) => return p.switch_off(why),
+            Ok(v) => {
+                p.first(1, "_IS_PERSISTENT_CHARACTER_VALID", &v.to_string());
+                dlog!(Info, "companion", "perschar: index {on} valid {v}");
+                if !v {
+                    return;
+                }
+            }
+        }
+        // 3. index -> ped: the found one?
+        let r = risky(m, n::_GET_PERSCHAR_PED_INDEX, "_GET_PERSCHAR_PED_INDEX", &Args::new().guid(index), &on);
+        match judge_handle("_GET_PERSCHAR_PED_INDEX", r) {
+            Err(why) => return p.switch_off(why),
+            Ok(back) => {
+                let same = back == Some(ped);
+                p.first(2, "_GET_PERSCHAR_PED_INDEX", &format!("ped {}", back.map_or("none".into(), |g| g.to_string())));
+                if same {
+                    p.same += 1;
+                    dlog!(Info, "companion", "perschar: index {on} -> ped {ped}: the found ped (index -> ped works)");
+                    p.remember(m, found.model, index);
+                } else {
+                    p.other += 1;
+                    dlog!(Info, "companion", "perschar: index {on} -> ped {}, not the found ped {ped}", back.map_or("none".into(), |g| g.to_string()));
+                }
+            }
+        }
+        // 4. Its model (an int in: the guess is the index's low 32 bits).
+        let id = index.low as u32 as i32;
+        let r = risky(m, n::_GET_PERSCHAR_MODEL_NAME, "_GET_PERSCHAR_MODEL_NAME", &Args::new().int(id), &id.to_string());
+        let Some(r) = r else {
+            return p.switch_off("_GET_PERSCHAR_MODEL_NAME could not be called".into());
+        };
+        let matches = model_matches(r.0[0], found.model);
+        p.first(3, "_GET_PERSCHAR_MODEL_NAME", &format!("{:#018x} {:#018x}", r.0[0], r.0[1]));
+        dlog!(Info, "companion", "perschar: model name of {id}: {:#018x} {:#018x} ({} the found ped's model {:016x})", r.0[0], r.0[1], if matches { "matches" } else { "does not match" }, found.model);
+        // 5. Dead?
+        let r = risky(m, n::_IS_PERSISTENT_CHARACTER_DEAD, "_IS_PERSISTENT_CHARACTER_DEAD", &Args::new().guid(index), &on);
+        match judge_bool("_IS_PERSISTENT_CHARACTER_DEAD", r) {
+            Err(why) => p.switch_off(why),
+            Ok(dead) => {
+                p.first(4, "_IS_PERSISTENT_CHARACTER_DEAD", &dead.to_string());
+                let ped_dead = world::is_dead(m, ped);
+                dlog!(Info, "companion", "perschar: index {on} dead {dead} (the ped itself: dead {ped_dead}){}", if dead != ped_dead { ": they differ" } else { "" });
+            }
+        }
     }
 
     /// Calls the IDA-only `PERSCHAR` natives on the ped and logs what they
@@ -328,6 +684,7 @@ impl Companion {
         if t.drift_logged.is_none_or(|w| now.saturating_duration_since(w) >= Duration::from_secs(5)) {
             t.drift_logged = Some(now);
             dlog!(Debug, "companion", "drift: furthest {:.1} m from them in the last 5 s ({:.1} m now)", t.drift_max, gap);
+            self.drift_max = self.drift_max.max(t.drift_max);
             t.drift_max = 0.0;
         }
         // The weapon in their hand, if the ped has it (none is given).
@@ -382,6 +739,10 @@ impl Companion {
 
     fn host_step(&mut self, m: &Mod, f: &Frame) {
         let now = Instant::now();
+        if self.perschar_mode != f.settings.companion_perschar {
+            self.perschar_mode = f.settings.companion_perschar;
+            dlog!(Info, "companion", "companion_perschar {}", self.perschar_mode.word());
+        }
         let (Some(me), Some(them)) = (f.me, f.them) else {
             self.let_go(m, "no state from them");
             return;
@@ -428,6 +789,7 @@ impl Companion {
             self.probe_now = false;
             self.probe(m);
         }
+        self.perschar_round(m, found, now);
         if self.mode != Mode::Drive {
             self.let_go(m, "take-over turned off");
             return;
@@ -479,20 +841,37 @@ impl Companion {
 
     fn status(&self) -> String {
         format!(
-            "mode {}; {}; {} found, {} take-overs, {} let-goes, {} orders, {} snaps",
+            "mode {}; {}; {}; {}",
             self.mode.word(),
             match (self.found, &self.taken) {
                 (Some(f), Some(t)) => format!("steering {} for {:.0} s", f.ped, t.since.elapsed().as_secs_f32()),
                 (Some(f), None) => format!("found {} ({:.0} s ago)", f.ped, f.since.elapsed().as_secs_f32()),
                 _ => "none found".into(),
             },
-            self.finds,
-            self.takes,
-            self.let_goes,
-            self.orders,
-            self.snaps
+            self.telemetry(),
+            if self.perschar_mode == Perschar::Off { "perschar off (setting)".into() } else { self.perschar.status() }
         )
     }
+
+    /// The counts, for the status and the session summary.
+    fn telemetry(&self) -> String {
+        telemetry_line(self.finds, self.takes, self.orders, self.snaps, &self.let_go_why, self.drift_max)
+    }
+}
+
+/// The companion's counts in one line: finds, take-overs, why it was let
+/// go (most common first), the furthest the ped strayed from the guest.
+fn telemetry_line(finds: u32, takes: u32, orders: u64, snaps: u64, why: &BTreeMap<&'static str, u32>, drift_max: f32) -> String {
+    let mut reasons: Vec<(&str, u32)> = why.iter().map(|(w, n)| (*w, *n)).collect();
+    reasons.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(b.0)));
+    let let_goes: u32 = reasons.iter().map(|r| r.1).sum();
+    let reasons = if reasons.is_empty() {
+        String::new()
+    } else {
+        format!(" ({})", reasons.iter().map(|(w, n)| format!("{w} x{n}")).collect::<Vec<_>>().join(", "))
+    };
+    let drift = if takes > 0 { format!(", drifted up to {drift_max:.1} m") } else { String::new() };
+    format!("{finds} found, {takes} take-overs, {let_goes} let-goes{reasons}, {orders} orders, {snaps} snaps{drift}")
 }
 
 fn call(m: &Mod, hash: u64, name: &'static str, args: &Args) -> Option<Result4> {
@@ -527,6 +906,7 @@ impl Feature for Companion {
                 dlog!(Info, "companion", "mode {}", self.mode.word());
             }
             ui.info("State", self.status());
+            ui.info("PERSCHAR lookup (Settings)", self.perschar_mode.word());
             if connected && ui.button("Probe the story ped (IDA-only natives, may crash)") {
                 self.probe_now = true;
             }
@@ -613,6 +993,50 @@ mod tests {
             assert_eq!(Mode::from_index(m.index()), m);
         }
         assert_eq!(Mode::default(), Mode::Watch);
+    }
+
+    #[test]
+    fn perschar_answers_are_judged() {
+        assert_eq!(sane_bool(0), Some(false));
+        assert_eq!(sane_bool(1), Some(true));
+        assert_eq!(sane_bool(0xdead_0000_0001), Some(true), "the high half is not looked at");
+        assert_eq!(sane_bool(2), None);
+        assert!(judge_bool("X", None).is_err());
+        assert!(judge_bool("X", Some(Result4([7, 0, 0, 0]))).is_err());
+        assert_eq!(judge_bool("X", Some(Result4([1, 0, 0, 0]))), Ok(true));
+        assert!(judge_handle("X", None).is_err());
+        assert_eq!(judge_handle("X", Some(Result4::default())), Ok(None));
+        assert_eq!(judge_handle("X", Some(Result4([3, 4, 0, 0]))), Ok(Some(Guid { low: 3, high: 4 })));
+        assert!(model_matches(world::LUCIA, world::LUCIA));
+        assert!(model_matches(world::LUCIA as u32 as u64, world::LUCIA));
+        assert!(!model_matches(0, world::LUCIA));
+        assert!(!model_matches(world::JASON, world::LUCIA));
+    }
+
+    #[test]
+    fn perschar_indexes_round_trip_through_the_file() {
+        let g = Guid { low: 0x1234, high: 0xabcd };
+        assert_eq!(parse_handle(&handle_text(g)), Some(g));
+        assert_eq!(parse_handle("0:0"), None);
+        assert_eq!(parse_handle("nope"), None);
+        for p in Perschar::ALL {
+            assert_eq!(Perschar::parse(p.word()), Some(p));
+        }
+        assert_eq!(Perschar::parse("USE"), Some(Perschar::Use));
+        assert_eq!(Perschar::parse("crash"), None);
+        assert_eq!(Perschar::default(), Perschar::Off);
+    }
+
+    #[test]
+    fn telemetry_counts_let_go_reasons() {
+        let mut why = BTreeMap::new();
+        assert_eq!(telemetry_line(0, 0, 0, 0, &why, 0.0), "0 found, 0 take-overs, 0 let-goes, 0 orders, 0 snaps");
+        why.insert("a cutscene or fade", 1);
+        why.insert("they are in a vehicle", 3);
+        assert_eq!(
+            telemetry_line(2, 4, 90, 5, &why, 7.25),
+            "2 found, 4 take-overs, 4 let-goes (they are in a vehicle x3, a cutscene or fade x1), 90 orders, 5 snaps, drifted up to 7.2 m"
+        );
     }
 
     #[test]
