@@ -209,6 +209,58 @@ impl Gift {
     }
 }
 
+/// How the host's game seems to have ended a mission ([`Msg::MissionEnd`]).
+/// The game has no native that says so: the host guesses from what came
+/// right after (see the mod's `mission_sync.rs`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Outcome {
+    Passed,
+    Failed,
+    Unknown,
+}
+
+impl Outcome {
+    pub fn word(self) -> &'static str {
+        match self {
+            Outcome::Passed => "passed",
+            Outcome::Failed => "failed",
+            Outcome::Unknown => "ended",
+        }
+    }
+}
+
+/// The longest mission name sent, in characters.
+pub const MAX_MISSION_NAME: usize = 48;
+/// The longest reason a mission ended, in characters.
+pub const MAX_MISSION_REASON: usize = 80;
+/// The most entity blips one [`Msg::MissionBlips`] carries (about 27 bytes
+/// each: 32 fit in a packet with room to spare).
+pub const MAX_MISSION_BLIPS: usize = 32;
+
+/// A mission entity of the host's that has a blip on the host's map
+/// ([`Msg::MissionBlips`]): the guest puts one on its copy.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MissionBlip {
+    /// The [`Ent::id`] of the entity.
+    #[serde(rename = "i")]
+    pub ent: u16,
+    /// The host's blip sprite (0 when the host's blip could not be read:
+    /// the guest picks its own).
+    #[serde(rename = "s", default)]
+    pub sprite: u32,
+}
+
+/// A mission name fit to send: printable, at most [`MAX_MISSION_NAME`] characters.
+pub fn clean_mission_name(raw: &str) -> String {
+    raw.trim().chars().filter(|c| !c.is_control()).take(MAX_MISSION_NAME).collect()
+}
+
+/// A mission's end reason fit to send.
+pub fn clean_mission_reason(raw: &str) -> String {
+    raw.trim().chars().filter(|c| !c.is_control()).take(MAX_MISSION_REASON).collect()
+}
+
 /// The car (or boat, or aircraft) a player is in.
 #[derive(Clone, Debug, PartialEq, Default, Serialize, Deserialize)]
 pub struct Vehicle {
@@ -699,6 +751,30 @@ pub enum Msg {
     SaveChunk { id: u32, at: u32, data: String },
     /// Guest to host: save `id` arrived whole and checked (`ok`), or not.
     SaveDone { id: u32, ok: bool },
+    /// Host to guest: the host's game started mission script `script`,
+    /// named `name` in the host's mission list ("" when it has no name),
+    /// at `wall` on the host's clock (Unix ms). Sent again when a guest
+    /// joins in the middle of one.
+    MissionStart {
+        id: u32,
+        script: u32,
+        #[serde(default)]
+        name: String,
+        wall: u64,
+    },
+    /// Host to guest: mission script `script` ended, as best the host can
+    /// tell (`outcome`), and why it thinks so.
+    MissionEnd {
+        id: u32,
+        script: u32,
+        outcome: Outcome,
+        #[serde(default)]
+        reason: String,
+    },
+    /// Host to guest about once a second while a mission runs: the mission
+    /// entities among the host's [`Msg::Ents`] that have a blip on the
+    /// host's map. The whole list each time: an entity left out has none.
+    MissionBlips { round: u32, blips: Vec<MissionBlip> },
     /// Either way: part `part` of `parts` of a log file `name` this player
     /// chose to send (`id` new for each sending), base64.
     LogPart { id: u32, part: u16, parts: u16, name: String, data: String },
@@ -930,6 +1006,10 @@ mod tests {
                 data: b64_encode(&[0xff; SAVE_CHUNK]),
             },
             Msg::SaveDone { id: 18, ok: true },
+            Msg::MissionStart { id: 19, script: u32::MAX, name: "\u{e9}".repeat(MAX_MISSION_NAME), wall: u64::MAX },
+            Msg::MissionEnd { id: 20, script: u32::MAX, outcome: Outcome::Failed, reason: "\u{e9}".repeat(MAX_MISSION_REASON) },
+            Msg::MissionEnd { id: 21, script: 1, outcome: Outcome::Passed, reason: String::new() },
+            Msg::MissionBlips { round: u32::MAX, blips: vec![MissionBlip { ent: u16::MAX, sprite: u32::MAX }; MAX_MISSION_BLIPS] },
             Msg::LogPart { id: 4, part: 341, parts: 342, name: "coop-20261217-142648.log".into(), data: b64_encode(&[b'x'; LOG_CHUNK]) },
             Msg::Punch,
             Msg::Bye,

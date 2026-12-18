@@ -107,6 +107,8 @@ pub struct Crowd {
     pub cops: Vec<usize>,
     /// Health and body left after the guest's hits, by id.
     pub hurt: HashMap<u16, i32>,
+    /// Ids sent as mission entities (`mission`).
+    pub mission: Vec<u16>,
     /// Totals, for the status line.
     pub sent: u64,
     pub packets: u64,
@@ -114,7 +116,7 @@ pub struct Crowd {
 
 impl Default for Crowd {
     fn default() -> Self {
-        Crowd { on: false, n: DEFAULT, car_model: None, ped_model: None, centre: None, t: 0.0, round: 0, dead: HashMap::new(), cops: Vec::new(), hurt: HashMap::new(), sent: 0, packets: 0 }
+        Crowd { on: false, n: DEFAULT, car_model: None, ped_model: None, centre: None, t: 0.0, round: 0, dead: HashMap::new(), cops: Vec::new(), hurt: HashMap::new(), mission: Vec::new(), sent: 0, packets: 0 }
     }
 }
 
@@ -132,6 +134,25 @@ impl Crowd {
         self.dead.clear();
         self.cops.clear();
         self.hurt.clear();
+        self.mission.clear();
+    }
+
+    /// Makes the first car, its driver and the first two walkers mission
+    /// entities. The ones a mission would put a blip on (the car and the
+    /// walkers, not the driver), as `mission` sends them.
+    pub fn mark_mission(&mut self) -> Vec<u16> {
+        let (cars, walkers) = split(self.n);
+        let mut blipped = Vec::new();
+        self.mission.clear();
+        if cars > 0 {
+            self.mission.extend([car_id(0), driver_id(0)]);
+            blipped.push(car_id(0));
+        }
+        for j in 0..walkers.min(2) {
+            self.mission.push(walker_id(j));
+            blipped.push(walker_id(j));
+        }
+        blipped
     }
 
     /// Moves the centre to the player when they are far from it. True when
@@ -162,7 +183,7 @@ impl Crowd {
                 let rot = [0.0, 0.0, heading_of(vx, vy)];
                 let cop = self.cops.contains(&i);
                 let id = car_id(i);
-                let mut flags = ent::ENGINE;
+                let mut flags = ent::ENGINE | self.mission_flag(car_id(i));
                 if cop {
                     flags |= ent::SIREN | ent::POLICE;
                 }
@@ -176,7 +197,7 @@ impl Crowd {
                     rot,
                     vel: [vx, vy, 0.0],
                     health: self.hurt.get(&did).copied().unwrap_or(PED_HEALTH),
-                    flags: if cop { ent::POLICE } else { 0 },
+                    flags: (if cop { ent::POLICE } else { 0 }) | self.mission_flag(did),
                     car: Some(id),
                     seat: -1,
                     weapon: 0,
@@ -187,14 +208,18 @@ impl Crowd {
             let id = walker_id(j);
             let ped = |pos: [f32; 3], heading: f32, vel: [f32; 3], health: i32, flags: u16| Ent { id, kind: ent::PED, model: ped_model, pos, rot: [0.0, 0.0, heading], vel, health, flags, ..Ent::default() };
             match self.dead.get(&id) {
-                Some(&(pos, heading)) => out.push(ped(pos, heading, [0.0; 3], 0, ent::DEAD)),
+                Some(&(pos, heading)) => out.push(ped(pos, heading, [0.0; 3], 0, ent::DEAD | self.mission_flag(id))),
                 None => {
                     let ([x, y], [vx, vy]) = orbit(j, walkers, WALK_SPEED, self.t, 0.4);
-                    out.push(ped([c[0] + x, c[1] + y, c[2]], heading_of(vx, vy), [vx, vy, 0.0], self.hurt.get(&id).copied().unwrap_or(PED_HEALTH), 0));
+                    out.push(ped([c[0] + x, c[1] + y, c[2]], heading_of(vx, vy), [vx, vy, 0.0], self.hurt.get(&id).copied().unwrap_or(PED_HEALTH), self.mission_flag(id)));
                 }
             }
         }
         out
+    }
+
+    fn mission_flag(&self, id: u16) -> u16 {
+        if self.mission.contains(&id) { ent::MISSION } else { 0 }
     }
 
     /// Kills the first walker alive: its id, or `None` when all are dead.
@@ -336,6 +361,20 @@ mod tests {
         assert!(!c.follow([150.0, 200.0, 10.0]));
         assert!(c.follow([100.0, 400.0, 10.0]));
         assert_eq!(c.centre, Some([100.0, 400.0, 10.0]));
+    }
+
+    #[test]
+    fn mission_entities_are_flagged_and_the_driver_has_no_blip() {
+        let mut c = crowd(4);
+        let blipped = c.mark_mission();
+        assert_eq!(blipped, vec![car_id(0), walker_id(0), walker_id(1)]);
+        let ents = c.ents(Some(CAR), PED);
+        let flagged: Vec<u16> = ents.iter().filter(|e| e.has(ent::MISSION)).map(|e| e.id).collect();
+        assert_eq!(flagged, vec![car_id(0), driver_id(0), walker_id(0), walker_id(1)]);
+        c.stop();
+        assert!(c.mission.is_empty());
+        let mut one = crowd(1);
+        assert_eq!(one.mark_mission(), vec![walker_id(0)], "no cars: walkers only");
     }
 
     #[test]

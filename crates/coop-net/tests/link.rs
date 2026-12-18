@@ -614,3 +614,33 @@ fn the_host_script_list_arrives_whole_across_parts() {
         .host_scripts()
         .is_some_and(|(r, h)| r == 4 && h.is_empty())));
 }
+
+#[test]
+fn mission_starts_ends_and_blips_go_from_the_host_to_the_guest() {
+    use coop_net::{MissionBlip, Outcome};
+    let (host, guest) = connected();
+    assert!(!guest.send_mission_start(1, "x", 0), "only a host starts missions");
+    assert!(!guest.send_mission_blips(1, &[]));
+    assert!(host.send_mission_start(0x1234_5678, "The Bank", 1_765_000_000_000));
+    assert!(host.send_mission_end(0x1234_5678, Outcome::Failed, "the host was wasted"));
+    let blips = [MissionBlip { ent: 3, sprite: 1 }, MissionBlip { ent: 0, sprite: 1 }, MissionBlip { ent: 9, sprite: 0 }];
+    assert!(host.send_mission_blips(2, &blips));
+    let mut at_guest = Vec::new();
+    assert!(until(|| {
+        at_guest.extend(guest.events());
+        at_guest.len() >= 2 && guest.host_mission_blips().is_some()
+    }));
+    std::thread::sleep(Duration::from_millis(200));
+    at_guest.extend(guest.events());
+    assert_eq!(
+        at_guest,
+        vec![
+            Event::MissionStarted { script: 0x1234_5678, name: "The Bank".into(), wall: 1_765_000_000_000 },
+            Event::MissionEnded { script: 0x1234_5678, outcome: Outcome::Failed, reason: "the host was wasted".into() },
+        ]
+    );
+    assert_eq!(guest.host_mission_blips(), Some((2, vec![blips[0], blips[2]])), "entity 0 is left out");
+    assert!(host.send_mission_blips(3, &[]));
+    assert!(until(|| guest.host_mission_blips() == Some((3, vec![]))));
+    assert!(host.events().is_empty(), "the host hears nothing back");
+}

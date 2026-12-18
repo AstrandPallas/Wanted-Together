@@ -23,6 +23,7 @@ mod follow;
 mod hud;
 mod partner;
 mod logshare;
+mod mission_sync;
 mod missions;
 mod phone;
 mod savesync;
@@ -1597,6 +1598,8 @@ fn frame(m: &Mod, c: &mut Coop) {
             | Event::SaveOffered(_)
             | Event::SaveWanted { .. }
             | Event::SaveDone { .. }
+            | Event::MissionStarted { .. }
+            | Event::MissionEnded { .. }
             | Event::LogReceived { .. }) => {
                 match &e {
                     Event::LogReceived { name, bytes, missing } => dlog!(Debug, "net", "for the features: a log {name} ({} bytes, {missing} parts missing)", bytes.len()),
@@ -1694,6 +1697,7 @@ fn frame(m: &Mod, c: &mut Coop) {
             save: c.features.savesync.stamp(m),
             crowd: c.features.crowd.sharing(),
         };
+        c.features.mission_sync.saw_save(extras.save);
         c.world.host_tick_with(m, session, rules, extras);
     } else if c.settings.world_sync {
         c.world.guest_tick(m, partner.and_then(|p| p.world.as_ref()), local_scene);
@@ -1724,6 +1728,9 @@ fn frame(m: &Mod, c: &mut Coop) {
     };
     let mut prompt = c.team.step(m, session, &ctx);
     let companion = c.features.companion.taken_ped();
+    // The crowd's mission entities, for their blips (mission_sync.rs).
+    let mission_ents = c.features.crowd.mission_ents(view.hosting);
+    c.features.mission_sync.feed(view.hosting, mission_ents);
     if let Some(p) = partner {
         let f = feature::Frame {
             me,
