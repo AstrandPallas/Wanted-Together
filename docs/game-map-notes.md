@@ -28,7 +28,8 @@ Don't repeat these without a new idea.
 | Traffic off at the source | `DISABLE_AMBIENT_ROAD_POPULATION(true, true)` once (`probe auto`) | 11 new vehicles in 20 s against 14 with it on: no clear effect. Other arguments or calling it every frame are untried. |
 | Parked-car generators off | `SET_ALL_VEHICLE_GENERATORS_ACTIVE_IN_AREA`, 200 m square round the player, off | 18 new vehicles against 14. Not final: a player standing still is a poor test of generators. |
 | Random trains off per frame | `SET_DISABLE_RANDOM_TRAINS_THIS_FRAME` | A stub: does nothing. Taken out of the mod. |
-| Reading the game's files | `script.rpf` and the other `.rpf` files | "RPF9" format, contents encrypted or compressed. Needs an outside tool (see below). |
+| Reading the game's files | `script.rpf` and the other `.rpf` files | "RPF9" format, encrypted. Solved with vicerpf: see [Reading the game's files](#reading-the-games-files). |
+| Two candidates in the scripts | `0ff237cd…` and `00d76c63…` in `shared`'s vehicle set-up function (2026-12-18) | Called beside `SET_ENTITY_AS_MISSION_ENTITY`, `FREEZE_ENTITY_POSITION` and `SET_DISABLE_VEHICLE_PETROL_TANK_DAMAGE`/`_FIRES` on a car being made safe: damage-protection flags, not paint. |
 
 The 15 paint candidates, in handler order: `62dc67671eb57c32`, `bc58a442e1f84703`, `00d76c63bc94b752`,
 `0ff237cd046bcd0f`, `1ae2db228675d0a9`, `644fad83099bca80`, `04eae2a0d72c38bf`, `50a8695ba4dd157d`,
@@ -46,13 +47,13 @@ answer: the car mod shop sets paint and the clothes store sets outfits. Two ways
    for those 10 s; then `trace <NAME or hash>` on the natives that showed up logs each call with its
    arguments to `ViceTrace.log`. The same in a clothes store. Otherwise a newer ViceHook
    (https://github.com/0x000NULL/vicehook/releases) has it.
-2. **SparkIV** (https://github.com/reditec/SparkIV, GPL, an early test version) opens RPF9 archives
-   and decompiles the `.zscript` scripts in them, with a "Natives" view of what each script calls. It
-   has a command line (`SparkIV export "<...>.rpf" -o out --as decompiled`). It needs the game's exe in
-   the folder it opens.
+2. **The scripts' listings** (done, see [Reading the game's files](#reading-the-games-files)): every
+   native call of all 746 scripts is listed. What's missing is knowing *which* script is the mod shop or
+   the clothes store: only 64 of 745 scripts have a name. A name found later (from a newer name list, or
+   a guess: `tools/rpf/name_scripts.py` hashes every candidate) points straight at the right listing.
 
-Other RPF9 tools, for extracting only: vicerpf (https://github.com/0x000NULL/vicerpf), OpenSix,
-SixNG, 6to5m. Download them only from their own GitHub releases: some look-alike repos are malware.
+Other RPF9 tools: SparkIV (https://github.com/reditec/SparkIV, decompiles scripts), OpenSix, SixNG,
+6to5m. Download them only from their own GitHub releases: some look-alike repos are malware.
 
 Once a paint or outfit native is known, try it with `mod coop probe native <hash> car i:N ...` before
 building it in. Then the host would send the colour or outfit with each car or ped, which means a
@@ -110,3 +111,77 @@ across the whole game. Names starting with `_` are made up and may be out of ord
 `mod coop probe auto|stop|traffic|generators|clothes|native` (see the README's Experimental probes, and
 `mods/gta6coop/src/probe.rs`). `probe native` calls any native of this build with arguments built from
 the player, their car, the nearest ped or typed numbers: the quickest way to try a new candidate.
+
+## Reading the game's files
+
+Done 2026-12-18. Everything lives outside the repo, in `E:\Gta6lol\tools\`.
+
+### The tool
+
+**vicerpf** (https://github.com/0x000NULL/vicerpf, MIT, Rust), cloned and built from source in
+`E:\Gta6lol\tools\vicerpf` (`cargo build --release -p vicerpf`). It reads the AES keys from
+`game_scarlett_master.exe`, so it finds them itself when run from `MYgameproject`. Its `update`,
+`mod` and `names build` without `--offline` go online. The rest doesn't.
+
+```
+set VICERPF_NAMES=E:\Gta6lol\tools\names.txt
+set VICERPF_NATIVES=E:\Gta6lol\tools\natives.json
+cd E:\Gta6lol\MYgameproject
+vicerpf ls -r common.rpf
+vicerpf extract -r common.rpf -o <dir>
+vicerpf convert -r pack\story000\story000_script.rpf -o <dir>    (script listings, .asm)
+```
+
+- `names.txt`: the repo's published list plus `names build --offline .` over our copy (about 30 min).
+  Names 80% of the 1.25 million entries.
+- `natives.json`: made by `tools/rpf/make_natives_json.py` from our native catalogue, so script
+  listings show `NAME(args)` for named natives and `N_<hash>(args)` for the rest.
+- Working output is in `E:\Gta6lol\tools\rpfwork\`: `scripts\` (745 listings, about 1 GB),
+  `common\` (all of common.rpf), `native_use.txt` (every native the scripts call, with counts),
+  `script_names.tsv` (script hash, entry name, recovered name).
+
+### The scripts
+
+- 745 programs in `pack\story000\story000_script.rpf`, 1 in `script.rpf`. They hold no readable
+  strings. A program's hash (first line of its listing) is the **joaat of its name**.
+- Named so far (64): the `compound*` and `front*` businesses, `shared` (the common library),
+  `defaultgamemode`, `gamemodes`, `regions`, `story000`, `discoverables`, `realestate`, `gym`, `pool`,
+  `shootingrange`, `photomode`, `minigolf`, `billionairepenthouse`, `vanloadrobbery`, `introboatchase`
+  and some others. The mod shop, the clothes store and the mission scripts are still unnamed.
+  `tools/rpf/name_scripts.py` tries every string from the exe and the data files. Feed it a new word
+  list to name more.
+- `native_use.txt` ranks natives by use. The most-called unnamed natives (`N_35ac71f2b30d834b(i)`
+  123k calls, `N_eb4fcc8e8a932c82(i)` 36k, `N_3a50de2ea1caa9dd(i)` 23k) are likely engine basics
+  (e.g. `WAIT`- or hash-style helpers). Worth naming, because many scripts lean on them.
+
+### Data files worth knowing (common.rpf, plain XML)
+
+- **`data/respawn.meta`: paired respawns.** Besides the solo respawn scenes (`RSP_LEAN_CAR`,
+  `RSP_INCAR`, `RSP_SIT_BENCH`, …) the game has **two-person respawn scenes**: `RSP_PAIRED_CAR`,
+  `RSP_PAIRED_CAR_LEAN`, `RSP_PAIRED_BENCH`, `RSP_PAIRED_LEAN_WALL`, `RSP_PAIRED_GROUND_LIE_DOWN`, plus
+  anim scenes `scripted@respawns@player@paired@{stand,stand_hug,stand_lean_shoulder,ground}@…`.
+  Conditions used: `BAD_RESPAWN_WEATHER`, `IS_NIGHT`, `RAGE_RESPAWN`. A co-op respawn could play these
+  with the partner beside the player.
+
+  **How far we got (2026-12-18).** The engine doesn't choose these: the exe never mentions the
+  `RSP_*` keys. Scripts do, by their joaat as constants: `RSP_PAIRED_CAR`, `_CAR_LEAN`,
+  `_GROUND_LIE_DOWN` and `_BENCH` appear in `shared` (offset 0x4e7062, a function the others call as
+  `08d17348:f_4e7051`) and in the unnamed 4.5 MB script `d2601e252151e04b` (program hash `0e8e47d1`,
+  the function at 0x1293e2). `RSP_LEAN_WALL` (paired) is never used. The open-world respawn doesn't go
+  through `NETWORK_RESURRECT_LOCAL_PLAYER`: its 3 script calls are in-place revives in `shared`.
+  **To play a scene ourselves** we need the anim-scene natives (create from a scene name, put a ped in a
+  role, load, start, finished?). All are unnamed in this build: only `TASK_ENTER_ANIM_SCENE (v q)` and
+  `IS_ENTITY_PLAYING_ANIM_SCENE (v i v)` have names, and the scene comes in as a handle made elsewhere.
+  Scenes are named by hash, not text. Quickest next step: **ViceHook's tracer during a real paired
+  respawn** (die in the story with the other protagonist close by, `trace count 10`). The natives
+  that show up are the create/load/start set. Then `probe native` can try them, once it can take a hash
+  of a text (`h:` is raw hex, so pass the joaat of the scene name).
+- **`data/missions.meta`**: all 145 mission IDs with their replay text labels (`INT_PROLO`,
+  `INT_CHASE`, `FT_KMODSHP`, `BAN_FINAL`, …, in story order by `UniqueMissionIndex`). Usable as the
+  shared vocabulary of the mission channel.
+- **`data/levels/americas/weather.xml`**: the weather types (`HIGHPRESSURE`, `SUNNY`, `MISTY`, `FOG`,
+  `CLOUDS`, `OVERCAST`, `OVERCASTDARK`, `DRIZZLE`, `RAIN`, `THUNDER`, `THUNDERSTORM`, `HURRICANE`,
+  `SHOWER`, `HAIL`, `SANDSTORM`) and the cloudscapes, with their timecycle files.
+- Also there: `relationships.meta` (ped groups), `interiors.meta`, `area.meta`,
+  `locationnamelookups.meta`, `pedcomponentsets.meta` and `vehiclecomponentsets.meta` (LOD distances
+  only, nothing about looks), `ai/vehiclepoints/*.meta`.
