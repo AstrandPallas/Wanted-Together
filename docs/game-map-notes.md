@@ -93,7 +93,9 @@ across the whole game. Names starting with `_` are made up and may be out of ord
   not isolated, not interior, not water, …). It searches the navmesh 25 m round the point, and a height
   at or below -200 is first replaced by the ground's. **First selftest on VODKA: no spot found**
   (on the ground, no flags, on foot in a street). Since then `selftest` tries ground/free × flags 0/16
-  and prints each answer; bring tries them in that order. The fallback is
+  and prints each answer. Three runs on 2026-12-19: "ground" found nothing in two, "free" always
+  answered but 5-15 m off (a navmesh point, not the nearest standable spot). So bring asks every way
+  and keeps the nearest; it still takes it only within 6 m. The fallback is
   `GET_GROUND_Z_AND_NORMAL_FOR_3D_COORD (v q q)` (point, out height, out normal; the scripts call it 371
   times): the planned spot is put on the ground when the ground is within 3 m.
 

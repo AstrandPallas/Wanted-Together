@@ -368,14 +368,20 @@ pub fn safe_spot_with(m: &Mod, near: Vector3, on_ground: bool, flags: i32) -> Op
     (found && out.x.is_finite() && out.y.is_finite() && out.z.is_finite() && (out.x, out.y, out.z) != (0.0, 0.0, 0.0)).then_some(out)
 }
 
-/// The variants bring tries, in order: on the ground then not, no flags.
-/// (In the first selftest on VODKA the first answered none; `selftest`
-/// reports each.)
+/// The ways bring asks: on the ground or not, flags 0 or 16. On VODKA
+/// (selftest, 2026-12-19) "on the ground" often found nothing and "free"
+/// answered 5-15 m off, so every way is asked and the nearest kept.
 pub const SAFE_SPOT_TRIES: &[(bool, i32)] = &[(true, 0), (false, 0), (true, 16), (false, 16)];
 
-/// The first of [`SAFE_SPOT_TRIES`] that finds a spot.
+/// The nearest to `near` of the spots every way of [`SAFE_SPOT_TRIES`] found.
 pub fn safe_spot(m: &Mod, near: Vector3) -> Option<Vector3> {
-    SAFE_SPOT_TRIES.iter().find_map(|&(g, f)| safe_spot_with(m, near, g, f))
+    nearest(near, SAFE_SPOT_TRIES.iter().filter_map(|&(g, f)| safe_spot_with(m, near, g, f)))
+}
+
+/// The one of `spots` nearest to `to` (straight-line distance).
+fn nearest(to: Vector3, spots: impl Iterator<Item = Vector3>) -> Option<Vector3> {
+    let d = |s: &Vector3| (s.x - to.x).powi(2) + (s.y - to.y).powi(2) + (s.z - to.z).powi(2);
+    spots.min_by(|a, b| d(a).total_cmp(&d(b)))
 }
 
 /// The ground's height under `at`, searched from [`GROUND_FROM_M`] above it
@@ -954,6 +960,15 @@ mod tests {
         assert_eq!(args.slots()[0] & 0xffff_ffff, 0xffff_ffff);
         assert_eq!((args.slots()[0] >> 32) as u32, 1.0f32.to_bits());
         assert_eq!(args.slots()[1], 0);
+    }
+
+    #[test]
+    fn the_nearest_safe_spot_wins_whatever_the_order() {
+        let at = Vector3::new(0.0, 0.0, 0.0);
+        let spots = [Vector3::new(6.3, 0.0, 0.0), Vector3::new(0.0, 5.2, 0.0), Vector3::new(9.8, 0.0, 0.0)];
+        let got = nearest(at, spots.into_iter()).unwrap();
+        assert_eq!((got.x, got.y), (0.0, 5.2));
+        assert!(nearest(at, std::iter::empty()).is_none());
     }
 
     #[test]
