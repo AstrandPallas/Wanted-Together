@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="docs/icon.png" width="160" alt="gta6coop icon: two players and a controller">
+  <img src="docs/icon.png" width="200" alt="gta6coop icon: two players and a controller">
 </p>
 
 <h1 align="center">gta6coop</h1>
