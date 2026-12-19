@@ -168,10 +168,12 @@ pub(crate) fn run(m: &Mod, action: Action) -> Result<String, String> {
             let port = s.port();
             dlog!(Info, "net", "hosting on UDP port {port} as {} ({:?}), session code {}", c.settings.name, c.role, if c.settings.code.is_empty() { "none" } else { "set" });
             start_session(c, s);
+            let suffix = if port == DEFAULT_PORT { String::new() } else { format!(":{port}") };
+            // Not logged: addresses stay out of logs (they get shared).
+            let lan = coop_net::lan_address().map_or_else(String::new, |ip| format!(" On your network they join {ip}{suffix}."));
             Ok(format!(
-                "hosting on UDP port {port}{}. Your partner joins with `mod coop join <your address>{}`. Over the internet, forward UDP {port} on your router.",
+                "hosting on UDP port {port}{}.{lan} Over the internet they join your public IP{suffix}, and you forward UDP {port} on your router (or both use No port forwarding).",
                 if c.settings.code.is_empty() { String::new() } else { format!(" (code {})", c.settings.code) },
-                if port == DEFAULT_PORT { String::new() } else { format!(":{port}") },
             ))
         }
         Action::Join { address, code } => {

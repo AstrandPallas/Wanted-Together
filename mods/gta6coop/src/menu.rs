@@ -110,8 +110,16 @@ pub(crate) fn done_is_private(f: Field) -> bool {
     matches!(f, Field::Code | Field::Address | Field::PunchFriend | Field::PunchHost)
 }
 
+/// This PC's address on its network, looked up once a game run.
+static LAN: std::sync::OnceLock<Option<std::net::IpAddr>> = std::sync::OnceLock::new();
+
 pub(crate) fn build_menu(ui: &mut larp_mod_api::menu::Ui, c: &mut Coop, actions: &mut Vec<Action>, begin: &mut Option<Field>) {
     ui.info("Session", status_short(c));
+    if let Some(v) = c.session.as_ref().map(|s| s.view()).filter(|v| v.hosting && v.status == Status::Waiting)
+        && let Some(ip) = *LAN.get_or_init(coop_net::lan_address)
+    {
+        ui.info("Same network: join", if v.port == DEFAULT_PORT { ip.to_string() } else { format!("{ip}:{}", v.port) });
+    }
     ui.info("You", format!("{} as {}", c.settings.name, c.role.map_or("?", Role::name)));
     if let Some(p) = c.session.as_ref().and_then(|s| s.view().partner) {
         ui.info("Partner", format!("{} as {}", p.name, p.role.map_or("?", Role::name)));
@@ -148,7 +156,9 @@ pub(crate) fn build_menu(ui: &mut larp_mod_api::menu::Ui, c: &mut Coop, actions:
     }
     let connected = c.session.as_ref().is_some_and(|s| s.view().partner.is_some());
     for f in c.features.all() {
-        f.menu(ui, connected);
+        if !f.experimental() {
+            f.menu(ui, connected);
+        }
     }
     ui.separator();
     let mut index = match c.settings.role {
@@ -195,6 +205,15 @@ pub(crate) fn build_menu(ui: &mut larp_mod_api::menu::Ui, c: &mut Coop, actions:
         let at = c.team.threshold(s.max_health);
         ui.info("Your health", format!("{} of {} (down at {at})", s.health, s.max_health));
     }
+    let features = &mut c.features;
+    ui.submenu("Experimental (may stutter or crash)", |ui| {
+        ui.info("Note", "off by default; both players should match");
+        for f in features.all() {
+            if f.experimental() {
+                f.menu(ui, connected);
+            }
+        }
+    });
     let settings = &c.settings;
     ui.submenu("Settings", |ui| {
         let mut port = i32::from(settings.port);
@@ -266,41 +285,42 @@ pub(crate) fn build_menu(ui: &mut larp_mod_api::menu::Ui, c: &mut Coop, actions:
     if ui.button("Reset my player (unfreeze, heal)") {
         actions.push(Action::ResetMe);
     }
-    if ui.button("Run the native self-test") {
-        actions.push(Action::SelfTest);
-    }
-    ui.submenu("Field test (with your partner)", |ui| {
-        ui.info("What", "2 min, automatic: teleports, spawns cars");
-        if c.field.running() {
-            if ui.button("Stop the field test") {
-                actions.push(Action::FieldTestStop);
-            }
-        } else if ui.button("Run the field test (host)") {
-            actions.push(Action::FieldTest);
-        }
-        let saved = |m: u64| if m == 0 { "none: the nearest car".to_owned() } else { format!("{m:016x}") };
-        ui.info("Test car", saved(c.settings.test_car));
-        ui.info("Police car", if c.settings.test_police == 0 { "none: step skipped".to_owned() } else { format!("{:016x}", c.settings.test_police) });
-        if ui.button("Save the car I'm in as the test car") {
-            actions.push(Action::FieldTestLearn { police: false });
-        }
-        if ui.button("Save the car I'm in as the police car") {
-            actions.push(Action::FieldTestLearn { police: true });
-        }
-    });
-    ui.separator();
     if ui.button_with("Mark a bug moment", key_name(c.settings.mark_key)) {
         actions.push(Action::Mark(String::new()));
     }
-    if ui.button("Write a state dump to the log") {
-        actions.push(Action::Dump);
-    }
-    let mut level = c.settings.log_level as usize;
-    if ui.choice("Log detail", &mut level, &["Errors", "Warnings", "Info", "Debug", "Trace"]) {
-        actions.push(Action::LogLevel(Level::ALL[level.min(4)]));
-    }
-    let counts = debug::counts();
-    ui.info("Log", format!("{} errors, {} warnings", counts[0], counts[1]));
+    ui.submenu("Testing and logs", |ui| {
+        if ui.button("Run the native self-test") {
+            actions.push(Action::SelfTest);
+        }
+        ui.submenu("Field test (with your partner)", |ui| {
+            ui.info("What", "2 min, automatic: teleports, spawns cars");
+            if c.field.running() {
+                if ui.button("Stop the field test") {
+                    actions.push(Action::FieldTestStop);
+                }
+            } else if ui.button("Run the field test (host)") {
+                actions.push(Action::FieldTest);
+            }
+            let saved = |m: u64| if m == 0 { "none: the nearest car".to_owned() } else { format!("{m:016x}") };
+            ui.info("Test car", saved(c.settings.test_car));
+            ui.info("Police car", if c.settings.test_police == 0 { "none: step skipped".to_owned() } else { format!("{:016x}", c.settings.test_police) });
+            if ui.button("Save the car I'm in as the test car") {
+                actions.push(Action::FieldTestLearn { police: false });
+            }
+            if ui.button("Save the car I'm in as the police car") {
+                actions.push(Action::FieldTestLearn { police: true });
+            }
+        });
+        if ui.button("Write a state dump to the log") {
+            actions.push(Action::Dump);
+        }
+        let mut level = c.settings.log_level as usize;
+        if ui.choice("Log detail", &mut level, &["Errors", "Warnings", "Info", "Debug", "Trace"]) {
+            actions.push(Action::LogLevel(Level::ALL[level.min(4)]));
+        }
+        let counts = debug::counts();
+        ui.info("Log", format!("{} errors, {} warnings", counts[0], counts[1]));
+    });
 }
 
 pub(crate) fn status_short(c: &Coop) -> String {

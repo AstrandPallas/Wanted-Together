@@ -127,6 +127,8 @@ pub const NATIVES: &[(&str, u64)] = &[
     ("GET_VEHICLE_MAX_NUMBER_OF_PASSENGERS", n::GET_VEHICLE_MAX_NUMBER_OF_PASSENGERS),
     ("TASK_ENTER_VEHICLE", n::TASK_ENTER_VEHICLE),
     ("TASK_LEAVE_VEHICLE", n::TASK_LEAVE_VEHICLE),
+    ("TASK_VEHICLE_DRIVE_WANDER", n::TASK_VEHICLE_DRIVE_WANDER),
+    ("SET_DRIVE_TASK_CRUISE_SPEED", n::SET_DRIVE_TASK_CRUISE_SPEED),
     ("SET_VEHICLE_EXCLUSIVE_DRIVER", n::SET_VEHICLE_EXCLUSIVE_DRIVER),
     // The police, the map, money, the screen.
     ("GET_PLAYER_WANTED_LEVEL", n::GET_PLAYER_WANTED_LEVEL),
@@ -250,6 +252,14 @@ pub fn request_ped(m: &Mod, model: u64, at: Vector3, heading_degrees: f32) -> Sp
         crate::debug::native("spawnPed", made.is_some());
         return made.map_or(Spawned::Refused, Spawned::Made);
     }
+    if nat!(m, CREATE_PED, &ped_args(model, at, heading_degrees)).is_some() { Spawned::Queued } else { Spawned::Refused }
+}
+
+/// Queues the game's own `CREATE_PED` even under ViceHook (where
+/// [`request_ped`] uses `spawnPed`, whose peds have no clothes, so nothing
+/// is drawn): find the ped afterwards with [`closest_ped_of`]. First tried
+/// under ViceHook 2026-12-19.
+pub fn create_ped(m: &Mod, model: u64, at: Vector3, heading_degrees: f32) -> Spawned {
     if nat!(m, CREATE_PED, &ped_args(model, at, heading_degrees)).is_some() { Spawned::Queued } else { Spawned::Refused }
 }
 
@@ -472,6 +482,22 @@ pub fn seat_of(m: &Mod, ped: Guid, vehicle: Guid) -> Option<i8> {
 
 /// Puts `ped` straight into `seat` (`SET_PED_INTO_VEHICLE`), if both are
 /// alive and the ped is not falling.
+/// Driving styles: swerve around cars, steer around objects, may go the
+/// wrong way and take shortcuts; no stopping for cars, people or lights.
+const DRIVE_ON: i32 = 0xc0024;
+
+/// `TASK_VEHICLE_DRIVE_WANDER`: `ped` drives `vehicle` on at `speed` m/s
+/// without stopping, so the game's own driver doesn't brake against a car
+/// the mod moves.
+pub fn drive_on(m: &Mod, ped: Guid, vehicle: Guid, speed: f32) {
+    nat!(m, TASK_VEHICLE_DRIVE_WANDER, &Args::new().guid(ped).guid(vehicle).float(speed).int(DRIVE_ON).int(0));
+}
+
+/// `SET_DRIVE_TASK_CRUISE_SPEED` for a ped given [`drive_on`].
+pub fn cruise_speed(m: &Mod, ped: Guid, speed: f32) {
+    nat!(m, SET_DRIVE_TASK_CRUISE_SPEED, &Args::new().guid(ped).float(speed));
+}
+
 pub fn put_in(m: &Mod, ped: Guid, vehicle: Guid, seat: i32) {
     let dead = |e: Guid| nat!(m, IS_ENTITY_DEAD, &Args::new().guid(e)).is_none_or(|r| r.bool());
     let ragdoll = nat!(m, IS_PED_RAGDOLL, &Args::new().guid(ped)).is_some_and(|r| r.bool());
@@ -628,12 +654,23 @@ pub fn equip(m: &Mod, ped: Guid, weapon: u32, give: bool) -> bool {
     if has {
         nat!(m, SET_CURRENT_PED_WEAPON, &Args::new().guid(ped).int(weapon as i32).int(1).int(0).int(0).int(0).int(0));
     } else if give && weapon != 0 && weapon != UNARMED {
-        // A 48-byte descriptor in six slots, the weapon in slot 2; no ammo
-        // (the stand-in's shots are only for show).
-        let args = Args::new().guid(ped).u64(0).u64(0).u64(weapon.into()).u64(0).u64(0).u64(0).u64(0).int(0);
-        nat!(m, _GIVE_WEAPON_TO_PED_BY_DESCRIPTOR, &args);
+        // No ammo: the stand-in's shots are only for show.
+        give_weapon(m, ped, weapon, 0);
     }
     has
+}
+
+/// `_GIVE_WEAPON_TO_PED_BY_DESCRIPTOR` with `ammo` rounds (0: none asked).
+/// The 48-byte descriptor in six slots: the weapon in slot 2, and in slot 3
+/// the ammo mode (1: a count) with the count in its upper half. The slot
+/// after it is 64 bits the handler uses as a pointer: given 0 there, the game
+/// crashed reading address 0 (VODKA, 2026-12-19, the first time the bot drew
+/// a pistol), so it gets a zeroed buffer of its own.
+pub fn give_weapon(m: &Mod, ped: Guid, weapon: u32, ammo: i32) {
+    let ammo_slot = if ammo > 0 { 1 | (u64::from(ammo.unsigned_abs()) << 32) } else { 0 };
+    let mut out = [0u64; 16];
+    let args = Args::new().guid(ped).u64(0).u64(0).u64(weapon.into()).u64(ammo_slot).u64(0).u64(0).ptr(out.as_mut_ptr()).int(0);
+    nat!(m, _GIVE_WEAPON_TO_PED_BY_DESCRIPTOR, &args);
 }
 
 /// How far along the camera's view the aim point is taken to be (m).
@@ -671,9 +708,38 @@ pub fn press_attack(m: &Mod) -> bool {
 /// task does not end (and drop the weapon) on arriving (m).
 pub const STAND: f32 = 5.0;
 
+/// In place of aiming: walks `ped` to `to`, or turns it where it stands (a
+/// standing ped's go-to is out of reach above it, see [`STAND`]), facing `aim`.
+pub fn go_facing(m: &Mod, ped: Guid, to: Vector3, aim: Vector3, speed: f32) -> Option<()> {
+    let here = coords(m, ped)?;
+    let face = heading_towards(here, aim);
+    if to.z > here.z + 1.0 {
+        set_heading(m, ped, face);
+        return Some(());
+    }
+    go_to(m, ped, to, speed, Some(face))
+}
+
+/// The heading from `from` that faces `to`, in degrees as the game has them
+/// (0 north, 90 west).
+pub fn heading_towards(from: Vector3, to: Vector3) -> f32 {
+    (-(to.x - from.x)).atan2(to.y - from.y).to_degrees().rem_euclid(360.0)
+}
+
 /// `TASK_GO_TO_COORD_WHILE_AIMING_AT_COORD`: to `to`, weapon raised at
 /// `aim`, not firing (1 and flag 16 raise it, found by trying).
+///
+/// Only with a gun in hand: the task on a bare-handed ped reads a weapon
+/// that isn't there and crashes the game (VODKA, 2026-12-19: the bot aimed
+/// in the same frame its pistol was sent, before the stand-in held it).
+/// Until then the ped walks to `to` (or, standing, turns) facing `aim`.
+/// The weapon read here can name a gun handed over this very frame and not
+/// yet held, so a caller that knows better (the stand-in) checks first.
 pub fn go_aiming(m: &Mod, ped: Guid, to: Vector3, aim: Vector3, speed: f32, near: f32) -> Option<()> {
+    let held = weapon(m, ped);
+    if held == 0 || held == UNARMED {
+        return go_facing(m, ped, to, aim, speed);
+    }
     let args = Args::new().guid(ped).vector(to).vector(aim).float(speed).float(near).int(1).int(16).int(0).u64(0).u64(0);
     nat!(m, TASK_GO_TO_COORD_WHILE_AIMING_AT_COORD, &args).map(|_| ())
 }
@@ -942,6 +1008,15 @@ pub fn flat_distance(a: Vector3, b: Vector3) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn headings_face_their_point() {
+        let o = Vector3::new(0.0, 0.0, 0.0);
+        for (x, y, h) in [(0.0, 1.0, 0.0), (-1.0, 0.0, 90.0), (0.0, -1.0, 180.0), (1.0, 0.0, 270.0)] {
+            let got = heading_towards(o, Vector3::new(x, y, 0.0));
+            assert!((got - h).abs() < 1e-3, "({x}, {y}): {got}, not {h}");
+        }
+    }
 
     #[test]
     fn create_ped_takes_fourteen_slots_ending_in_the_id_box() {

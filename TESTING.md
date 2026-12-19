@@ -1,79 +1,58 @@
-# The next two-player test session
+# The core co-op test (15 minutes, two players)
 
-A checklist for one session of about 30 to 45 minutes with a real partner. Most of the mod has only been tried against `coop-bot`, so this is what tells us what works in the game. Go through it in order; each part says what to look for, and the log records the rest.
+This checks the MVP: the part of the mod that's on by default. The switches under Co-op menu > **Experimental** stay off for this test (the street copies, explosions, objects, the story companion, the host's save, and notices when a script starts in one game). Those have their own checklist in [docs/testing-experimental.md](docs/testing-experimental.md). The guest still gets one notice when the host starts or ends a story mission.
+
+Press **Home** (VODKA) or **F8** (Larp), or the menu's **Mark a bug moment**, the moment something looks wrong, and say what you saw. It marks both logs.
+
+## Unattended first (nobody at the keyboard)
+
+```powershell
+tools\test.ps1 -Auto -CloseGame
+```
+
+This builds, tests and installs the mod, then starts the game and `coop-bot` without the launcher. The mod sees a one-shot `autotest.txt` in its data folder, waits until you're standing in the world, and hosts. The bot joins and runs its tour of every co-op feature (about 5 minutes). The mod judges each step: is the stand-in there and following, do the bot's jumps, aim, shots, health, stars, signals, gifts and asks come through, does the car copy glide, does the stand-in survive the bot's silence. Then the script closes the game, checks the game's log for crashes and frame gaps, and merges it with the bot's log (`bot-logs\auto-merged.log`). One PASS/FAIL table at the end; exit code 0 or 1, so it can run on a schedule.
+
+It can't check what only a person sees (does it look right?), and it skips riding along, which needs a driver. It never replaces the two-player test below. `-CloseGame` closes a game you left running, with any unsaved progress. While the game loads, the script brings its window to the front every few seconds and presses Enter, to get past the ACCOUNT PICKER / PLAYER screen. It stops once the mod says you're in the world, so don't type elsewhere until then (`-NoEnter` turns this off).
 
 ## Before you start (both players)
 
-1. Install the same build on both PCs: `tools\test.ps1 -Install` (or the release zip). The menu shows the version; both must match.
-2. **Save your story in a slot you don't mind losing.** Some steps below call natives nobody has tried in this game build.
-3. Run **Run the native self-test** from the menu once, ideally sitting in a police car. Note any **NO**.
-4. Connect: one hosts, the other joins (or **No port forwarding** for both at once).
+1. Install the same build: `tools\test.ps1 -Install`, or the release zip. The menu's top lines show the version, and the two must match.
+2. Load your story save. Play different characters (one Jason, one Lucia), or set **Play as** in the menu.
 
-Press **Home** (VODKA) or **F8** (Larp) the moment something looks wrong, and say what you saw. It marks both logs.
+## 1. Connect (2 min)
 
-## 1. The basics in 0.2.1 (10 min)
+- [ ] Host: **Host a session**. On the same network the menu shows **Same network: join** with the address to give your friend.
+- [ ] Guest: **Join an address...** and type it. Both menus say connected within a few seconds.
+- [ ] Over the internet with no port forwarded: **No port forwarding (both at once)**, each typing the other's public IP.
+- [ ] If it fails, the notice says what to try. Write down what it said.
 
-The only real session so far was on 0.2.0. These are its fixes:
+## 2. Together on foot (3 min)
 
-- [ ] Run the **Field test** (host: menu > Field test > Run). Note failed and skipped checks at the end.
-- [ ] The host drives fast for a minute with the guest watching: the copy of the car should glide, not jump. (0.2.0 jumped 75 times in a minute.)
-- [ ] One of you opens the pause menu or a loading screen for 20 s: the other's stand-in should wait where it is, not vanish and come back.
+- [ ] Each of you sees the other's character where they really are, walking, running, jumping and climbing.
+- [ ] The blue blip with their name is on the map, and the corner panel shows their distance and health.
+- [ ] **Go to my partner** puts you next to them, on your feet.
+- [ ] Draw a weapon and shoot into the air: the other sees the weapon, the aim and the shots.
 
-## 2. The host's world on the guest (5 min)
+## 3. Driving (4 min)
 
-- [ ] The guest walks near the host: the guest's own street people and cars go, and copies of the host's appear. Shoot one copy: it should react as the host's game decides.
-- [ ] The guest walks 400 m away and back: their own street returns, then goes again.
-- [ ] Pickups and explosions: see [section 7](#7-pickups-objects-and-explosions).
+- [ ] The host drives fast for a minute while the guest watches. The car copy should glide beside the real one, without jumps.
+- [ ] The guest walks up to the copy of the host's car and presses **H** to ride along. The host should see the guest's character in the seat.
+- [ ] Swap: the guest drives and the host rides along.
 
-## 3. A mission with both leads (15 min)
+## 4. Trouble (4 min)
 
-Pick a mission where the story has Jason and Lucia together. On the **host**:
+- [ ] One of you takes damage until they go down. The other walks up and presses **H** to revive within 45 s.
+- [ ] One of you gets a wanted level: the other gets it too.
+- [ ] Open the pause menu for 20 s: the other's stand-in waits where it was and carries on afterwards.
 
-- [ ] Settings > Experimental probes > **Companion PERSCHAR lookup (host)**: **log**.
-- [ ] Leave **Story companion** on **watch** (the default).
+## 5. Leave and come back (2 min)
 
-Then play into the mission. Watch for:
-
-- [ ] The guest gets "*host* started a mission: ..." when it starts.
-- [ ] The guest's map gets blips on the host's mission people and cars.
-- [ ] When it ends, the guest sees **Mission passed**, **failed** or **ended**. Say out loud which was right.
-- [ ] If it goes well, try once more with **Story companion: Take over (drive)**: the guest walks up to the story's ped of their character, within 4 m, and moves. Does the mission react to it (doors, "follow me" lines)?
-
-If the game crashes, that's an answer too: the last line of the host's log names the native.
-
-## 4. The guest's own missions on VODKA (5 min)
-
-On the **guest**: Settings > Experimental probes > **End own missions (guest, VODKA)**: **log**.
-
-- [ ] The guest starts a mission of their own (walk into a mission marker). The log should say `would end your own mission script ...`, and only for real missions.
-- [ ] Only if every `would end` line named a real mission: set it to **exit** and repeat. The mission should end on its own. Leave **terminate** for a save you can lose.
-
-## 5. Naming the missions (as you go)
-
-200 scripts now come named from the game's files, and the story missions among them count as missions from their first start. `mod coop missions now` should show names like `introprologue` or `motelwakeup`, not just hex.
-
-- [ ] During a story mission, `missions now` shows **MISSION NOW** with a readable name, and the guest's "*host* started a mission: ..." uses it.
-- [ ] Out of missions, near a gang compound or business: `missions now` should say **no mission running** (compounds used to be taken for missions).
-
-On Larp, `mod coop missions now` shows the mission running now and the unknown scripts. Name what you recognise: `mod coop missions name <hex> <name>`, or `mod coop missions tag <hex> mission|ambient`. On VODKA, edit `missions.txt` in the mod's data folder after the session (add `kind=mission name=...` to a line). A well-named list makes sections 3 and 4 much more reliable.
-
-## 6. Bring and catch-up land somewhere safe
-
-- [ ] Each player runs **Self-test** (`mod coop selftest`): the line "safe spot 2 m away found ..." should say **ok**.
-- [ ] The host stands against a wall, in a doorway or on stairs and brings the guest: the guest should land on their feet nearby, not in the wall or falling. The guest's log says which spot it used ("the game's safe spot" or "the planned spot ...").
-
-## 7. Pickups, objects and explosions
-
-Explosions are shared by default; objects and pickups are off until you turn them on.
-
-- [ ] The host blows something up (a grenade, or shoot a car's tank) near the guest: the guest should see and hear it, and nobody on the guest's side is hurt by it.
-- [ ] Turn objects on (Co-op menu, or `mod coop objects on` on Larp) on both. The host knocks over or moves a prop (a bin, a cone) near the guest: the guest's matching prop should move to the same place.
-- [ ] The guest walks over a pickup near the host: the host's log should say the guest took it, and it should go from the host's world.
-- [ ] One of you swims and dives: the stand-in should stay with them in the water instead of walking on the bottom. (Fist fights are only logged: the stand-in doesn't swing yet.)
+- [ ] The guest leaves the session and joins again: it works first time.
+- [ ] The guest quits the game, restarts and joins again: the host's game is fine and the stand-in comes back.
 
 ## Afterwards
 
 1. Close the game. Each player runs `tools\test.ps1 -LatestLog` (or `python tools\check_log.py <log>`).
-2. Look at **behaviour checks** (the companion, `perschar`, `vodka`, `mission`, `objects` and `moves` lines) and **first answers of natives not yet confirmed**. If the checker says the log ends just before a risky native call, that native crashed the game.
+2. The **perf** lines should show no frame gaps over 250 ms outside loading screens. The crowd copies used to cause these; they're off now.
 3. Swap logs and merge them: `python tools\merge_logs.py host.log guest.log`.
-4. Send both logs and the merged one, with a note on what you saw at each marker.
+4. Send both logs and the merged one, with a note on each box you couldn't tick.

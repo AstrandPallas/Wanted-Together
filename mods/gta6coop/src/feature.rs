@@ -18,9 +18,11 @@
 
 use coop_net::{Event, PartnerView, PlayerState, Rules, Session};
 use larp_mod_api::menu::Ui;
+use larp_mod_api::store::Store;
 use larp_mod_api::{Guid, Mod};
 
 use crate::Settings;
+use crate::debug::dlog;
 
 /// What a feature sees each frame while connected.
 pub struct Frame<'a> {
@@ -88,6 +90,56 @@ pub trait Feature {
     fn describe(&self) -> String {
         String::new()
     }
+
+    /// Not part of the core co-op: its menu goes under Experimental, where
+    /// its switches start off.
+    fn experimental(&self) -> bool {
+        false
+    }
+
+    /// Its switches kept between games (in `extras.txt`): key and value.
+    fn kept(&self) -> Vec<(&'static str, String)> {
+        Vec::new()
+    }
+
+    /// A kept switch read back at load.
+    fn restore(&mut self, _key: &str, _value: &str) {}
+}
+
+/// Reads the features' kept switches back (see [`Feature::kept`]), and
+/// gives them as they are then.
+pub fn load_kept(m: &Mod, features: &mut Features) -> Vec<(&'static str, String)> {
+    let s = Store::open(m, "extras");
+    for f in features.all() {
+        for (key, _) in f.kept() {
+            if let Some(v) = s.get(key) {
+                f.restore(key, v);
+            }
+        }
+    }
+    kept_now(features)
+}
+
+/// Every feature's kept switches as they are now.
+pub fn kept_now(features: &Features) -> Vec<(&'static str, String)> {
+    features.all_ref().iter().flat_map(|f| f.kept()).collect()
+}
+
+/// Writes the kept switches when they changed since `last`.
+pub fn save_kept(m: &Mod, features: &Features, last: &mut Vec<(&'static str, String)>) {
+    let now = kept_now(features);
+    if now == *last {
+        return;
+    }
+    let mut s = Store::open(m, "extras");
+    for (key, value) in &now {
+        s.set(key, value);
+    }
+    match s.save() {
+        Ok(()) => dlog!(Info, "mod", "experimental switches kept: {now:?}"),
+        Err(e) => dlog!(Warn, "mod", "experimental switches not saved: {e}"),
+    }
+    *last = now;
 }
 
 /// Every feature, in the order they step and show in the menu.

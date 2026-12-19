@@ -413,8 +413,10 @@ struct Counts {
     collects_sent: u64,
 }
 
+#[derive(Default)]
 pub struct Objects {
-    /// This player's switches: explosions, objects, and copies made.
+    /// This player's switches: explosions, objects, and copies made. All
+    /// off until turned on (experimental).
     booms_on: bool,
     props_on: bool,
     spawn_on: bool,
@@ -440,34 +442,6 @@ pub struct Objects {
     last_round: Option<Instant>,
     wrong_models: u32,
     right_models: u32,
-}
-
-impl Default for Objects {
-    fn default() -> Self {
-        Objects {
-            booms_on: true,
-            props_on: false,
-            spawn_on: false,
-            booms_broken: None,
-            props_broken: None,
-            firsts: Firsts::default(),
-            counts: Counts::default(),
-            ids: Ids::default(),
-            tracked: HashMap::new(),
-            taken: HashSet::new(),
-            last_scan: None,
-            last_boom: None,
-            round: 0,
-            book: BoomBook::default(),
-            boom_since: None,
-            empty_listings: 0,
-            bubble: Bubble::default(),
-            mirrors: HashMap::new(),
-            last_round: None,
-            wrong_models: 0,
-            right_models: 0,
-        }
-    }
 }
 
 impl Objects {
@@ -1103,6 +1077,28 @@ impl Feature for Objects {
         NATIVES
     }
 
+    fn experimental(&self) -> bool {
+        true
+    }
+
+    fn kept(&self) -> Vec<(&'static str, String)> {
+        vec![
+            ("objects_booms", self.booms_on.to_string()),
+            ("objects_props", self.props_on.to_string()),
+            ("objects_spawn", self.spawn_on.to_string()),
+        ]
+    }
+
+    fn restore(&mut self, key: &str, value: &str) {
+        let on = value == "true";
+        match key {
+            "objects_booms" => self.booms_on = on,
+            "objects_props" => self.props_on = on,
+            "objects_spawn" => self.spawn_on = on,
+            _ => {}
+        }
+    }
+
     fn describe(&self) -> String {
         let c = &self.counts;
         let state = |on: bool, broken: &Option<String>| match (on, broken) {
@@ -1273,9 +1269,14 @@ mod tests {
     #[test]
     fn commands() {
         let mut o = Objects::default();
-        assert!(o.booms_on && !o.props_on && !o.spawn_on, "explosions on, objects off by default");
+        assert!(!o.booms_on && !o.props_on && !o.spawn_on, "all off by default");
         assert!(o.command(&["crowd"]).is_none());
-        assert!(o.command(&["objects"]).unwrap().unwrap().starts_with("explosions on"));
+        assert!(o.command(&["objects"]).unwrap().unwrap().starts_with("explosions off"));
+        let mut k = Objects::default();
+        k.restore("objects_booms", "true");
+        k.restore("objects_props", "true");
+        assert!(k.booms_on && k.props_on && !k.spawn_on);
+        assert_eq!(k.kept().len(), 3);
         assert!(o.command(&["OBJECTS", "On"]).unwrap().is_ok());
         assert!(o.props_on);
         assert!(o.command(&["objects", "booms", "off"]).unwrap().is_ok());

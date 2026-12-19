@@ -14,6 +14,7 @@
 //! F8 (or `mod coop mark <note>`) marks a moment in both players' logs, and
 //! `mod coop dump` writes everything the mod knows into it.
 
+mod autotest;
 mod commands;
 mod companion;
 mod crowd;
@@ -124,6 +125,8 @@ struct Coop {
     selftest: Option<selftest::SelfTest>,
     /// Getting together, spectating, story, signals, gifts, driver swap.
     features: feature::Features,
+    /// The experimental switches as last kept (`extras.txt`).
+    kept: Vec<(&'static str, String)>,
     last_send: Option<Instant>,
     last_role_check: Option<Instant>,
     /// The role this game plays now (chosen, or from its model).
@@ -161,6 +164,11 @@ struct Coop {
     police_look: Option<Instant>,
     /// The menu as an app on the game's phone (with VISE).
     phone: phone::Phone,
+    /// The unattended test (`tools/test.ps1 -Auto`), its events this frame,
+    /// and what it asked for.
+    auto: autotest::AutoTest,
+    auto_events: Vec<Event>,
+    auto_wants: Vec<autotest::Want>,
 }
 
 static COOP: Mutex<Option<Coop>> = Mutex::new(None);
@@ -185,6 +193,7 @@ fn main(m: Mod) {
         rules_seen: None,
         selftest: None,
         features: feature::Features::default(),
+        kept: Vec::new(),
         last_send: None,
         last_role_check: None,
         role: None,
@@ -210,8 +219,15 @@ fn main(m: Mod) {
         press_interact: false,
         police_look: None,
         phone: phone::Phone::default(),
+        auto: autotest::AutoTest::default(),
+        auto_events: Vec::new(),
+        auto_wants: Vec::new(),
     };
+    let mut c = c;
+    c.kept = feature::load_kept(&m, &mut c.features);
     header(&m, &c);
+    c.auto = autotest::AutoTest::load(&m);
+    dlog!(Info, "mod", "experimental switches (off unless kept on): {:?}", c.kept);
     let menu_key = c.settings.menu_key;
     *coop() = Some(c);
     m.log(&format!(
@@ -323,6 +339,19 @@ fn tick(m: &Mod, menu: &mut Menu, typing: &mut Option<Typing>) {
             s.poll();
         }
         frame(m, c);
+        auto_frame(m, c);
+        for want in std::mem::take(&mut c.auto_wants) {
+            match want {
+                autotest::Want::Host => actions.push(Action::Host { port: None, code: None }),
+                autotest::Want::Leave => actions.push(Action::Leave),
+                autotest::Want::Press => c.press_interact = true,
+                autotest::Want::Command(words) => {
+                    let w: Vec<&str> = words.iter().map(String::as_str).collect();
+                    let r = c.features.all().into_iter().find_map(|f| f.command(&w)).unwrap_or_else(|| Err("no feature knows it".into()));
+                    dlog!(Info, "autotest", "ran `{}`: {r:?}", words.join(" "));
+                }
+            }
+        }
         c.perf.work(started.elapsed().as_secs_f32() * 1000.0);
         if typing.is_none() && m.key_pressed(c.settings.mark_key) {
             actions.push(Action::Mark(String::new()));
@@ -399,6 +428,33 @@ fn tick(m: &Mod, menu: &mut Menu, typing: &mut Option<Typing>) {
     }
 }
 
+/// The unattended test's frame: what this game sees, for `autotest.rs`.
+fn auto_frame(m: &Mod, c: &mut Coop) {
+    if !c.auto.active() {
+        c.auto_events.clear();
+        return;
+    }
+    let view = c.session.as_ref().map(Session::view);
+    let partner = view.as_ref().and_then(|v| v.partner.as_ref());
+    let stand_in = c.partner.ped();
+    let their_car = c.partner.car();
+    let look = autotest::Look {
+        me: c.me_state.as_ref(),
+        protagonist: c.me_state.as_ref().and_then(|s| sync::role_of_model(s.model)).is_some(),
+        connected: view.as_ref().is_some_and(|v| v.status == Status::Connected) && partner.is_some(),
+        them: partner.and_then(|p| p.state.as_ref()),
+        them_age: partner.and_then(|p| p.state_age),
+        stand_in,
+        stand_in_pos: stand_in.and_then(|g| world::coords(m, g)),
+        their_car,
+        their_car_pos: their_car.and_then(|g| world::coords(m, g)),
+        counts: &c.partner.counts,
+    };
+    let events = std::mem::take(&mut c.auto_events);
+    let wants = c.auto.step(m, &look, &events);
+    c.auto_wants.extend(wants);
+}
+
 /// Every native this mod uses, looked up once in this game build. Takes
 /// the mod's state from the caller: it runs inside a frame, which already
 /// holds the lock (taking it again here would hang the game).
@@ -446,6 +502,7 @@ fn frame(m: &Mod, c: &mut Coop) {
         c.natives_checked = true;
         check_natives(m, c);
     }
+    feature::save_kept(m, &c.features, &mut c.kept);
     let me = game::player_ped(m);
     if c.had_player != Some(me.is_some()) {
         c.had_player = Some(me.is_some());
@@ -561,6 +618,7 @@ fn frame(m: &Mod, c: &mut Coop) {
                 c.warned_same_role = false;
             }
             Event::Mark { name, id, note } => {
+                c.auto.on_mark(&note, &c.partner.counts, c.partner.ped());
                 dlog!(Info, "mark", "MARK #{id} by {name} (received): {}", if note.is_empty() { "(no note)" } else { &note });
                 m.notify(&format!("co-op: {name} marked a moment (#{id})"), 4000);
                 let d = dump(m, c);
@@ -595,6 +653,7 @@ fn frame(m: &Mod, c: &mut Coop) {
             }
         }
     }
+    c.auto_events.clone_from(&for_features);
     let Some(session) = &c.session else { return };
 
     let view = session.view();

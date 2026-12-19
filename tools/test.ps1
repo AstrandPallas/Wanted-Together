@@ -19,6 +19,12 @@ Steps:
   log           (-Log PATH or -LatestLog) checks a game log, and shows the
                 last crash from the crash log if it came after the log began
   bot           (-Bot) starts coop-bot hosting with a crowd, in a new window
+  auto          (-Auto) the unattended test, nobody at the keyboard: installs,
+                asks the mod for a test (autotest.txt), starts coop-bot
+                --auto and the game as the VODKA launcher would, waits for
+                the mod's verdict (autotest-result.txt), closes the game,
+                then checks the game's log and merges it with the bot's.
+                With -CloseGame it first closes a game left running.
 
 .EXAMPLE
 tools\test.ps1
@@ -26,6 +32,7 @@ tools\test.ps1 -Install
 tools\test.ps1 -LatestLog
 tools\test.ps1 -Log "E:\Gta6lol\New folder\VODKA\mods\gta6coop\logs\coop-20261217-142648.log"
 tools\test.ps1 -Install -Bot
+tools\test.ps1 -Auto -CloseGame
 #>
 param(
     # Copy the release build into the game folders.
@@ -43,7 +50,20 @@ param(
     # Start coop-bot hosting with a crowd, for a run in the game.
     [switch]$Bot,
     # How big the bot's crowd is.
-    [int]$Crowd = 12
+    [int]$Crowd = 12,
+    # The unattended test (implies -Install).
+    [switch]$Auto,
+    # With -Auto: close a game that is running first (unsaved progress is lost).
+    [switch]$CloseGame,
+    # With -Auto: the most the whole test may take, in minutes.
+    [int]$AutoMinutes = 30,
+    # With -Auto: how long the game may take to put the player in the world.
+    [int]$WorldMinutes = 10,
+    # With -Auto: the car model (hex) the bot drives in its fast-car step.
+    # Default: test_car, else test_police, from the mod's settings.
+    [string]$BotCar = "",
+    # With -Auto: don't press Enter in the game's window while it loads.
+    [switch]$NoEnter
 )
 
 $ErrorActionPreference = "Continue"
@@ -186,6 +206,16 @@ if ($r.Code -eq 0) { Add-Result "check_log" "PASS" "self-test" } else { Add-Resu
 
 # ---------------------------------------------------------------- install
 
+if ($Auto) {
+    $Install = $true
+    $running = Test-GameRunning
+    if ($running.Count -gt 0 -and $CloseGame) {
+        Write-Host ("closing the game ({0}) for the unattended test" -f (($running | Select-Object -Unique) -join ", ")) -ForegroundColor Yellow
+        Get-Process -ErrorAction SilentlyContinue | Where-Object { ($_.ProcessName -like "vodka*" -or $_.ProcessName -like "larp*") -and $_.ProcessName -notlike "*launcher*" } | Stop-Process -Force -ErrorAction SilentlyContinue
+        Start-Sleep -Seconds 5
+    }
+}
+
 if ($Install) {
     $running = Test-GameRunning
     if (-not $releaseOk) {
@@ -226,6 +256,193 @@ if ($Install) {
             $notes.Add("Larp: no folder at $LarpMods, skipped")
         }
         if ($ok) { Add-Result "install" "PASS" ($notes -join "; ") } else { Add-Result "install" "FAIL" ($notes -join "; ") }
+    }
+}
+
+# ---------------------------------------------------------------- auto
+
+# Reads the mod's settings.txt (key = value lines) into a hashtable.
+function Read-CoopSettings([string]$Path) {
+    $set = @{}
+    if (Test-Path $Path) {
+        foreach ($l in Get-Content -Path $Path) {
+            if ($l -match '^\s*(\w+)\s*=\s*(.*?)\s*$') { $set[$Matches[1]] = $Matches[2] }
+        }
+    }
+    return $set
+}
+
+# Brings a window forward and presses Enter in it (the game reads real
+# key presses, so it has to be the foreground window).
+Add-Type -TypeDefinition @"
+using System;
+using System.Runtime.InteropServices;
+using System.Threading;
+public static class CoopKeys {
+    [DllImport("user32.dll")] static extern bool SetForegroundWindow(IntPtr h);
+    [DllImport("user32.dll")] static extern bool ShowWindow(IntPtr h, int cmd);
+    [DllImport("user32.dll")] static extern bool IsIconic(IntPtr h);
+    [DllImport("user32.dll")] static extern void keybd_event(byte vk, byte scan, uint flags, UIntPtr extra);
+    const byte VK_MENU = 0x12, VK_RETURN = 0x0D;
+    const uint KEYUP = 2;
+    public static void Enter(IntPtr h) {
+        if (IsIconic(h)) ShowWindow(h, 9);
+        // A tap of Alt lets this process move the focus.
+        keybd_event(VK_MENU, 0, 0, UIntPtr.Zero);
+        keybd_event(VK_MENU, 0, KEYUP, UIntPtr.Zero);
+        SetForegroundWindow(h);
+        Thread.Sleep(300);
+        keybd_event(VK_RETURN, 0x1C, 0, UIntPtr.Zero);
+        Thread.Sleep(80);
+        keybd_event(VK_RETURN, 0x1C, KEYUP, UIntPtr.Zero);
+    }
+}
+"@ -ErrorAction SilentlyContinue
+
+$autoBotLog = $null
+if ($Auto) {
+    $botExe = Join-Path $root "target\release\coop-bot.exe"
+    $cfgPath = Join-Path $env:APPDATA "app.skuza.vodka\launcher-config.json"
+    $vodkaExe = Join-Path $vodkaRoot "vodka.exe"
+    $installed = @($results | Where-Object { $_.Step -eq "install" -and $_.Result -eq "PASS" }).Count -gt 0
+    $cfg = $null
+    if (Test-Path $cfgPath) { $cfg = Get-Content -Path $cfgPath -Raw | ConvertFrom-Json }
+    if (-not $installed) {
+        Add-Result "auto" "FAIL" "the build is not installed (see install)"
+    } elseif ((Test-GameRunning).Count -gt 0) {
+        Add-Result "auto" "FAIL" "the game is running: close it, or pass -CloseGame"
+    } elseif (-not $cfg) {
+        Add-Result "auto" "FAIL" "no VODKA launcher settings at $cfgPath (start the game once from the launcher)"
+    } elseif (-not (Test-Path $vodkaExe)) {
+        Add-Result "auto" "FAIL" "no $vodkaExe"
+    } else {
+        $set = Read-CoopSettings (Join-Path $dataDir "settings.txt")
+        $port = if ($set["port"]) { $set["port"] } else { "30140" }
+        $car = $BotCar
+        if (-not $car) {
+            foreach ($k in @("test_car", "test_police")) {
+                if ($set[$k] -and $set[$k] -notmatch '^(0x)?0+$') { $car = $set[$k]; break }
+            }
+        }
+
+        # The ask: the mod reads it when it loads, and deletes it.
+        New-Item -ItemType Directory -Force -Path $dataDir | Out-Null
+        $askFile = Join-Path $dataDir "autotest.txt"
+        $resultFile = Join-Path $dataDir "autotest-result.txt"
+        Remove-Item -Path $resultFile -ErrorAction SilentlyContinue
+        Set-Content -Path $askFile -Value @("world_minutes $WorldMinutes", "join_minutes $WorldMinutes", "minutes $AutoMinutes") -Encoding ascii
+
+        # The bot: keeps trying to join until the game hosts.
+        $botLogs = Join-Path $root "bot-logs"
+        New-Item -ItemType Directory -Force -Path $botLogs | Out-Null
+        $noInput = Join-Path $botLogs "auto-no-input.txt"
+        Set-Content -Path $noInput -Value "" -Encoding ascii
+        $botArgs = @("join", "127.0.0.1:$port", "--auto", "$AutoMinutes", "--log", "`"$botLogs`"")
+        if ($set["code"]) { $botArgs += @("--code", "`"$($set["code"])`"") }
+        if ($car) { $botArgs += @("--car", $car) }
+        $started = Get-Date
+        $botProc = Start-Process -FilePath $botExe -ArgumentList $botArgs -WorkingDirectory $root -NoNewWindow -PassThru `
+            -RedirectStandardInput $noInput -RedirectStandardOutput (Join-Path $botLogs "auto-bot-console.txt") -RedirectStandardError (Join-Path $botLogs "auto-bot-errors.txt")
+
+        # The game, as the launcher starts it (its settings file has the paths).
+        $envs = @{}
+        foreach ($p in @(@("LARP_GAME_DIR", $cfg.paths.gameDir), @("LARP_DATA_DIR", $cfg.paths.dataDir), @("LARP_CACHE_DIR", $cfg.paths.cacheDir), @("LARP_MODS_DIR", $cfg.paths.modsDir), @("LARP_RESOLUTION", $cfg.launch.resolution))) {
+            if ($p[1]) { $envs[$p[0]] = [string]$p[1] }
+        }
+        if ($cfg.launch.disableNativeMods) { $envs["LARP_NO_MODS"] = "1" }
+        foreach ($p in @(@("LARP_DLSS_PATH", "dlss"), @("LARP_STREAMLINE_DIR", "streamline"), @("LARP_FSR_PATH", "fsr"))) {
+            $d = Join-Path $vodkaRoot $p[1]
+            if (Test-Path $d) { $envs[$p[0]] = $d }
+        }
+        $mfg = Join-Path $vodkaRoot "mfg\MFGUnlocker.dll"
+        if ($cfg.launch.useMfgUnlocker -and (Test-Path $mfg)) { $envs["LARP_MFG_UNLOCKER"] = $mfg }
+        $before = @{}
+        foreach ($k in $envs.Keys) {
+            $before[$k] = [Environment]::GetEnvironmentVariable($k)
+            [Environment]::SetEnvironmentVariable($k, $envs[$k])
+        }
+        $console = if ($cfg.launch.console) { $cfg.launch.console } else { "series-x" }
+        $gameExe = Join-Path $cfg.paths.gameDir "game_scarlett_master.exe"
+        Write-Host ""
+        Write-Host "> $vodkaExe run `"$gameExe`" --execute --console $console" -ForegroundColor Cyan
+        $game = Start-Process -FilePath $vodkaExe -ArgumentList @("run", "`"$gameExe`"", "--execute", "--console", $console) -WorkingDirectory $vodkaRoot -PassThru `
+            -RedirectStandardOutput (Join-Path $botLogs "auto-game-console.txt") -RedirectStandardError (Join-Path $botLogs "auto-game-errors.txt")
+        foreach ($k in $before.Keys) { [Environment]::SetEnvironmentVariable($k, $before[$k]) }
+
+        # Wait for the mod's verdict, a crash, or the time to run out.
+        $deadline = $started.AddMinutes($AutoMinutes + 5)
+        $outcome = "timeout"
+        Write-Host "waiting for the unattended test (up to $($AutoMinutes + 5) min): the game loads, hosts, the bot joins and runs its tour" -ForegroundColor Cyan
+        $lastSay = Get-Date
+        # The game stops on a screen (ACCOUNT PICKER / PLAYER) until Enter
+        # is pressed: Enter goes to its window every few seconds, until the
+        # mod's log says this player stands in the world.
+        $inWorld = $false
+        $modLogs = Join-Path $dataDir "logs"
+        while ((Get-Date) -lt $deadline) {
+            Start-Sleep -Seconds 5
+            if (Test-Path $resultFile) { $outcome = "result"; break }
+            if (-not $inWorld) {
+                $modLog = Get-ChildItem -Path $modLogs -Filter "coop-*.log" -ErrorAction SilentlyContinue | Where-Object { $_.LastWriteTime -ge $started } | Sort-Object LastWriteTime -Descending | Select-Object -First 1
+                if ($modLog -and (Select-String -Path $modLog.FullName -SimpleMatch -Quiet -Pattern "this player stands in the world")) {
+                    $inWorld = $true
+                    Write-Host "  the player stands in the world: no more Enter presses"
+                } elseif (-not $NoEnter) {
+                    $game.Refresh()
+                    if ($game.MainWindowHandle -ne [IntPtr]::Zero) { [CoopKeys]::Enter($game.MainWindowHandle) }
+                }
+            }
+            if ($game.HasExited) { $outcome = "game"; break }
+            if (((Get-Date) - $lastSay).TotalSeconds -ge 60) {
+                $lastSay = Get-Date
+                $bs = if ($botProc.HasExited) { "exited ($($botProc.ExitCode))" } else { "running" }
+                $ws = if ($inWorld) { "in the world" } else { "loading or on a menu" }
+                Write-Host ("  {0:N0} min: game {1}, bot {2}" -f ((Get-Date) - $started).TotalMinutes, $ws, $bs)
+            }
+        }
+        if ($outcome -eq "result") {
+            # The bot leaves a few seconds after its tour.
+            for ($i = 0; $i -lt 30 -and -not $botProc.HasExited; $i++) { Start-Sleep -Seconds 1 }
+        }
+        if (-not $game.HasExited) { Stop-Process -Id $game.Id -Force -ErrorAction SilentlyContinue }
+        if (-not $botProc.HasExited) { Stop-Process -Id $botProc.Id -Force -ErrorAction SilentlyContinue }
+        Remove-Item -Path $askFile -ErrorAction SilentlyContinue
+        Start-Sleep -Seconds 3
+
+        $autoBotLog = Get-ChildItem -Path $botLogs -Filter "coop-bot-*.log" -ErrorAction SilentlyContinue | Where-Object { $_.LastWriteTime -ge $started } | Sort-Object LastWriteTime -Descending | Select-Object -First 1
+        $botCode = if ($botProc.HasExited) { $botProc.ExitCode } else { "killed" }
+        switch ($outcome) {
+            "result" {
+                $lines = Get-Content -Path $resultFile
+                Write-Host ""
+                Write-Host "unattended test, check by check:" -ForegroundColor Cyan
+                foreach ($l in $lines) {
+                    if ($l -match '^check (PASS|WARN|SKIP|FAIL) (.*)$') {
+                        $c = @{ PASS = "Green"; WARN = "Yellow"; SKIP = "DarkGray"; FAIL = "Red" }[$Matches[1]]
+                        Write-Host ("  [{0}] {1}" -f $Matches[1], $Matches[2]) -ForegroundColor $c
+                    }
+                }
+                $n = @{}
+                foreach ($w in @("PASS", "WARN", "SKIP", "FAIL")) { $n[$w] = @($lines | Where-Object { $_ -match "^check $w " }).Count }
+                $note = "{0} passed, {1} warned, {2} skipped, {3} failed; bot exit {4}" -f $n["PASS"], $n["WARN"], $n["SKIP"], $n["FAIL"], $botCode
+                $verdict = if (@($lines | Where-Object { $_ -eq "result PASS" }).Count -gt 0) { "PASS" } else { "FAIL" }
+                Add-Result "auto" $verdict $note
+                $logLine = $lines | Where-Object { $_ -match '^log (.+)$' } | Select-Object -First 1
+                if ($logLine -and $logLine -match '^log (.+)$' -and (Test-Path $Matches[1])) { $Log = $Matches[1] } else { $LatestLog = $true }
+            }
+            "game" {
+                # The layer prints the title's crashes on stderr.
+                $crash = Select-String -Path (Join-Path $botLogs "auto-game-errors.txt") -Pattern "unhandled exception" -ErrorAction SilentlyContinue | Select-Object -Last 1
+                $last = if ($modLog) { (Get-Content -Path $modLog.FullName -Tail 1) -replace '^\S+ \+[\d.]+ ', '' } else { "no mod log" }
+                $why = if ($crash) { "the game CRASHED ($($crash.Line.Trim()))" } else { "the game closed before the test ended" }
+                Add-Result "auto" "FAIL" "$why; the mod's last line: $last; bot exit $botCode (see bot-logs\auto-game-errors.txt)"
+                $LatestLog = $true
+            }
+            default {
+                Add-Result "auto" "FAIL" "no verdict in $($AutoMinutes + 5) min (did the mod load? see bot-logs\auto-game-console.txt); bot exit $botCode"
+                $LatestLog = $true
+            }
+        }
     }
 }
 
@@ -274,6 +491,14 @@ if ($Log) {
             Add-Result "crash" "PASS" "no crash log at $CrashLog"
         }
     }
+}
+
+# ---------------------------------------------------------------- merge
+
+if ($Auto -and $Log -and $autoBotLog -and (Test-Path $Log)) {
+    $merged = Join-Path $root "bot-logs\auto-merged.log"
+    $r = Invoke-Step "python" @("tools\merge_logs.py", $Log, $autoBotLog.FullName, "--out", $merged)
+    if ($r.Code -eq 0) { Add-Result "merge" "PASS" $merged } else { Add-Result "merge" "WARN" "merge_logs.py failed" }
 }
 
 # ---------------------------------------------------------------- bot

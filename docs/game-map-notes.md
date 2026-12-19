@@ -110,6 +110,35 @@ across the whole game. Names starting with `_` are made up and may be out of ord
 - `GET_RAIN_LEVEL`, `GET_WIND_SPEED`, `SET_RAIN`, `SET_WIND_SPEED`: not shared on their own yet, if the
   weather state doesn't carry them.
 
+- **Why the partner's stand-in wasn't drawn, and the fix (2026-12-19, unattended runs, screenshots).** Under
+  ViceHook, a ped made with `spawnPed` is not drawn (clothes are items here, and they are the body),
+  whatever its model: fresh Jason, fresh Lucia, and a street model alike. It has no inventory either.
+  Two things crash the game on a ped with no inventory, at the same address (a read of 0 at
+  larp-image+0x558f29b): putting a weapon in its hand, and `CLONE_PED` of it. Both happened with
+  spawnPed peds, with the story's own Lucia and with a real street ped. `CLONE_PED` of the
+  player works: the copy is drawn.
+  - The story's own Lucia, while you play Jason, is the persistent character `joaat("player_lucia")`
+    (-799506017; Jason's is `joaat("player_jason")`, 120274932: the scripts' two most used `PERSCHAR`
+    ids). Unnamed `cff4391aeed220a9 (i) -> handle` turns an id into its handle (12 000 script calls,
+    straight into `_GET_PERSCHAR_PED_INDEX`, `_FORCE_SPAWN_PERSCHAR` or `_FORCE_DESPAWN_PERSCHAR`).
+    `_GET_PERSCHAR_PED_INDEX(handle)` gave her ped, standing invisible beside the player. Taken over as
+    the stand-in she held a gun without a crash, but she wasn't drawn, and `CLONE_PED` of her
+    crashed. `spawnPed` of Lucia's model 2 m from her handed back her own guid. After
+    `_FORCE_DESPAWN_PERSCHAR` she was gone and `_FORCE_SPAWN_PERSCHAR` gave nothing at once.
+  - `IS_ENTITY_VISIBLE`, `IS_ENTITY_VISIBLE_TO_SCRIPT` and `GET_ENTITY_ALPHA` answer 0 for every ped
+    (street peds too): no help in telling what is drawn.
+  - **The fix: the game's own `CREATE_PED` under ViceHook** (14 slots, as `world::ped_args`) in
+    place of `spawnPed`. Lucia made with it stood fully drawn beside Jason and followed the tour
+    (screenshots, 2026-12-19). `partner.rs` now makes the stand-in this way (`world::create_ped`),
+    with the crash marker `create_ped_pending.txt`. A gun in its hand still crashed at
+    +0x558f29b, so it stays bare-handed: it has a body but no inventory.
+  - A `CREATE_PED` stand-in at the wheel holds the car copy back: at 35 m/s it fell 21 m behind and
+    was snapped 11-13 times in the "fast car" step (1-2 with spawnPed's empty ped). It has the
+    game's own brain. `TASK_VEHICLE_DRIVE_WANDER` with a no-stopping style and
+    `SET_DRIVE_TASK_CRUISE_SPEED` set to their speed brought it only to 10 (a warning).
+  - Untried: `_SET_PERSCHAR_OUTFIT (i i)`; giving a `CREATE_PED` ped an inventory (the crash with a
+    gun); ViceHook's tracer during a mission where the other protagonist is drawn.
+
 ### Already used by the mod
 
 - Revive: `NETWORK_RESURRECT_LOCAL_PLAYER`.

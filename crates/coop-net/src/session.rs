@@ -76,6 +76,34 @@ impl Default for Timing {
 /// guest's router has seen traffic both ways before the punches stop.
 const PUNCH_AFTER_JOIN: Duration = Duration::from_secs(10);
 
+
+/// This PC's address on its own network (what a friend on the same network
+/// joins), from the route the system would use. Nothing is sent: connecting
+/// a UDP socket only picks the route.
+pub fn lan_address() -> Option<IpAddr> {
+    let s = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).ok()?;
+    s.connect((Ipv4Addr::new(192, 0, 2, 1), 9)).ok()?;
+    let ip = s.local_addr().ok()?.ip();
+    (!ip.is_unspecified() && !ip.is_loopback()).then_some(ip)
+}
+
+/// Why a join got no answer, with what to try next, by the kind of address.
+pub fn no_answer(host: SocketAddr) -> String {
+    let ip = host.ip();
+    let port = host.port();
+    let what = if ip.is_loopback() {
+        format!("nothing answers on this PC at UDP {port}: start hosting in the other game first (same port)")
+    } else if match ip {
+        std::net::IpAddr::V4(v4) => v4.is_private() || v4.is_link_local(),
+        std::net::IpAddr::V6(v6) => (v6.segments()[0] & 0xfe00) == 0xfc00 || (v6.segments()[0] & 0xffc0) == 0xfe80,
+    } {
+        format!("the host must be hosting already, on UDP {port}, and allow the game through Windows Firewall")
+    } else {
+        format!("the host must be hosting already and forward UDP {port} on their router; or use No port forwarding (both at once)")
+    };
+    format!("no answer from {host}: {what}")
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum Status {
     /// Hosting, nobody joined yet (or the guest left).
@@ -1264,7 +1292,7 @@ impl Link {
                     let why = if *reconnecting {
                         format!("lost the host at {host} and it did not take this end back in {:.0} s", limit.as_secs_f32())
                     } else {
-                        format!("no answer from {host}: is the host's game running and its UDP port open?")
+                        no_answer(host)
                     };
                     s.trace(format!("giving up after {hellos} hellos in {:.1} s", limit.as_secs_f32()));
                     s.status = Status::Closed(why.clone());
@@ -1806,6 +1834,17 @@ fn take_mark(s: &mut Shared, id: u32, note: String) {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn no_answer_says_what_to_try() {
+        let here = no_answer("127.0.0.1:30140".parse().unwrap());
+        assert!(here.contains("on this PC") && here.contains("30140"), "{here}");
+        let lan = no_answer("192.168.1.20:30140".parse().unwrap());
+        assert!(lan.contains("Firewall"), "{lan}");
+        let net = no_answer("203.0.113.5:30140".parse().unwrap());
+        assert!(net.contains("forward UDP 30140") && net.contains("No port forwarding"), "{net}");
+    }
+
     use super::*;
 
     fn me() -> Me {

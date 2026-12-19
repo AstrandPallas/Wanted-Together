@@ -518,7 +518,10 @@ pub struct Crowd {
 impl Default for Crowd {
     fn default() -> Self {
         Crowd {
-            on: true,
+            // Off until switched on: on VODKA each copy made holds the
+            // guest's game for about 0.3-0.45 s, so a street filling up
+            // stutters (logs of 2026-12-18).
+            on: false,
             host: Host::default(),
             copies: HashMap::new(),
             orphans: Vec::new(),
@@ -684,6 +687,20 @@ impl Feature for Crowd {
         NATIVES
     }
 
+    fn experimental(&self) -> bool {
+        true
+    }
+
+    fn kept(&self) -> Vec<(&'static str, String)> {
+        vec![("crowd", self.on.to_string())]
+    }
+
+    fn restore(&mut self, key: &str, value: &str) {
+        if key == "crowd" {
+            self.on = value == "true";
+        }
+    }
+
     fn describe(&self) -> String {
         let c = &self.counts;
         let peds = self
@@ -832,6 +849,10 @@ mod tests {
     #[test]
     fn commands() {
         let mut c = Crowd::default();
+        assert!(!c.sharing(), "off by default");
+        assert_eq!(c.kept(), vec![("crowd", "false".to_owned())]);
+        c.restore("crowd", "true");
+        assert!(c.sharing(), "a kept switch is read back");
         assert!(c.command(&["switch"]).is_none());
         assert!(c.command(&["crowd", "off"]).unwrap().is_ok());
         assert!(!c.sharing());

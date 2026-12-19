@@ -41,6 +41,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
+use larp_mod_api::menu::Ui;
 use larp_mod_api::natives as n;
 use larp_mod_api::{Args, Guid, Mod, Result4};
 
@@ -555,6 +556,10 @@ fn hex_list(set: &BTreeSet<u32>) -> String {
 
 #[derive(Default)]
 pub struct Follow {
+    /// On-screen notices when a script starts in one game only (off by
+    /// default: the mission channel already tells the host's missions, and
+    /// unknown scripts show as hex). The log has them either way.
+    notices: bool,
     lister: Lister,
     tracker: Tracker,
     /// Host: the round last sent.
@@ -705,9 +710,9 @@ impl Follow {
                         kind.word()
                     );
                     match kind {
-                        Kind::Ambient => {}
-                        Kind::Mission => m.notify(&format!("co-op: {name} started a mission ({label}): stay close / follow {name}'s save"), 8000),
-                        Kind::Unknown => m.notify(&format!("co-op: {name} started something you don't have running (script {label}): stay close / follow {name}'s save"), 8000),
+                        Kind::Mission if self.notices => m.notify(&format!("co-op: {name} started a mission ({label}): stay close / follow {name}'s save"), 8000),
+                        Kind::Unknown if self.notices => m.notify(&format!("co-op: {name} started something you don't have running (script {label}): stay close / follow {name}'s save"), 8000),
+                        _ => {}
                     }
                 }
                 News::GuestStarted(h) => {
@@ -720,9 +725,9 @@ impl Follow {
                         kind.word()
                     );
                     match kind {
-                        Kind::Ambient => {}
-                        Kind::Mission => m.notify(&format!("co-op: you started a mission {name} isn't in ({label})"), 8000),
-                        Kind::Unknown => m.notify(&format!("co-op: you started something {name} isn't running (script {label})"), 8000),
+                        Kind::Mission if self.notices => m.notify(&format!("co-op: you started a mission {name} isn't in ({label})"), 8000),
+                        Kind::Unknown if self.notices => m.notify(&format!("co-op: you started something {name} isn't running (script {label})"), 8000),
+                        _ => {}
                     }
                 }
             }
@@ -1041,6 +1046,10 @@ impl Feature for Follow {
         Some(match rest.as_slice() {
             [] | ["status"] => Ok(self.status()),
             ["list"] => Ok(self.list()),
+            ["notices", on @ ("on" | "off")] => {
+                self.notices = *on == "on";
+                Ok(format!("notices when a script starts in one game only: {on}"))
+            }
             ["strict", on @ ("on" | "off")] => {
                 let on = *on == "on";
                 if on && crate::vicehook::active() {
@@ -1113,6 +1122,26 @@ impl Feature for Follow {
 
     fn natives(&self) -> &'static [(&'static str, u64)] {
         NATIVES
+    }
+
+    fn experimental(&self) -> bool {
+        true
+    }
+
+    fn menu(&mut self, ui: &mut Ui, _connected: bool) {
+        if ui.toggle("Notices when a script starts in one game", &mut self.notices) {
+            dlog!(Info, "follow", "script notices {}", if self.notices { "on" } else { "off" });
+        }
+    }
+
+    fn kept(&self) -> Vec<(&'static str, String)> {
+        vec![("follow_notices", self.notices.to_string())]
+    }
+
+    fn restore(&mut self, key: &str, value: &str) {
+        if key == "follow_notices" {
+            self.notices = value == "true";
+        }
     }
 
     fn describe(&self) -> String {
@@ -1360,6 +1389,9 @@ mod tests {
         assert!(f.command(&["wheel"]).is_none());
         assert!(f.command(&["follow", "status"]).is_some_and(|r| r.is_ok()));
         assert!(f.command(&["follow", "list"]).is_some_and(|r| r.is_ok()));
+        assert!(!f.notices, "script notices off by default");
+        assert!(f.command(&["follow", "notices", "on"]).is_some_and(|r| r.is_ok()));
+        assert!(f.notices);
         assert!(
             f.command(&["follow", "allow", "nope"])
                 .is_some_and(|r| r.is_err())

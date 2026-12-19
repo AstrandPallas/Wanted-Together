@@ -15,7 +15,7 @@ mod session;
 
 use serde::{Deserialize, Serialize};
 
-pub use session::{Drive, Event, Me, NetStats, PartnerView, Session, Status, Timing, View};
+pub use session::{Drive, Event, Me, NetStats, PartnerView, Session, Status, Timing, View, lan_address, no_answer};
 /// Longest version string kept, in characters.
 pub const MAX_VERSION: usize = 48;
 /// The most health, armour or ammo one gift may carry.

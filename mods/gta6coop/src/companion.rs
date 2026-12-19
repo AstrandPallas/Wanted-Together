@@ -257,8 +257,8 @@ fn risky(m: &Mod, hash: u64, name: &'static str, args: &Args, on: &str) -> Optio
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Mode {
-    Off,
     #[default]
+    Off,
     Watch,
     Drive,
 }
@@ -957,6 +957,24 @@ impl Feature for Companion {
         NATIVES
     }
 
+    fn experimental(&self) -> bool {
+        true
+    }
+
+    fn kept(&self) -> Vec<(&'static str, String)> {
+        vec![("companion", self.mode.word().to_owned())]
+    }
+
+    fn restore(&mut self, key: &str, value: &str) {
+        if key == "companion" {
+            self.mode = match value {
+                "watch" => Mode::Watch,
+                "drive" => Mode::Drive,
+                _ => Mode::Off,
+            };
+        }
+    }
+
     fn describe(&self) -> String {
         self.status()
     }
@@ -992,7 +1010,7 @@ mod tests {
         for m in [Mode::Off, Mode::Watch, Mode::Drive] {
             assert_eq!(Mode::from_index(m.index()), m);
         }
-        assert_eq!(Mode::default(), Mode::Watch);
+        assert_eq!(Mode::default(), Mode::Off, "off until switched on (experimental)");
     }
 
     #[test]

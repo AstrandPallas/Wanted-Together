@@ -124,13 +124,9 @@ pub fn parse(words: &[&str]) -> Result<Give, String> {
     }
 }
 
-/// `_GIVE_WEAPON_TO_PED_BY_DESCRIPTOR` with `ammo` rounds (0: none asked).
-/// The 48-byte descriptor in six slots: the weapon in slot 2, and in slot 3
-/// the ammo mode (1: a count) with the count in its upper half.
+/// See [`world::give_weapon`].
 fn give_by_descriptor(m: &Mod, ped: Guid, weapon: u32, ammo: i32) {
-    let ammo_slot = if ammo > 0 { 1 | (u64::from(ammo.unsigned_abs()) << 32) } else { 0 };
-    let args = Args::new().guid(ped).u64(0).u64(0).u64(weapon.into()).u64(ammo_slot).u64(0).u64(0).u64(0).int(0);
-    nat!(m, _GIVE_WEAPON_TO_PED_BY_DESCRIPTOR, &args);
+    crate::world::give_weapon(m, ped, weapon, ammo);
 }
 
 fn has_weapon(m: &Mod, ped: Guid, weapon: u32) -> bool {

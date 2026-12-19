@@ -656,6 +656,10 @@ impl Feature for MissionSync {
         NATIVES
     }
 
+    fn experimental(&self) -> bool {
+        true
+    }
+
     fn describe(&self) -> String {
         self.status()
     }

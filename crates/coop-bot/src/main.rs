@@ -631,6 +631,42 @@ struct Settings {
     punch: Option<IpAddr>,
     /// When hosting: start with a crowd of this many.
     crowd: Option<usize>,
+    /// `--auto MINUTES`: run the tour by itself once the game is there,
+    /// then quit; give up after this long (see [`Auto`]).
+    auto: Option<Duration>,
+}
+
+/// `--auto`: the bot's part of `tools/test.ps1 -Auto`, with nobody at
+/// either end. It keeps trying the link until the game is there (a game
+/// can take minutes to load), lets the stand-in settle, runs the tour, and
+/// quits. The exit code says how it went.
+#[derive(Debug, Default)]
+struct Auto {
+    /// When the link first came up.
+    connected_at: Option<Instant>,
+    /// The tour has been started.
+    toured: bool,
+    /// When the tour ended, for a short wait before leaving.
+    over_at: Option<Instant>,
+    last_try: Option<Instant>,
+}
+
+/// `--auto`: how long the link has to be up before the tour starts (the
+/// stand-in appears and the game sees the bot standing).
+const AUTO_SETTLE: Duration = Duration::from_secs(10);
+/// `--auto`: how long after the tour the bot stays, so the game logs its last step.
+const AUTO_LINGER: Duration = Duration::from_secs(5);
+/// `--auto`: how often a closed link is tried again while waiting for the game.
+const AUTO_RETRY: Duration = Duration::from_secs(5);
+
+/// `--auto` exit codes, for `tools/test.ps1`.
+mod exit {
+    /// The tour ran to its end.
+    pub const DONE: i32 = 0;
+    /// The link dropped during the tour (the game crashed or left).
+    pub const LOST: i32 = 3;
+    /// The game never came, or the tour did not finish in time.
+    pub const TIMEOUT: i32 = 4;
 }
 
 /// A file going to the game with `sendlog`.
@@ -730,6 +766,9 @@ struct Bot {
     /// 0 on land, 1 swimming, 2 diving.
     swim: u8,
     melee: bool,
+    /// `--auto`'s progress.
+    auto: Auto,
+    started: Instant,
 }
 
 fn timing() -> Timing {
@@ -812,6 +851,8 @@ impl Bot {
             last_props: now,
             swim: 0,
             melee: false,
+            auto: Auto::default(),
+            started: now,
         };
         if let Some(n) = bot.set.crowd {
             bot.command(Cmd::Crowd(CrowdCmd::On(Some(n))), now);
@@ -1568,6 +1609,57 @@ impl Bot {
         true
     }
 
+    /// `--auto`: one look at how the run is going. `Some(code)` when the
+    /// bot is done and should exit with it.
+    fn auto_tick(&mut self, now: Instant) -> Option<i32> {
+        let deadline = self.set.auto?;
+        let connected = self.session.as_ref().is_some_and(|s| s.view().status == Status::Connected);
+        if now.duration_since(self.started) >= deadline {
+            let why = if self.auto.connected_at.is_none() { "the game never joined" } else { "the tour did not finish" };
+            self.log.warn("auto", &format!("{why} in {} min: giving up", deadline.as_secs() / 60));
+            self.command(Cmd::Quit, now);
+            return Some(exit::TIMEOUT);
+        }
+        if !self.auto.toured {
+            if connected {
+                let at = *self.auto.connected_at.get_or_insert_with(|| {
+                    self.log.say("auto", &format!("the game is here: the tour starts in {} s", AUTO_SETTLE.as_secs()));
+                    now
+                });
+                if now.duration_since(at) >= AUTO_SETTLE && self.anchor.is_some() {
+                    self.auto.toured = true;
+                    self.command(Cmd::Tour(true), now);
+                }
+            } else {
+                // Not there yet: a joining link gives up after a minute, so
+                // it is started again until the game hosts.
+                self.auto.connected_at = None;
+                let closed = self.session.as_ref().is_none_or(|s| matches!(s.view().status, Status::Closed(_)));
+                if closed && self.auto.last_try.is_none_or(|t| now.duration_since(t) >= AUTO_RETRY) {
+                    self.auto.last_try = Some(now);
+                    self.close();
+                    self.connect();
+                }
+            }
+            return None;
+        }
+        if self.tour.is_some() {
+            if !connected && self.session.as_ref().is_some_and(|s| matches!(s.view().status, Status::Closed(_))) {
+                self.log.warn("auto", "the link closed during the tour (did the game crash or leave?)");
+                self.command(Cmd::Quit, now);
+                return Some(exit::LOST);
+            }
+            return None;
+        }
+        let over = *self.auto.over_at.get_or_insert(now);
+        if now.duration_since(over) >= AUTO_LINGER {
+            self.log.say("auto", "the tour is over: leaving");
+            self.command(Cmd::Quit, now);
+            return Some(exit::DONE);
+        }
+        None
+    }
+
     fn status(&mut self) {
         let Some(s) = &self.session else {
             println!("status: no link (rejoin to try again)");
@@ -1970,6 +2062,8 @@ options:
   --time HH:MM              when hosting: the game clock it starts at (default 12:00)
   --crowd N                 when hosting: send N (1 to 48) fake people and cars as the host's street
   --log DIR                 where its log goes (default bot-logs, beside where it runs)
+  --auto MINUTES            nobody at the keyboard: wait for the game, run the tour, quit
+                            (exit 0 done, 3 link lost during it, 4 no game or not done in time)
   --punch IP                no port forwarding: hosting, punch towards IP (the game joins from
                             port 30140); joining, join from port 30140 (the host punches it) and,
                             with no ADDRESS, join IP";
@@ -2007,6 +2101,7 @@ fn parse_args(args: &[String]) -> Result<Settings, String> {
         log_dir: PathBuf::from("bot-logs"),
         punch: None,
         crowd: None,
+        auto: None,
     };
     let mut target_given = false;
     while let Some(arg) = it.next() {
@@ -2023,6 +2118,11 @@ fn parse_args(args: &[String]) -> Result<Settings, String> {
                 let v = value()?;
                 let n = v.trim().parse::<usize>().ok().filter(|n| *n > 0).ok_or_else(|| format!("--crowd needs a number from 1 to {}, not \"{v}\"", crowd::MAX))?;
                 set.crowd = Some(n.min(crowd::MAX));
+            }
+            "--auto" => {
+                let v = value()?;
+                let mins = v.trim().parse::<u64>().ok().filter(|n| (1..=120).contains(n)).ok_or_else(|| format!("--auto needs minutes, 1 to 120, not \"{v}\""))?;
+                set.auto = Some(Duration::from_secs(mins * 60));
             }
             "--punch" => {
                 let v = value()?;
@@ -2096,6 +2196,9 @@ fn main() {
             }
         }
         bot.tick(now, now.duration_since(last).as_secs_f32().min(0.5));
+        if let Some(code) = bot.auto_tick(now) {
+            std::process::exit(code);
+        }
         last = now;
         let spent = now.elapsed();
         if spent < TICK {
@@ -2248,11 +2351,34 @@ mod tests {
             log_dir: std::env::temp_dir().join(format!("coop-bot-test-{dir}-{}", std::process::id())),
             punch: None,
             crowd: None,
+            auto: None,
         }
     }
 
     fn quick() -> Timing {
         Timing { peer_timeout: Duration::from_millis(400), give_up: Duration::from_secs(5), hello_every: Duration::from_millis(50), ping_every: Duration::from_millis(100), rejoin_after: Duration::from_millis(100), ..Timing::default() }
+    }
+
+    #[test]
+    fn the_tour_is_what_the_mods_autotest_expects() {
+        // mods/gta6coop/src/autotest.rs `EXPECTED`: change both together.
+        let names: Vec<&str> = tour_steps(false).iter().map(|s| s.name).collect();
+        assert_eq!(
+            names,
+            [
+                "walking", "running", "jumping", "aiming", "shooting", "hurt", "wanted", "wanted gone", "waypoint", "down", "riding", "quick line", "ping", "gift", "bring", "fast car",
+                "loading screen", "swimming", "diving", "melee", "mission", "free roam", "done",
+            ]
+        );
+    }
+
+    #[test]
+    fn auto_reads_its_minutes() {
+        let a = |s: &str| parse_args(&s.split_whitespace().map(String::from).collect::<Vec<_>>());
+        assert_eq!(a("join --auto 20").unwrap().auto, Some(Duration::from_secs(1200)));
+        assert_eq!(a("join").unwrap().auto, None);
+        assert!(a("join --auto 0").is_err());
+        assert!(a("join --auto soon").is_err());
     }
 
     #[test]

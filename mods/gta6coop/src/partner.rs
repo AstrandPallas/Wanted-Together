@@ -36,6 +36,23 @@ use crate::world::{self, Spawned};
 const CLONE_MARK: &str = "clone_pending.txt";
 const CLONE_CRASHED: &str = "clone_crashed.txt";
 const CLONE_SURVIVED: Duration = Duration::from_secs(10);
+/// The same for the game's own `CREATE_PED` under ViceHook (see
+/// [`world::create_ped`]): found at the next stand-in, spawnPed is used.
+const CREATE_MARK: &str = "create_ped_pending.txt";
+const CREATE_CRASHED: &str = "create_ped_crashed.txt";
+
+/// Whether `CREATE_PED` under ViceHook crashed the game before (as for
+/// [`clone_crashed_before`]).
+fn create_crashed_before() -> bool {
+    let dir = crate::vicehook::data_folder();
+    let crashed = dir.join(CREATE_CRASHED);
+    let mark = dir.join(CREATE_MARK);
+    if mark.exists() {
+        let _ = std::fs::rename(&mark, &crashed);
+    }
+    crashed.exists()
+}
+
 /// How long the phone must be away before the player is copied.
 const PHONE_SETTLE: Duration = Duration::from_secs(3);
 
@@ -109,6 +126,10 @@ pub const AIRBORNE: Duration = Duration::from_millis(1200);
 /// How often a missing weapon is asked for again, and how many times.
 const EQUIP_EVERY: Duration = Duration::from_millis(300);
 const EQUIP_TRIES: u32 = 20;
+/// How long a real gun must have been in the stand-in's hand before it may
+/// aim: the aiming task on a ped without one crashes the game (see
+/// `world::go_aiming`).
+const ARMED_FOR: Duration = Duration::from_millis(500);
 /// Shots drawn from one state at most (a burst from an automatic).
 const MAX_SHOTS: u8 = 6;
 /// Their car within this of yours, same model, them in a passenger seat:
@@ -385,6 +406,19 @@ pub struct Partner {
     /// waiting for the phone is logged.
     clone_marked: Option<Instant>,
     phone_wait_logged: bool,
+    /// The game's `CREATE_PED` under ViceHook failed once (or crashed the
+    /// game before): spawnPed from then on.
+    no_create: bool,
+    /// When this run wrote [`CREATE_MARK`].
+    create_marked: Option<Instant>,
+    /// The stand-in being made comes from `CREATE_PED` under ViceHook.
+    created: bool,
+    /// The stand-in came from `CREATE_PED` under ViceHook: it has the
+    /// game's own brain, which brakes a car the mod moves unless told to
+    /// drive on (see [`world::drive_on`]).
+    has_brain: bool,
+    /// The car the stand-in was told to drive on in.
+    driving_on: Option<Guid>,
     /// Their previous flags, for the moment a jump or climb starts.
     prev_flags: u16,
     /// No go-to orders until then (mid-jump).
@@ -392,6 +426,15 @@ pub struct Partner {
     /// The weapon in the stand-in's hand, and the one being put there.
     weapon_shown: u32,
     equipping: Option<(u32, u32, Instant)>,
+    /// Since when a real gun is surely in the stand-in's hand (put there and
+    /// seen to be); `None` while it is bare-handed or one is on its way.
+    armed_since: Option<Instant>,
+    /// The stand-in was made by ViceHook's spawnPed (not a copy of the
+    /// player): it has no inventory, and a weapon put in its hand crashes
+    /// the game (a read of 0 at larp-image+0x558f29b, 2026-12-19: fresh
+    /// Jason/Lucia and street peds alike). It is left bare-handed.
+    bare: bool,
+    bare_logged: bool,
     /// Their death is shown (the stand-in was let die).
     shown_dead: bool,
     last_kneel: Option<Instant>,
@@ -436,10 +479,18 @@ impl Default for Partner {
             first_wanted: None,
             clone_marked: None,
             phone_wait_logged: false,
+            no_create: false,
+            create_marked: None,
+            created: false,
+            has_brain: false,
+            driving_on: None,
             prev_flags: 0,
             airborne_until: None,
             weapon_shown: 0,
             equipping: None,
+            armed_since: None,
+            bare: false,
+            bare_logged: false,
             shown_dead: false,
             last_kneel: None,
             vulnerable: None,
@@ -563,7 +614,10 @@ impl Partner {
             dlog!(Info, "partner", "the stand-in held through the dropped link is gone now");
         }
         clear_clone_mark(self.clone_marked.take());
-        *self = Partner { counts, no_clone: self.no_clone, ..Partner::default() };
+        if self.create_marked.take().is_some() {
+            let _ = std::fs::remove_file(crate::vicehook::data_folder().join(CREATE_MARK));
+        }
+        *self = Partner { counts, no_clone: self.no_clone, no_create: self.no_create, ..Partner::default() };
     }
 
     /// Whether the stand-in is held through a dropped link (see [`hold`]).
@@ -745,6 +799,38 @@ impl Partner {
         }
     }
 
+    /// A fresh ped of `model` for the stand-in. Under ViceHook the game's own
+    /// `CREATE_PED` first: spawnPed's peds have no clothes, so nothing is
+    /// drawn (2026-12-19). spawnPed when that failed or crashed before.
+    fn fresh_ped(&mut self, m: &Mod, model: u64, at: Vector3, heading: f32) -> Spawned {
+        self.created = false;
+        if !crate::vicehook::active() || self.no_create {
+            return world::request_ped(m, model, at, heading);
+        }
+        if self.create_marked.is_none() {
+            if create_crashed_before() {
+                dlog!(Warn, "partner", "CREATE_PED under ViceHook crashed the game before ({CREATE_CRASHED} found): spawnPed from now on; delete it to try again");
+                self.no_create = true;
+                return world::request_ped(m, model, at, heading);
+            }
+            let _ = std::fs::write(crate::vicehook::data_folder().join(CREATE_MARK), "CREATE_PED was called and the game had not yet lived on 10 s after it\n");
+            self.create_marked = Some(Instant::now());
+        }
+        dlog!(Info, "partner", "about to call the game's own CREATE_PED under ViceHook for {model:016x} (a crash here is the answer)");
+        debug::flush();
+        match world::create_ped(m, model, at, heading) {
+            Spawned::Refused => {
+                dlog!(Warn, "partner", "the game refused CREATE_PED under ViceHook: spawnPed from now on");
+                self.no_create = true;
+                world::request_ped(m, model, at, heading)
+            }
+            got => {
+                self.created = true;
+                got
+            }
+        }
+    }
+
     /// Everything that belongs to one stand-in ped, forgotten.
     fn forget_ped(&mut self) {
         self.ped = Slot::Empty;
@@ -752,6 +838,7 @@ impl Partner {
         self.hidden = false;
         self.weapon_shown = 0;
         self.equipping = None;
+        self.armed_since = None;
         self.shown_dead = false;
         self.vulnerable = None;
         self.airborne_until = None;
@@ -764,6 +851,10 @@ impl Partner {
         if self.clone_marked.is_some_and(|t| t.elapsed() > CLONE_SURVIVED) {
             // The game lived on after the copy: the mark goes.
             clear_clone_mark(self.clone_marked.take());
+        }
+        if self.create_marked.is_some_and(|t| t.elapsed() > CLONE_SURVIVED) {
+            self.create_marked = None;
+            let _ = std::fs::remove_file(crate::vicehook::data_folder().join(CREATE_MARK));
         }
         let model = model_for(m, s, role);
         let at = v3(s.pos);
@@ -851,7 +942,7 @@ impl Partner {
                             (got, spot, true)
                         }
                     },
-                    None => (world::request_ped(m, model, at, s.heading), at, false),
+                    None => (self.fresh_ped(m, model, at, s.heading), at, false),
                 };
                 match got {
                     Spawned::Refused => {
@@ -883,11 +974,31 @@ impl Partner {
                     world::set_invincible(m, guid, true);
                     self.forget_ped();
                     self.ped = Slot::Have { guid, model: asked };
+                    // A ped spawnPed made has no inventory: a weapon put in
+                    // its hand crashes the game (a read of 0 at
+                    // larp-image+0x558f29b: fresh Jason/Lucia, and a street
+                    // ped too, 2026-12-19). The copy of the player has one.
+                    // The game's own CREATE_PED gives a ped with clothes (it
+                    // is drawn), but a gun in its hand still crashed the game
+                    // (2026-12-19): no inventory either.
+                    self.bare = !clone && crate::vicehook::active();
+                    self.has_brain = std::mem::take(&mut self.created);
+                    self.driving_on = None;
+                    if self.has_brain {
+                        dlog!(Info, "partner", "the stand-in came from the game's own CREATE_PED (not spawnPed), so it is drawn; it stays bare-handed");
+                    }
                     self.counts.ped_spawns += 1;
                     let off = world::coords(m, guid).map_or(-1.0, |p| world::flat_distance(p, asked_at));
                     dlog!(Info, "partner", "stand-in {asked:016x} is here{}: {guid}, {off:.2} m from the spot, after {:.2} s", if clone { " (a copy of you)" } else { "" }, since.elapsed().as_secs_f32());
                     m.log(&format!("partner: stand-in {asked:016x} is here"));
                     return true;
+                }
+                if since.elapsed() > FIND_FOR && self.created {
+                    dlog!(Warn, "partner", "the game's CREATE_PED stand-in did not turn up within {} s: spawnPed from now on", FIND_FOR.as_secs());
+                    self.no_create = true;
+                    self.created = false;
+                    self.ped = Slot::Empty;
+                    return false;
                 }
                 if since.elapsed() > FIND_FOR {
                     dlog!(Warn, "partner", "stand-in {asked:016x} did not turn up within {} s at {}; trying again", FIND_FOR.as_secs(), debug::v(asked_at));
@@ -995,6 +1106,13 @@ impl Partner {
     /// The weapon in their hand, in the stand-in's.
     fn hold_weapon(&mut self, m: &Mod, ped: Guid, s: &PlayerState) {
         let want = if s.weapon == 0 { world::UNARMED } else { s.weapon };
+        if self.bare && want != world::UNARMED {
+            if !self.bare_logged {
+                self.bare_logged = true;
+                dlog!(Info, "partner", "they hold {want:08x}, but the stand-in stays bare-handed: a ped made by spawnPed has no inventory, and a weapon in its hand crashes the game");
+            }
+            return;
+        }
         if want == self.weapon_shown {
             self.equipping = None;
             return;
@@ -1003,11 +1121,16 @@ impl Partner {
             Some((w, tries, last)) if w == want => (tries, Some(last)),
             _ => (0, None),
         };
+        // A change of weapon is on its way: no aiming until it is in hand.
+        self.armed_since = None;
         if last.is_some_and(|t| t.elapsed() < EQUIP_EVERY) {
             return;
         }
         if world::equip(m, ped, want, tries == 0) {
             dlog!(Debug, "partner", "the stand-in holds {want:08x} (was {:08x}) after {} tries", self.weapon_shown, tries + 1);
+            if want != world::UNARMED && world::weapon(m, ped) == want {
+                self.armed_since = Some(Instant::now());
+            }
             self.weapon_shown = want;
             self.counts.weapon_changes += 1;
             self.equipping = None;
@@ -1102,8 +1225,10 @@ impl Partner {
                     self.counts.aims += 1;
                     dlog!(Debug, "partner", "they aim at {}: so does the stand-in", debug::v(aim));
                 }
+                let armed = self.armed_since.is_some_and(|t| t.elapsed() >= ARMED_FOR);
                 let near = if to.z > at.z + 1.0 { 0.0 } else { 0.5 };
-                if world::go_aiming(m, ped, to, aim, speed, near).is_none() {
+                let done = if armed { world::go_aiming(m, ped, to, aim, speed, near) } else { world::go_facing(m, ped, to, aim, speed) };
+                if done.is_none() {
                     dlog!(Debug, "partner", "the aiming order was refused");
                 }
             }
@@ -1252,6 +1377,18 @@ impl Partner {
                 world::set_exclusive_driver(m, car, ped);
             }
             self.car_looks(m, car, v);
+        }
+        if self.has_brain && v.seat == -1 && seated {
+            let speed = (v.vel[0] * v.vel[0] + v.vel[1] * v.vel[1]).sqrt();
+            if self.driving_on != Some(car) {
+                self.driving_on = Some(car);
+                dlog!(Debug, "partner", "the stand-in drives the copy on (TASK_VEHICLE_DRIVE_WANDER), so it does not brake");
+                world::drive_on(m, ped, car, speed.max(5.0));
+            } else {
+                world::cruise_speed(m, ped, speed.max(5.0));
+            }
+        } else if v.seat != -1 || !seated {
+            self.driving_on = None;
         }
         self.follow(m, car, v);
     }

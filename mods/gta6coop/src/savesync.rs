@@ -1752,6 +1752,10 @@ impl Feature for SaveSync {
         NATIVES
     }
 
+    fn experimental(&self) -> bool {
+        true
+    }
+
     fn describe(&self) -> String {
         format!(
             "{}; saves sent {}, received {}, loaded {}",
