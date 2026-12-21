@@ -9,5 +9,6 @@ gta6coop is licensed GPL-3.0-or-later (see [LICENSE](LICENSE)), because it is bu
 | `mods/gta6coop/src/world.rs` (ported, trimmed) | SixM `mods/sixm/src/world.rs`, which includes code from [GotTwoApples](https://github.com/TideOPL/GotTwoApples) by TideOPL | GPL-3.0-or-later |
 | The approach in `partner.rs`, `sync.rs` and `crates/coop-net` (own code, after SixM's design) | SixM `puppets.rs`, `walk.rs`, `scene.rs`, `combat.rs`, `crates/larp-net` | GPL-3.0-or-later |
 | Protagonist model hashes | SixM `mods/sixm/src/ride.rs` | GPL-3.0-or-later |
+| `mods/gta6coop/assets/font_regular.glyphs`, `font_bold.glyphs` (glyphs drawn from the fonts by `tools/make_phone_font.py`) | [DejaVu Sans](https://dejavu-fonts.github.io/) and DejaVu Sans Bold, as matplotlib ships them | Bitstream Vera licence, DejaVu changes public domain ([FONT-LICENSE](mods/gta6coop/assets/FONT-LICENSE)) |
 
 gta6coop is independent. It is not affiliated with SixM, Rockstar Games, Take-Two Interactive or FiveM.

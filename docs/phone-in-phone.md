@@ -126,6 +126,12 @@ In the game: Back now leaves the app, and the rebuilt archive loaded under VODKA
 
 VISE files a picture under the **name64** of its name: the old test card `gta6coop_call_card` had key `0xC7AD5C4A66C00CDE`, and `vicerpf hash name64 gta6coop_call_card` gives the same. So the picture app's image drops its three script bindings and names `TiledTextureId` `gta6coop_screen`, the way Weather's background images name theirs. The mod uploads a 576x1024 test picture under that name with the tile icon: a cyan band at the top, a magenta one at the bottom, and the icon in the middle. It logs `screen picture 'gta6coop_screen' ...`. **In the game (2026-12-21): Weather showed the picture full-screen, the right way up: cyan band at the top, magenta at the bottom, the icon in the middle.**
 
+### Test 11: the menu drawn into the picture
+
+The mod now draws the Co-op app in software (`src/raster.rs`): the same layout as the overlay (`phone_app_layout`), laid out for a 576x1024 "window". It uses glyphs made from DejaVu Sans by `tools/make_phone_font.py`, because ViceHook's Windows fonts can't be shipped. It sends the picture as `gta6coop_screen` whenever the menu changes, at most every other tick. Uploading under the same name replaces the picture and keeps its key (VISE's docs). A picture already on screen may keep the old texture until the game looks the key up again.
+
+When the picture app counts as open: VISE's `phone_screen_state` (slot 76, `vise_gameui_phone_state_v1`, 128 bytes) reports the home screen's focus. The app counts as opened when Weather is focused (kind 3, stock app, id 1578688043) and the phone's select or the game's accept goes down. The menu then opens with the overlay off. It waits for that press to end, reads the game's controls as the overlay does, and keeps play still. On a page below the first, the game's back is switched off so only the menu goes back. Closing: the phone put away, the menu left (Back on its first page, which also leaves the app), or the focus changing. Every change in the focus is logged (`phone focus: ...`), since how it reads while a stock app is open isn't documented. Untested.
+
 ## Recommendation
 
 Spike **A** first. It's the only route today that puts the whole menu on the glass and is drawn by the game. Before writing any drawing code, check two things in the game:
@@ -134,3 +140,339 @@ Spike **A** first. It's the only route today that puts the whole menu on the gla
 2. Upload again under the same name and call `call_update`. Check that the new pixels appear, and how quickly.
 
 If the call screen covers too much, fall back to **D**. It's worth doing anyway as polish for the larp/no-VISE path. Keep **B** in mind for a small native "quick actions" card. **C** is a research project to start only if VISE or others make progress on the write point.
+
+### Test 12: does text change on the phone while it shows? (2026-12-21)
+
+Test 11 in game: Weather opens the picture app and our menu is drawn in it,
+and the menu takes the pad (the log shows up, down, left, accept and back
+reaching it, and accept started hosting). But the phone keeps showing the
+first picture: re-uploading `gta6coop_screen` under the same name replaces
+the texture, but the image on screen never asks for it again. So the menu
+looks frozen, and Back inside a sub-page only steps the (invisible) menu up
+a page, which looks like Back not working.
+
+VISE's docs have no call that makes an image on screen ask again. Its
+`text_set` (slot 74) is documented as words that can change while shown.
+So the picture screen gets a line of text whose label is `GTA6COOP_LIVE`
+(style `WEATHER_APP_TEXT_TITLE`, 40 px from the top), and the mod sets it
+4 times a second to a count and the highlighted row. If it changes live,
+the app can be built from text lines instead of one picture.
+
+Result: the line showed but never changed. Words named by a fixed label are
+read once, when the screen is built, just like the fixed picture name.
+
+### Test 13: the game's own way, a script object's field (2026-12-21)
+
+How the game's apps update: the screen links an element to a field of a
+named object (`UiWeatherApp._locationText`), a script registers that object
+(`_REGISTER_OBJECT`, `N_a6f162820ac173a1(type hash, object)`), writes the
+field and passes the field's address to `_EVENTS_UI_NOTIFY_FIELD_CHANGED`
+(`N_635b9dbec306df1d`). The screen then reads the field again.
+
+Watching those natives in play (uibind.rs):
+
+- `UiTextureDisplayOnly` (fields `_textureDisplayTxd` i64 +0x28,
+  `_textureDisplayTxn` i32 +0x30, registered by `gamemodes`) is never
+  registered in play, so the picture app's own links stay empty.
+- `UiWeatherApp` (0x09d92f7e) is registered the moment the Weather tile
+  opens, still, since the tile's app logic runs whatever screen it shows,
+  and let go (`N_74ec2c525d399f5c(object)`) when it closes. Its fields
+  include `_currentIconTiledTextureId` (i64, +0x30), `_todayIcon…` (+0x40)
+  and `_tomorrowIcon…` (+0x50): the same name64 keys VISE files our
+  pictures under.
+
+So the picture app's image now links `TiledTextureId` to
+`UiWeatherApp._currentIconTiledTextureId`, and the mod:
+
+- opens the Co-op app when Weather's object is registered and closes it
+  when it is let go (no more guessing from button presses; Back at the
+  menu's first page also closes the app in the same press);
+- draws each change of the menu under one of two names in turn
+  (`gta6coop_screen_a`/`_b`), writes the new key into the field and
+  announces it, and puts it back if Weather's script writes its own icon;
+- learns whether the script's field addresses sit 0 or 8 bytes from the
+  registered object pointer from Weather's own announcements (+0x28/+0x2c
+  or +0x34 seen), and writes nothing until it knows.
+
+Result: Weather's object came at open (`UiWeatherApp registered at
+0x264d71b50`), and its script announced +0x34 +0x38 +0x70 +0x78 in the same
+tick, so the fields sit 8 bytes past the registered pointer (the icon field
+at object + 8 + 0x30). The first picture went in with a call to the notify
+native from the mod, and the game froze and crashed at once.
+
+### Test 14: write the field, don't announce it (2026-12-21)
+
+The mod writes our key into the icon field only, and logs what the field
+held first and every announcement Weather's script makes on its object. If
+this doesn't crash, calling the notify native from the mod's context was the
+crash; if the screen shows our picture anyway, or at Weather's next
+announcement, the key is the right kind.
+
+Result: no crash. Our picture showed for a frame or two, then Weather's
+cloud icon replaced it, though the field kept our key (the mod never had to
+put it back). So the screen takes a field's value from the announcement,
+which copies it: Weather's own announcement at open (cloud) arrived after
+the screen first read our key.
+
+### Test 15: announce through the game's own handler (2026-12-21)
+
+`_EVENTS_UI_NOTIFY_FIELD_CHANGED`'s handler (RVA 0x44CC9A0) takes a lock of
+its own, and the function it calls (0x141517f60) checks whether it runs on
+the UI system's own thread and otherwise queues the change. So no outside
+lock is needed. The mod now calls that handler directly from its script
+fiber with a call context like the VM's (arguments at +0, count at +0x10),
+after checking the handler's first bytes, in place of ViceHook's invoker
+(which Test 13 used when it crashed).
+
+Result: the handler wasn't called. Its first bytes at base + 0x44CC9A0
+didn't match, most likely because the mod also asked ViceHook to watch that
+native, and the watch patches the handler. The mod no longer watches the
+notify natives (the 8-byte field offset is now fixed, as Tests 13 and 14
+both measured), checks two pieces of the handler (its start and the
+`movabs rcx, 0x635b9dbec306df1d` at +0x3a), and logs its bytes when they
+don't match.
+
+### Test 16: the handler is hooked by someone else
+
+Result: same frame-then-cloud. The log showed the handler's first bytes are
+`e9 5b 36 9c fb`, a 5-byte `jmp` over `push rsi; push rdi; sub rsp`: another
+VODKA mod (likely VISE) hooks this native, even with ours no longer watching
+it. The rest of the handler is unchanged.
+
+Next: the mod does what the handler does itself, from its pieces, each
+checked against the game file: take the UI lock (`0x140004b40` on
+RVA 0xAAD44E0), call `0x141517f10` with the field address, then let the
+lock go (`0x144d9dab0`).
+
+### Test 17: the handler's pieces from ViceHook's tick
+
+Result: the game froze inside the call (the "sent" line never came). The UI
+lock is a per-thread recursive lock; another thread held it while waiting
+on ours, so ViceHook's tick runs at a point in the frame where the game
+can't take it.
+
+### Test 18: announce on the script thread
+
+The mod now only queues the picture on its tick. A watcher on
+`GET_GAME_TIMER` (scripts call it every frame) writes the key into
+Weather's field and runs the handler's pieces from there, on the script
+thread while scripts run, where they announce their own fields.
+
+Result: no freeze, same flash then cloud. ViceHook refused the watch: the
+mod asked with an old (GTA V) hash for `GET_GAME_TIMER`, not this build's
+(0x582c0998b0981713). Nothing was written or announced, so the flash of
+our menu each time is the screen file's fixed `TiledTextureId` showing
+before the binding takes over. The mod now takes the hash from the native
+table, falling back to `PLAYER_PED_ID` and `GET_ID_OF_THIS_THREAD`.
+
+### Test 19: announce after GET_GAME_TIMER (real hash)
+
+Result: ViceHook took the watch, and the game froze in the announce on the
+script thread too. Next: the watcher reads the UI lock's word first and
+skips the frame when another thread holds it (free is
+0xffffffff_00000000, the owner's thread index is the high half), marks
+each step, and a watchdog thread logs the step an announce is stuck in.
+
+### Test 20: lock check and watchdog
+
+Result: froze, the lock check never fired and the watchdog logged nothing:
+no announce was stuck inside one of its steps. So the freeze is either
+before the steps or after an announce came back, as the screen takes our
+picture.
+
+### Test 21: dry announces first
+
+The first three pictures announce Weather's field as it is (no change),
+about a second apart, then ours goes in. A watchdog line every second for
+15 s after each queue says how many announces (and dry ones) went through.
+
+Result: no freeze. Both dry announces went through on the script thread
+with the UI lock free (`0xffffffff00000000`). Only two pictures were sent
+(a picture is drawn only when the menu changes), so ours never went in.
+The announce is safe; the freezes came after it, with our key.
+
+### Test 22: which key freezes
+
+On a timer from the app's opening: 0.5 s a dry announce, 2.5 s the key of
+the picture the screen file loaded (`gta6coop_screen`), 6 s our latest
+picture's key (freshly uploaded `_a`/`_b`). Each step is logged.
+
+Result: froze at step 2. The watchdog showed the dry announce done, then
+the announce of `gta6coop_screen` stuck in `0x141517f10` (the change
+itself) with the lock taken. The dispatcher (`0x141517f60`) takes a change
+at once on the UI's own thread (`jmp 0x141b1a5a0`) and otherwise copies
+the value into a queue. A real change on the script thread hangs there.
+
+### Test 23: announce from the mod's own thread
+
+The announce runs on a thread of the mod's (every 5 ms while one waits,
+only when the UI lock is free), so the game queues the change for the
+UI's thread. The script-thread watcher only notes the game's ids of the
+script thread and of the UI's thread (UI manager at RVA 0x9E24DA8, +8)
+for the log.
+
+Result: crashed at once, in the copy of the value: `0x141c294f0` asks
+`0x14133bda0` which script memory holds the field, from the running
+script's context (null on the mod's thread: "read 0x50"). So an announce
+must run while the script that owns the object (`gamemodes`) runs; inside
+another script's `GET_GAME_TIMER` (Test 22) the lookup hangs. The mod's own
+thread no longer announces.
+
+`0x14133bda0` reads the thread's game allocator (`[TLS block + 0x1470]`)
+to find the allocation the field is in; the mod's thread has none. It
+isn't script-specific.
+
+### Test 24: where the change hangs
+
+Announces are back on the script thread (Test 22's setup, same timed
+steps). If one doesn't come back in 2 s, the watchdog pauses that thread,
+logs its RIP and the return addresses on its stack (as game RVAs or
+module+offset), and lets it go, up to three times.
+
+Result: froze in step 2 as expected, but the stack read was another
+thread's (an idle game worker): every thread calling `GET_GAME_TIMER`
+overwrote the noted id, and several do. Scripts run on more than one
+thread. Next run notes the thread only as it starts an announce, and
+scans 32 KB of its stack.
+
+### Test 25
+
+Result: froze in step 2. The announcing thread showed no frames of the
+mod's: it was a game worker idling in the job system's wait
+(`game+0x71bfd40` via `game+0x221c3c2`). Scripts run as fibers on worker
+threads, and the change parks the script's fiber to wait on something.
+Next run saves the fiber's stack pointer before the change and dumps the
+return addresses below it (the parked frames inside the change).
+
+### Test 26
+
+Result: froze in step 2; the memory below the fiber's saved stack pointer
+was not readable, so no frames. Next run logs that memory's region and
+the callers above the pointer (whose stack the announce ran on).
+
+### Test 27: the snapshot
+
+A full dump of the frozen game (`cdb -pv`, `.dump /ma`, to E:) settled it:
+
+- `vise.log` at the second of the announce: `[ViceHook] native watcher
+  faulted and was dropped`. The change faulted on game script worker
+  0x6344, ViceHook caught it and unwound past our code, and the UI lock
+  (`game+0xAAD44E0`) stayed held: word `0x00006344_00000002`.
+- ViceHook's thread 0x2374, running our mod's tick inside `nativeCall`,
+  waits forever in the lock's take (`game+0x4bd6`): the freeze.
+- The UI manager has no owner thread (`[mgr+8] = -1`), so the change
+  always queues, and queueing looks the field up through the thread's
+  current allocator (`[game TLS + 0x1470]`, read unchecked at
+  `0x14133bdd1`). The worker had none; 0x2374 (inside a native call) and
+  one other game thread had `0x115d25190`.
+- larp swaps every `mov rax, gs:[0x58]` in the game for a call to a
+  helper returning `gs:[0x58] + 0x70`: the game's TLS block is slot 14,
+  not slot 0, so every earlier read of "the game's thread id" by the mod
+  (and the "UI's thread" values in Tests 19–26) was of the wrong block.
+
+Next run reads the block through larp's helper, announces only on a
+thread whose current allocator is set (counting the chances passed
+over), and watches all three per-frame natives.
+
+### Test 28
+
+Result: the thread data read through larp's helper gives real game ids
+(the announce ran on 0x124c, script thread 0x124c), and that thread had
+an allocator (0 chances passed over), yet the change still faulted
+(`vise.log`: watcher faulted and dropped, the second of step 2). So the
+allocator was not the whole story. Next run adds a vectored exception
+handler that, on the announcing thread mid-announce only, notes the
+fault (code, rip, address, registers, game frames on the stack), gives
+the UI lock back, and lets the fault go on to ViceHook: the game should
+not freeze, and the log names the faulting instruction.
+
+### Test 29
+
+Result: no freeze or crash. The fault was caught: `0xc0000005` at
+`game+0x133c1c8`, `rcx = 0xd5630d2510683c10` (our key with its tag bits
+cleared). The change looks up which heap block holds the field
+(`0x133c160` walks block headers from a per-page table); it walked
+onto the field itself (`rax = r8 = the field`) and read our key as a
+block header. In the snapshot the "object" and everything near the
+field is zeros: the field is script memory, not a heap object, and the
+lookup isn't meant for it. Announcing into Weather's script fields from
+outside is parked.
+
+## A Co-op app of its own (2026-12-21)
+
+Goal: a tile of its own (not Weather), and room for more custom apps.
+The plan that scales: one "host" screen in the phone files that every
+custom tile (VISE `phone_app_add`, one call per app) opens, showing the
+picture of whichever tile was opened. Routing and live pictures are then
+solved once.
+
+### Test 30: what VISE's own tile opens
+
+With `TILE_TEST` on (`phone.rs`), opening the Co-op tile draws nothing
+of ours. The log gets the phone's focus and every UI object the game
+registers or lets go in the next 20 s, so what the game puts up under
+the tile can be seen and named.
+
+**Result (Test 30).** VISE's Co-op tile lands in slot 14 and gets focus (kind 1, app 1279348737), but pressing it opens nothing: the phone stays on the home grid and the game registers no screen object. VISE only reports the press. Why: the phone script (`947d998bd81f7ac1`) asks `f_bfc62` for the pressed app's link hash, and for an id it doesn't know that returns 0, so no screen is opened.
+
+## Test 31: every custom tile opens the picture app
+
+`f_bfc62` is a binary search over the stock app ids. VISE's ids (0x4C415001 and up, 1279348737+) all fall in the leaf between 626544054 and 1493973799, whose "unknown app" exit is the `jmp` at code offset 0xbfe03 (to 0xc0099, return 0). `tools/rpf/phone_picture_app.py` now points that jump at the picture app's case (0xbff43, link `to_app_texture_display_only` 0x764C2EEE): a 4-byte operand change at file offset 0xbff85 of the stored script (`e1 5e a7 b6` → `f3 f1 a7 b6`, the operand coding from vicerpf's FORMAT.md), as a vicerpf `.patch.json` guarded by the script's SHA-256. Only ids no app uses reach that exit, so stock apps are unchanged, and **every** VISE tile now opens the one host screen: the base for any number of custom apps (the mod tells them apart with VISE `app_poll`).
+
+The Weather launcher swap is gone: Weather is Weather again. The picture app's screen keeps Weather's Back behavior and shows `gta6coop_screen` by fixed name (no bindings, as in Test 10). With `TILE_TEST` on, the mod uploads the menu as `gta6coop_screen` once when the tile lands and again each time the tile opens, and the Weather path is off. `vicerpf mod check`: 0 errors. Untested in game.
+
+**Result (Test 31).** The patched script was served (`vicerpf_mods.log` shows `story000_script.rpf` read from the mods folder, and the extracted script has `f3 f1 a7 b6` at 0xbff85), but the Co-op tile still opened nothing; Weather was normal again. The press never reached `f_bfc62`. The handler (around 0x1d720d) takes the focused app (`this+0xb8`) for `LaunchFocusedApp`, then returns if the app is in the set at `this+0xa0` or **not** in the set at `this+0xa8` (the apps the player has). VISE's ids are never in it. Also, `menu_picture` gives nothing while the overlay has never drawn the menu (no panel yet), so only the picture sent at load was up.
+
+## Test 32: let unknown apps past the ownership check
+
+A second byte patch: the `ret` after that check (code 0x1d72ad, file 0x1d742d, `50 62`) becomes `nop` (opcode 0, `00 00`). The earlier gate at 0x1d7230 already lets our id through (it pushes true for any app but 626544054 / -983591272). A tile has to be on the phone to have focus, so in play only VISE's tiles gain from this. `vicerpf mod check`: 0 errors. Untested.
+
+**Result (Test 32).** Both patches were in the served script (checked by extracting it again), and the tile still opened nothing: VISE reported 14 opens, and the game registered no screen. If the script had got `LaunchFocusedApp` at all, it would now have gone past every check read so far, so the press most likely never reaches the script: VISE takes presses on its own tiles (it reports them through `app_poll`, and its guide says native apps "cannot be opened" from it). VISE's strings include `[io] %s: AppFocused %d`, so it watches the launcher's events. Not proven: the start of the handler (0x1d70d1 to 0x1d71ae) has other early returns that weren't followed.
+
+Useful find: in the handler, an event that is not `LaunchFocusedApp` is read as "open the app whose id is this event's name hash" (0x1d7226). So a CELLPHONE script event named by an app id opens that app. If the mod could send one (named 302610546, the picture app) when VISE reports our press, every custom tile could open the host screen without VISE's tile doing it. What's needed: the game's function that sends a UI script event, called on the game's own thread (the lesson of Tests 22–29).
+
+## Test 33: catch the event sender in the act
+
+The executable has no names for the UI op types, and reading the event system statically was slow (`N_a1607a446d5b2865`, the script's "listen on a channel" native, takes the UI lock and calls `0x141dd7e70` with the channel hash, a hashed lookup of channel objects). The home screen file (`phone/app_homescreen/screens/homescreen_main`) shows how a press becomes an event: a `uiScreenHotkeyBehavior` "select" on `rage__fwuiInputMessageAccept` with `ScriptEventOp { EventChannel CELLPHONE, HashParameter LaunchFocusedApp }`. Other ops there send `LaunchSuggestionsView`, `TEMP_EXIT_SCREEN` and `SELECT_WIDGET` the same way.
+
+`src/evtrace.rs` (on while `TILE_TEST` is): the first time the home screen is up, it scans committed read-write memory for the word 0xE15DE0A1 with 0xC44A10D7 within 32 bytes (the loaded op), logs each candidate with 64 bytes around it, and puts hardware read/write watches (DR0-DR3, 4 bytes) on up to four of them in every thread, for 3 minutes. Its exception handler notes each hit (thread, RIP, rcx/rdx/r8/r9/rax, the game's return addresses on the stack) and continues; a reporter logs them. Pressing Select on a stock tile should trip the watch inside the code that runs the op, which leads to the sender.
+
+**Result (Test 33).** The search took 109 s (too slow: the next build only searches private memory and logs progress) and found one op at 0x130c1e680: `[class pointer 0x7fff1bc20af0, CELLPHONE, LaunchFocusedApp]`, with the next op (`CELLPHONE`, 0x42AB4B87) right after it. Opening each stock app tripped the watch once (14 hits), always at **game+0x22f8f5e**, on worker threads. That function (start 0x1422f8eb0, the op in `rsi`, channel at op+8, hash at op+0x10) builds a 24-byte event on the stack and sends it:
+
+- `0x141b96570(ev, x)`: ev+0 = x (an input kind hash from `0x142a52a70`), clears +4..+0x14
+- `0x144035020(ev, x)`: ev+4 = x
+- `0x1411cf120(ev, hash)`: **ev+8 = the op's hash** (what the phone script reads: `sfld.i32 02 08`)
+- `0x144035030(ev, x)`: ev+0x10 = x
+- **`0x141b96760(dispatcher, channel, &ev)`**, the dispatcher being the global at game+0x74FC240 (loaded by `mov rdi, [rip+0x5203345]` at 0x1422f8ef4).
+
+The sender reads the game's TLS (it checks a field at +0x1478), takes the dispatcher's lock (`dispatcher+8`, the same lock routine as the UI lock), then either calls the channel's listeners or queues the event. It runs on ordinary worker threads, so any game thread with the game's TLS can send.
+
+## Test 34: our tile sends "open the picture app"
+
+When VISE reports a press on the Co-op tile, the mod queues `CELLPHONE` with hash 302610546 (the picture app's id; event `{0, 0, 302610546, 0, 0, 0}`). `uibind`'s `GET_GAME_TIMER` watcher sends it on the next script thread that has the game's allocator, after checking the sender's first bytes and the dispatcher load. The phone script takes a hash that isn't `LaunchFocusedApp` as "open this app" (0x1d7226), and the ownership patch lets the hidden picture app through. The Test 33 watch is off (`EVENT_WATCH`).
+
+**Result (Test 34).** Seven presses, seven events sent on the script thread (`phone event sent ... 7 in all`), no crash, nothing opened.
+
+**Result (Test 35).** The tile sent Weather's id (1578688043) instead: Weather didn't open either (its own tile still did). So the phone script doesn't act on our event at all, whatever the app: the difference is in how we send, not in the picture app.
+
+## Test 36: the game's event and ours side by side
+
+An execute watch (DR0, RW 00, LEN 00, resumed with the RF flag) on the sender's first instruction, game+0x1b96760, in every thread for 3 minutes, from the first time the home screen is up (`SENDER_WATCH`). For each `CELLPHONE` send (edx) it notes the thread, the dispatcher (rcx), the event's 24 bytes (r8), the thread's game TLS field at +0x1478 (the sender takes a different path without it), and the game's return addresses. Opening a stock app and then pressing the Co-op tile logs the game's event and ours one after the other.
+
+**Result (Test 36).** Thirteen `CELLPHONE` sends logged, all to dispatcher 0x7ffefc97bc28:
+
+- Focus moves send `[0x984750E7, slot, app id, 0xC5A04DC4, 0, 0xC5A04DC4]`, from `game+0x233a7c4`. Our tile's focus was one of them: `[0x984750E7, 14, 0x4C415001, ...]`. So the script's focused app (`this+0xb8`) is VISE's id.
+- Select sends `[0xB841988C, 0, LaunchFocusedApp, 0, 0, 0]` from `game+0x22f8f95`. **One came right after our tile got focus** (event 10): VISE doesn't swallow the press. The script got `LaunchFocusedApp` with our id focused and still opened nothing, so something past the checks read so far turns VISE's id down (Tests 31-32's patches weren't enough).
+- Ours: `[0, 0, 1578688043, 0, 0, 0]` from the script thread, with game TLS +0x1478 = 0x13258e8c0. Every game Select send had +0x1478 = 0 (the sender's queue path); focus sends had both.
+
+## Test 37: our event sent like a press
+
+Word 0 is now 0xB841988C, and the script thread's TLS +0x1478 is cleared for the call (put back right after), so the sender queues it as it does a press. Still Weather's id, to see whether the phone acts on it.
+
+**Result (Test 37).** Pressing the Co-op tile opened **Weather**. Our event works once it is sent like a press: word 0 = 0xB841988C and game TLS +0x1478 cleared for the call, so the sender queues it.
+
+## Test 38: the picture app
+
+The same send with the picture app's id (302610546), the event watch off. The script patches from Tests 31-32 (unknown-app jump to the picture case, ownership `ret` → nop) stay in the `gta6coop-phone` mod.
+
+**Result (Test 38).** Pressing the Co-op tile opened the picture app with our picture: **Co-op is its own app on the phone**, through the phone's own app screen, with Weather untouched. The route for any custom tile: VISE reports the press (`app_poll`), the mod sends `CELLPHONE` with the picture app's id like a press (`uibind::send_phone_event`), and the patched phone script opens `app_texture_display_only`, which shows the VISE picture named by its fixed TiledTextureId.

@@ -493,7 +493,7 @@ unsafe extern "system" {
 }
 
 /// `name+offset` when `at` is inside a loaded module other than the game.
-fn module_of(at: usize) -> Option<String> {
+pub(crate) fn module_of(at: usize) -> Option<String> {
     const FROM_ADDRESS: u32 = 0x4;
     const UNCHANGED_REFCOUNT: u32 = 0x2;
     if at < 0x10000 {
@@ -512,8 +512,20 @@ fn module_of(at: usize) -> Option<String> {
     Some(format!("{file}+{:#x}", at - module as usize))
 }
 
+/// The memory region `at` is in: (base, size, state, protect), for logs.
+pub(crate) fn region_of(at: usize) -> Option<(usize, usize, u32, u32)> {
+    let mut info = std::mem::MaybeUninit::<MemoryInfo>::zeroed();
+    // SAFETY: VirtualQuery only fills `info`; any address may be asked about.
+    if unsafe { VirtualQuery(at as *const _, info.as_mut_ptr(), std::mem::size_of::<MemoryInfo>()) } == 0 {
+        return None;
+    }
+    // SAFETY: filled by VirtualQuery.
+    let i = unsafe { info.assume_init() };
+    Some((i.base, i.region_size, i.state, i.protect))
+}
+
 /// Whether `len` bytes at `at` are committed, readable and in one region.
-fn readable(at: usize, len: usize) -> bool {
+pub(crate) fn readable(at: usize, len: usize) -> bool {
     const COMMIT: u32 = 0x1000;
     const READ: u32 = 0x02 | 0x04 | 0x08 | 0x20 | 0x40 | 0x80;
     const GUARD: u32 = 0x100;

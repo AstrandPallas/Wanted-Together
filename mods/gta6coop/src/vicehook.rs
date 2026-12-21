@@ -752,6 +752,73 @@ pub fn menu_in_phone(at: Option<([f32; 4], f32, &str)>) {
     *lock(&IN_PHONE) = at.map(|(rect, aspect, status)| InPhone { rect, aspect, status: cstring(status) });
 }
 
+/// The menu surface is drawn into the phone's picture (`menu_picture`)
+/// instead of on the screen. See `phone.rs`.
+static INTO_PICTURE: AtomicBool = AtomicBool::new(false);
+
+/// What the last picture of the menu drew, to make a new one only when
+/// something changed.
+static LAST_PICTURE: Mutex<Vec<Op>> = Mutex::new(Vec::new());
+
+/// Draws the menu surface into the phone's picture (true), which keeps it
+/// off the screen, or back on the screen (false).
+pub fn menu_into_picture(on: bool) {
+    INTO_PICTURE.store(on, Ordering::Relaxed);
+    lock(&LAST_PICTURE).clear();
+}
+
+/// The menu as the phone app, drawn into a `w` by `h` RGBA picture, with
+/// `status` in its status bar; `None` when the menu isn't up or nothing
+/// changed since the last picture.
+pub fn menu_picture(w: usize, h: usize, status: &str) -> Option<Vec<u8>> {
+    let ops = {
+        let panels = lock(&PANELS);
+        let p = panels[0].as_ref()?;
+        phone_app_layout(p, [0.0, 0.0, 1.0, 1.0], w as f32 / h as f32, status, USING_PAD.load(Ordering::Relaxed))
+    };
+    let mut last = lock(&LAST_PICTURE);
+    if *last == ops {
+        return None;
+    }
+    let px = draw_picture(&ops, w, h);
+    *last = ops;
+    Some(px)
+}
+
+
+/// Whether the menu is on a page below its first (its title has a " > ").
+pub fn menu_nested() -> bool {
+    lock(&PANELS)[0].as_ref().is_some_and(|p| {
+        p.rows.iter().find(|r| r.band == 1).and_then(|r| r.spans.first()).is_some_and(|s| s.text.to_string_lossy().contains(" > "))
+    })
+}
+
+/// Draws the app's operations into a `w` by `h` picture: the window they
+/// were laid out for is the picture.
+fn draw_picture(ops: &[Op], w: usize, h: usize) -> Vec<u8> {
+    use crate::raster;
+    let mut c = raster::Canvas::new(w, h, 0x0000_00FF);
+    let (fw, fh) = (w as f32, h as f32);
+    let xy = |pts: &[f32]| pts.as_chunks::<2>().0.iter().flat_map(|&[x, y]| [x * fw, y * fh]).collect::<Vec<f32>>();
+    for op in ops {
+        match op {
+            Op::Poly(pts, colour) => c.fill_poly(&xy(pts), *colour),
+            Op::Line([x1, y1, x2, y2], width, colour) => c.line([x1 * fw, y1 * fh, x2 * fw, y2 * fh], width * fh, *colour),
+            Op::Text(text, x, y, size, colour, align, font) => {
+                let f = if *font == 2 { raster::bold() } else { raster::regular() };
+                if let Some(f) = f {
+                    c.text(f, text, x * fw, y * fh, size * fh, *colour, *align);
+                }
+            }
+            Op::Icon([x, y, iw, ih]) => {
+                let (size, rgba) = crate::phone::icon_pixels();
+                c.image(rgba, size as usize, size as usize, [x * fw, y * fh, iw * fw, ih * fh]);
+            }
+        }
+    }
+    c.px
+}
+
 /// The app's icon for the header, as ViceHook's texture (0: not made yet,
 /// -1: could not be).
 static ICON_TEXTURE: Mutex<i32> = Mutex::new(0);
@@ -1096,6 +1163,7 @@ fn draw_panels(vh: &Vh) {
     for (surface, panel) in panels.iter().enumerate() {
         let Some(p) = panel else { continue };
         match (surface, phone.as_ref()) {
+            (0, _) if INTO_PICTURE.load(Ordering::Relaxed) => {}
             (0, Some(at)) => match vh.shapes.as_ref() {
                 Some(s) => draw_phone_app(s, p, at),
                 None => draw_in_phone(vh, p, at.rect, &at.status),
@@ -1209,6 +1277,25 @@ mod tests {
         if let Ok(path) = std::env::var("GTA6COOP_DUMP") {
             let lines: Vec<String> = ops.iter().map(|o| format!("{o:?}")).collect();
             std::fs::write(path, lines.join("\n")).unwrap();
+        }
+    }
+
+    #[test]
+    fn the_phone_picture_is_the_app_drawn_on_its_glass() {
+        let ops = phone_app_layout(&settings_page(), [0.0, 0.0, 1.0, 1.0], 576.0 / 1024.0, "Not in a session", false);
+        let px = draw_picture(&ops, 576, 1024);
+        assert_eq!(px.len(), 576 * 1024 * 4);
+        let at = |x: usize, y: usize| [px[(y * 576 + x) * 4], px[(y * 576 + x) * 4 + 1], px[(y * 576 + x) * 4 + 2]];
+        // Round corners leave the corner black; the glass is the app's colour.
+        assert_eq!(at(0, 0), [0, 0, 0]);
+        let glass = app_colour::GLASS.to_be_bytes();
+        assert_eq!(at(288, 1000), [glass[0], glass[1], glass[2]]);
+        // The highlighted row is drawn somewhere down the left edge.
+        let pick = app_colour::PICK.to_be_bytes();
+        assert!((0..1024).any(|y| at(30, y) == [pick[0], pick[1], pick[2]]));
+        // GTA6COOP_PICTURE=path writes the picture as raw RGBA, 576x1024.
+        if let Ok(path) = std::env::var("GTA6COOP_PICTURE") {
+            std::fs::write(path, &px).unwrap();
         }
     }
 

@@ -1,22 +1,28 @@
-"""Builds the phone change for the Co-op screen: the home screen's Weather tile
-opens the game's own picture-only app (app_texture_display_only) instead.
+"""Builds the phone change for the Co-op app: tiles of our own open the game's
+picture-only app (app_texture_display_only), which shows our picture.
 
-The phone's launcher (ui_content.rpf/phone/phone_launcher.zmt, RBF0) links
-the home screen to each app's state by the state's ID. The IDs of the
-Weather state and the picture app's state are swapped, so "to_app_weather"
-lands on the picture app (and "to_app_texture_display_only" on Weather).
+VISE's own tiles (phone_app_add) land on the home screen, but pressing one
+opens nothing: the phone script (gamemodes, 947d998bd81f7ac1) asks f_bfc62
+for the app's link, and for an id it doesn't know that returns 0. VISE numbers
+its tiles 0x4C415001, 0x4C415002, ..., which fall in one leaf of f_bfc62's
+search (between 626544054 and 1493973799). That leaf's "unknown app" exit,
+`jmp` at code offset 0xbfe03, is pointed at the picture app's case (0xbff43,
+link 0x764C2EEE) instead: a byte patch of two bytes (vicerpf `.patch.json`,
+guarded by the program's SHA-256). Only ids no app uses reach that exit, so
+stock apps are untouched, and every VISE tile opens the one picture app: the
+host screen for any number of custom apps.
+
 The picture app's screen has no Back button of its own (a script closes it
 when a mission is done with it), so Weather's Back behavior (the CELLPHONE
 EXIT script event) is copied onto it. Its image is bound to fields a script
-fills (UiTextureDisplayOnly._textureDisplay*); those bindings are replaced
-by a fixed TiledTextureId, "gta6coop_screen", the picture the co-op mod
-uploads through VISE (filed under the name64 of its name). That screen grows, so the archive is
-rebuilt and its signature no longer holds: the game takes it only through
-vicerpf's mod loader (vicerpf_mods.dll), which turns the check off.
+fills (UiTextureDisplayOnly._textureDisplay*); those bindings are dropped for
+a fixed TiledTextureId, "gta6coop_screen", the picture the co-op mod uploads
+through VISE (filed under the name64 of its name). That screen grows, so the
+archive is rebuilt and its signature no longer holds: the game takes it only
+through vicerpf's mod loader (vicerpf_mods.dll), which turns the check off.
 
 The result is a vicerpf mod, "gta6coop-phone", installed into VODKA's mods
 folder with `vicerpf mod install`. The game's files are not touched.
-vise-vfs's archive override crashed the game on launch, so it isn't used.
 
   python phone_picture_app.py <game folder> <vicerpf.exe> <work folder> [<VODKA mods folder>]
 """
@@ -27,12 +33,8 @@ from pathlib import Path
 import rbf
 
 ARCHIVE = "data/ui/ui_content.rpf"
-# phone/phone_launcher.zmt, as the archive lists it: by its name64 (vicerpf's
-# name list doesn't have the name).
-LAUNCHER = "9645f8a2a96c09f2.zmt"
 PICTURE_SCREEN = "phone/app_texture_display_only/screens/app_texture_display_only_main.zmt"
 WEATHER_SCREEN = "phone/app_weather/screens/app_weather_main.zmt"
-WEATHER = "app_weather"
 PICTURE = "app_texture_display_only"
 
 
@@ -43,17 +45,22 @@ def run(*args):
     return r.stdout
 
 
-def swap_ids(xml_root):
-    """Swaps the IDs of the Weather and picture app states; returns how many
-    IDs were changed (two in build 1.0.2.1)."""
-    swap = {WEATHER: PICTURE, PICTURE: WEATHER}
-    changed = 0
-    for i in xml_root.iter("ID"):
-        texts = list(i.iter("rbf-text"))
-        if len(texts) == 1 and texts[0].text in swap:
-            texts[0].text = swap[texts[0].text]
-            changed += 1
-    return changed
+# The phone script and the jump patched in it (see the top).
+SCRIPT = "pack/story000/story000_script.rpf/6f50e302767e8a04.rpf/947d998bd81f7ac1.zscript"
+SCRIPT_SHA256 = "ece274f74d3cdec22d66b61661f7b91d41b5149b18b7354c52a9b04b04557f58"
+# The jump's i32 at file offset 0xbff85 (code at 0x180, the jmp at 0xbfe03,
+# its operand 2 bytes in), coded as the file stores it: 0x294 (to 0xc0099,
+# "no app") becomes 0x13e (to 0xbff43, the picture app).
+# The press handler (around 0x1d720d) first checks that the focused app is
+# one the player has (the set at this+0xa8) and returns if not: VISE's ids
+# never are. The `ret` at code offset 0x1d72ad (file 0x1d742d) becomes a
+# `nop` (opcode 0, two zero bytes), so an app outside that set goes on to be
+# opened. Its tile has to be on the phone for it to have focus, so in play
+# that is only a VISE tile.
+SCRIPT_PATCHES = [
+    {"offset": 0xBFF85, "find": "e1 5e a7 b6", "replace": "f3 f1 a7 b6"},
+    {"offset": 0x1D742D, "find": "50 62", "replace": "00 00"},
+]
 
 
 def add_back(picture_root, weather_root):
@@ -71,9 +78,10 @@ def add_back(picture_root, weather_root):
 SCREEN_PICTURE = "gta6coop_screen"
 
 
+
 def show_our_picture(picture_root):
-    """Gives the screen's image our picture by name, in place of the script
-    bindings (as Weather's background images name theirs)."""
+    """Drops the image's script bindings and names our picture as its fixed
+    TiledTextureId, the way Weather's background images name theirs."""
     import xml.etree.ElementTree as ET
     images = [i for i in picture_root.iter("Item") if i.get("type") == "UIImage"]
     if len(images) != 1:
@@ -105,17 +113,15 @@ def main(argv):
     # The archive itself, then the launcher out of it.
     run(vicerpf, "extract", game / "data.rpf", "-p", "*ui_content.rpf", "-o", work / "archive")
     archive = work / "archive" / "data.rpf" / ARCHIVE
-    original = extract_one(vicerpf, archive, exe, LAUNCHER, work / "launcher")
-    version, root = rbf.load(original)
-    x = rbf.to_xml(root)
-    changed = swap_ids(x)
-    if changed != 2:
-        raise SystemExit(f"expected two state IDs to swap, changed {changed}")
-    # A vicerpf mod with the one file, packed as loose files.
+    # A vicerpf mod, as loose files. Weather keeps its own state now.
     mod = work / "mod"
-    launcher = mod / "data.rpf" / ARCHIVE / LAUNCHER
-    launcher.parent.mkdir(parents=True, exist_ok=True)
-    launcher.write_bytes(rbf.dump(version, rbf.from_xml(x)))
+    if mod.exists():
+        import shutil
+        shutil.rmtree(mod)
+    patch = mod / (SCRIPT + ".patch.json")
+    patch.parent.mkdir(parents=True, exist_ok=True)
+    import json
+    patch.write_text(json.dumps({"sha256": SCRIPT_SHA256, "patches": SCRIPT_PATCHES}, indent=2))
     # The picture app's screen, with Weather's Back behavior.
     pv, picture = rbf.load(extract_one(vicerpf, archive, exe, PICTURE_SCREEN, work / "screens"))
     _, weather = rbf.load(extract_one(vicerpf, archive, exe, WEATHER_SCREEN, work / "screens"))
@@ -126,7 +132,7 @@ def main(argv):
     screen.parent.mkdir(parents=True, exist_ok=True)
     screen.write_bytes(rbf.dump(pv, rbf.from_xml(px)))
     run(vicerpf, "mod", "init", mod, "--name", "gta6coop-phone", "--game", game)
-    print(f"built {mod}: {WEATHER} opens {PICTURE}, which has a Back button and shows {SCREEN_PICTURE}")
+    print(f"built {mod}: VISE's tiles open {PICTURE}, which has a Back button and shows {SCREEN_PICTURE}")
     if len(argv) == 4:
         said = run(vicerpf, "mod", "install", game, mod, "--mods", argv[3])
         print(said.strip())
