@@ -256,6 +256,14 @@ pub(crate) fn build_menu(ui: &mut larp_mod_api::menu::Ui, c: &mut Coop, actions:
                 actions.push(Action::Set(Set::PhoneScreen(None)));
             }
             ui.info(if settings.phone_screen.is_some() { "Set by hand" } else { "Automatic" }, phone::rect_text(start));
+            // Research for drawing the app on the phone's own screen: see
+            // docs/phone-in-phone.md.
+            if ui.button("Test: paint the phone's screen") {
+                actions.push(Action::PhoneGlassTest);
+            }
+            if ui.button("Test: open the picture app") {
+                actions.push(Action::PhonePictureAppTest);
+            }
         });
         ui.submenu("Experimental probes (save first)", |ui| {
             let mut i = companion::Perschar::ALL.iter().position(|p| *p == settings.companion_perschar).unwrap_or(0);

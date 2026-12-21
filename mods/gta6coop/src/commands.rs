@@ -48,6 +48,10 @@ pub(crate) enum Action {
     LogNew,
     Mark(String),
     Dump,
+    /// Paints the render ids the phone script uses, to find the phone's screen.
+    PhoneGlassTest,
+    /// Starts or stops the call-screen test card (`callcard.rs`).
+    PhonePictureAppTest,
     /// A whole `mod coop` command typed into the menu (where there is no
     /// console, as under ViceHook): parsed and run by the menu.
     Typed(String),
@@ -55,7 +59,7 @@ pub(crate) enum Action {
 
 /// The first words of the built-in commands; any other first word goes to
 /// the features.
-const BUILT_IN: &[&str] = &["fieldtest", "field-test", "punch", "set", "status", "host", "join", "leave", "role", "name", "code", "sync", "rule", "hud", "reset", "unstick", "selftest", "self-test", "test", "tp", "mark", "dump", "log"];
+const BUILT_IN: &[&str] = &["fieldtest", "field-test", "punch", "set", "status", "host", "join", "leave", "role", "name", "code", "sync", "rule", "hud", "reset", "unstick", "selftest", "self-test", "test", "tp", "mark", "dump", "log", "phone"];
 
 const USAGE: &str = "mod coop [status | set <setting> <value> | punch host <friend ip> | punch join <host ip> | bring | accept | decline | catchup | ping | say <n> | give health|ammo|weapon | wheel | switch | spectate on|off | host [port] [code] | join <address[:port]> [code] | leave | role jason|lucia|auto | name <name> | code <code>|none | sync on|off | rule ff|wanted|revive|money on|off | hud on|off | reset | selftest | fieldtest [stop | learn car|police] | missions [status|now|list|tag <hex> mission|ambient|unknown [name]|name <hex> <name>] | companion [status|off|watch|drive|probe] | probe auto|stop|traffic|generators|clothes|native ... | objects [status|on|off|booms on|off|spawn on|off] | tp | mark [note] | dump | log [level <error|warn|info|debug|trace> | tail [lines] | new | send [last|current]]]";
 
@@ -93,6 +97,9 @@ pub(crate) fn parse_command(args: &str) -> Result<Action, String> {
         ["tp"] => Action::GoToPartner,
         ["mark", rest @ ..] => Action::Mark(rest.join(" ")),
         ["dump"] => Action::Dump,
+        ["phone", "glass"] => Action::PhoneGlassTest,
+        ["phone", "picture"] => Action::PhonePictureAppTest,
+        ["phone", ..] => return Err("phone glass: paints the render ids the phone script uses, to find the phone's screen; phone picture: adds a tile that opens the game's picture-only phone app (again to remove it)".into()),
         ["log", "send", ..] => Action::Feature(words.iter().map(|w| (*w).to_owned()).collect()),
         ["log"] => Action::LogInfo,
         ["log", "level", l] => Action::LogLevel(Level::parse(l).ok_or_else(|| "log level error, warn, info, debug or trace".to_owned())?),
@@ -277,6 +284,8 @@ pub(crate) fn run(m: &Mod, action: Action) -> Result<String, String> {
             c.features.spectate.reset(m, Some(me));
             Ok(c.team.reset_player(m, me))
         }
+        Action::PhoneGlassTest => c.phone.start_glass_test(m),
+        Action::PhonePictureAppTest => c.phone.toggle_picture_app_test(),
         Action::SelfTest => {
             if c.selftest.is_some() {
                 return Err("the self-test is already running".into());

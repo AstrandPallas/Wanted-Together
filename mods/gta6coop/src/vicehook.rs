@@ -81,9 +81,30 @@ struct Vh {
     game_version: extern "C" fn() -> u32,
     /// Newer than ViceHook 0.3.2.
     pad: Option<extern "C" fn(*mut VhPad) -> i32>,
+    /// `nativeWatch` (ViceHook 0.10.0 and later).
+    watch: Option<extern "C" fn(u64, NativeWatcher) -> i32>,
+    base: Option<extern "C" fn() -> usize>,
     /// Fonts, shapes and pictures (VISE's ViceHook and other newer ones),
     /// for drawing the menu as a phone app.
     shapes: Option<Shapes>,
+}
+
+/// ViceHook's `NativeWatcher`: the native's id, the script's argument
+/// cells and how many, and the result cells (null for none). Called on the
+/// game thread that made the call, right after it: it must return at once,
+/// call no natives and write nothing through its pointers.
+pub type NativeWatcher = extern "C" fn(id: u64, args: *const u64, argc: i32, ret: *const u64);
+
+/// Where the game's image is loaded (its RVAs are offsets from here).
+pub fn game_base() -> Option<usize> {
+    vh().and_then(|v| v.base).map(|f| f()).filter(|&b| b != 0)
+}
+
+/// Has `watcher` told of each call a game script makes to native `id`
+/// (`nativeWatch`). False without ViceHook 0.10.0+, or when ViceHook
+/// refuses it. Call from the script fiber; a reload forgets the watchers.
+pub fn watch_native(id: u64, watcher: NativeWatcher) -> bool {
+    vh().and_then(|v| v.watch).is_some_and(|f| f(id, watcher) != 0)
 }
 
 /// The overlay extensions in ViceHook's `main.h`.
@@ -243,6 +264,10 @@ fn resolve(module: Module) -> Option<Vh> {
         game_version: f!(c"getGameVersion"),
         // SAFETY: as above.
         pad: get(module, c"getPadState").map(|p| unsafe { std::mem::transmute::<*mut c_void, extern "C" fn(*mut VhPad) -> i32>(p) }),
+        // SAFETY: as above (0.10.0 and later).
+        watch: get(module, c"nativeWatch").map(|p| unsafe { std::mem::transmute::<*mut c_void, extern "C" fn(u64, NativeWatcher) -> i32>(p) }),
+        // SAFETY: as above: `uintptr_t getGameBase(void)`.
+        base: get(module, c"getGameBase").map(|p| unsafe { std::mem::transmute::<*mut c_void, extern "C" fn() -> usize>(p) }),
         shapes: shapes(module),
     })
 }

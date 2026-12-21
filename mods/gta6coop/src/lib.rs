@@ -30,6 +30,7 @@ mod mission_sync;
 mod missions;
 mod moves;
 mod objects;
+mod glass;
 mod phone;
 mod probe;
 mod report;
@@ -262,7 +263,7 @@ fn main(m: Mod) {
     m.on_unload(move || {
         dlog!(Info, "mod", "unloading (the game is closing, or a new build was copied in)");
         if let Some(mut c) = coop().take() {
-            c.phone.unload();
+            c.phone.unload(&u);
             end_session(&u, &mut c, "the mod unloaded");
         }
         debug::close("the mod unloaded");
@@ -462,6 +463,7 @@ fn check_natives(m: &Mod, c: &Coop) {
     let mut all: Vec<(&str, u64)> = world::NATIVES.to_vec();
     all.extend_from_slice(sync::NATIVES);
     all.extend_from_slice(phone::NATIVES);
+    all.extend_from_slice(glass::NATIVES);
     all.extend_from_slice(moves::NATIVES);
     for f in c.features.all_ref() {
         all.extend_from_slice(f.natives());

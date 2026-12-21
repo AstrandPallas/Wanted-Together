@@ -41,6 +41,10 @@ unsafe extern "system" {
     fn GetProcAddress(module: Module, name: *const c_char) -> *mut c_void;
 }
 
+/// The game's picture-only phone app (`app_texture_display_only`), as the
+/// scripts' app table numbers it.
+const PICTURE_APP_ID: u32 = 302_610_546;
+
 /// `vise_status_t`.
 const VISE_OK: i32 = 0;
 const VISE_ERR_UNAVAILABLE: i32 = 7;
@@ -71,6 +75,7 @@ mod slot {
     pub const PHONE_SCREEN_RECT: usize = 40;
     pub const PHONE_APP_POLL: usize = 45;
     pub const PICTURE_RGBA: usize = 71;
+    pub const PHONE_APP_ADD_CLONE: usize = 47;
     pub const PHONE_OVERLAY_SET: usize = 77;
     /// Entries in the table this module knows (`phone_overlay_set` is the last).
     pub const COUNT: usize = 78;
@@ -107,6 +112,7 @@ type ScreenRectFn = extern "C" fn(*mut c_void, *mut f32, *mut f32, *mut f32, *mu
 type AppPollFn = extern "C" fn(*mut c_void, u32, *mut u32) -> i32;
 type PictureRgbaFn = extern "C" fn(*mut c_void, *const c_char, u32, u32, *const u8, usize, *mut u64) -> i32;
 type OverlaySetFn = extern "C" fn(*mut c_void, u32, i32, *const c_char) -> i32;
+type AppCloneFn = extern "C" fn(*mut c_void, *const c_char, *const c_char, u64, u32, *mut u32) -> i32;
 
 /// The calls this module makes, taken from the table once.
 struct Vise {
@@ -119,6 +125,11 @@ struct Vise {
     app_poll: AppPollFn,
     picture_rgba: PictureRgbaFn,
     overlay_set: Option<OverlaySetFn>,
+    /// `phone_app_add_clone`, when this VISE has it: a tile that opens a
+    /// stock app.
+    app_clone: Option<AppCloneFn>,
+    /// The table's size, for the log.
+    size: u32,
 }
 
 // SAFETY: a pointer and functions of `vise_core.dll`, which stays loaded
@@ -163,6 +174,8 @@ impl Vise {
                 app_poll: std::mem::transmute::<usize, AppPollFn>(need(slot::PHONE_APP_POLL, "phone_app_poll")?),
                 picture_rgba: std::mem::transmute::<usize, PictureRgbaFn>(need(slot::PICTURE_RGBA, "picture_rgba")?),
                 overlay_set: t.entry(slot::PHONE_OVERLAY_SET).map(|a| std::mem::transmute::<usize, OverlaySetFn>(a)),
+                app_clone: t.entry(slot::PHONE_APP_ADD_CLONE).map(|a| std::mem::transmute::<usize, AppCloneFn>(a)),
+                size: t.size,
             })
         }
     }
@@ -218,6 +231,14 @@ const OVERLAY_TOKEN: u32 = 0x436F_4F70;
 const TILE_NAME: &CStr = c"gta6coop";
 const TILE_LABEL: &CStr = c"Co-op";
 const ICON_NAME: &CStr = c"gta6coop_phone_icon";
+/// The picture the phone's picture-only app shows. Its screen file (made by
+/// `tools/rpf/phone_picture_app.py`) names it as its `TiledTextureId`; VISE
+/// files a picture under the name64 hash of its name, as the game looks
+/// that up.
+const SCREEN_NAME: &CStr = c"gta6coop_screen";
+/// The screen picture's size, 9:16 like the phone's glass.
+const SCREEN_W: u32 = 576;
+const SCREEN_H: u32 = 1024;
 /// The icon's side, in pixels.
 const ICON_SIZE: u32 = 256;
 /// The icon, `ICON_SIZE` square, RGBA: `assets/phone_icon.png` as raw
@@ -334,6 +355,8 @@ pub struct Phone {
     /// Why there is no app, as logged last (to log each reason once).
     said: String,
     icon: u64,
+    /// VISE's key of the screen picture, once uploaded.
+    screen: u64,
     tile: Option<u32>,
     /// The menu is up on the phone now.
     showing: bool,
@@ -344,6 +367,10 @@ pub struct Phone {
     seen_menu: u32,
     /// ViceHook's pad buttons logged already.
     seen_pad: u16,
+    /// Research on drawing on the phone's own screen (`glass.rs`).
+    glass: crate::glass::Glass,
+    /// The test tile that opens the game's picture-only app, while it is up.
+    picture_app: Option<u32>,
 }
 
 impl Phone {
@@ -356,6 +383,8 @@ impl Phone {
             return;
         }
         let now = m.tick_count();
+        let phone_open = self.vise.as_ref().map(Vise::is_open);
+        self.glass.tick(m, phone_open);
         if self.vise.is_none() && now >= self.next_try {
             self.next_try = now + RETRY_TICKS;
             match Vise::connect() {
@@ -368,6 +397,12 @@ impl Phone {
         }
         if self.vise.is_none() {
             return;
+        }
+        if let (Some(v), Some(tile)) = (self.vise.as_ref(), self.picture_app) {
+            let mut opened = 0;
+            if (v.app_poll)(v.ctx, tile, &mut opened) == VISE_OK && opened != 0 {
+                dlog!(Info, "phone", "picture app test: its tile was opened ({opened})");
+            }
         }
         if !wanted {
             if self.showing {
@@ -421,6 +456,35 @@ impl Phone {
                 m.capture_input(self.hold > 0);
             }
         }
+    }
+
+    /// Starts the phone screen test (`glass.rs`).
+    /// Adds or removes a test tile that opens the game's own picture-only
+    /// phone app (`app_texture_display_only`, app id 302610546 in the
+    /// scripts' app table): does a clone tile reach an app that isn't on
+    /// the home screen?
+    pub fn toggle_picture_app_test(&mut self) -> Result<String, String> {
+        let Some(v) = self.vise.as_ref() else { return Err("VISE's game UI isn't reachable".into()) };
+        if let Some(tile) = self.picture_app.take() {
+            let s = (v.app_remove)(v.ctx, tile);
+            dlog!(Info, "phone", "picture app test: tile {tile} removed ({s})");
+            return Ok("Picture app test stopped: the test tile is gone.".into());
+        }
+        let Some(clone) = v.app_clone else {
+            return Err(format!("this VISE can't add a tile for a stock app (no phone_app_add_clone; its table is {} bytes)", v.size));
+        };
+        let mut tile = 0;
+        let s = clone(v.ctx, c"gta6coop_picture_app".as_ptr(), c"Co-op picture".as_ptr(), self.icon, PICTURE_APP_ID, &mut tile);
+        dlog!(Info, "phone", "picture app test: phone_app_add_clone for app {PICTURE_APP_ID} gave {s}, tile {tile}");
+        if !(s == VISE_OK || s == VISE_ERR_UNAVAILABLE) || tile == 0 {
+            return Err(format!("VISE didn't add the test tile (status {s}): the picture app may need to be on the home screen first"));
+        }
+        self.picture_app = Some(tile);
+        Ok("Picture app test: a \"Co-op picture\" tile is on the phone's home screen. Open it and see what the phone shows. Press the button again to remove it.".into())
+    }
+
+    pub fn start_glass_test(&mut self, m: &Mod) -> Result<String, String> {
+        self.glass.start(m)
     }
 
     /// Switches off the phone's controls and play's for this frame, so
@@ -481,6 +545,15 @@ impl Phone {
                 return Err(format!("the icon was not taken ({})", status_name(s)));
             }
             self.icon = key;
+        }
+        if self.screen == 0 {
+            let pixels = screen_test_picture();
+            let mut key = 0;
+            let s = (v.picture_rgba)(v.ctx, SCREEN_NAME.as_ptr(), SCREEN_W, SCREEN_H, pixels.as_ptr(), pixels.len(), &mut key);
+            dlog!(Info, "phone", "screen picture '{}' {SCREEN_W}x{SCREEN_H}: {} key 0x{key:016x}", SCREEN_NAME.to_string_lossy(), status_name(s));
+            if s == VISE_OK && key != 0 {
+                self.screen = key;
+            }
         }
         let mut id = 0;
         let s = (v.app_add)(v.ctx, TILE_NAME.as_ptr(), TILE_LABEL.as_ptr(), self.icon, &mut id);
@@ -544,7 +617,11 @@ impl Phone {
     }
 
     /// The mod is unloading: the tile off the phone.
-    pub fn unload(&mut self) {
+    pub fn unload(&mut self, m: &Mod) {
+        self.glass.unload(m);
+        if let (Some(v), Some(tile)) = (self.vise.as_ref(), self.picture_app.take()) {
+            (v.app_remove)(v.ctx, tile);
+        }
         vicehook::menu_in_phone(None);
         if let Some(v) = self.vise.as_ref() {
             v.overlay(false);
@@ -605,6 +682,38 @@ fn for_aspect(rect: [f32; 4], aspect: f32) -> [f32; 4] {
     let k = SIXTEEN_NINE / aspect;
     let [x, y, w, h] = rect;
     [(1.0 - k) / 2.0 + x * k, y, w * k, h]
+}
+
+/// A test picture for the picture-only app: dark blue, a cyan band at the
+/// top and a magenta one at the bottom (to see which way up it is), and the
+/// app's icon in the middle.
+fn screen_test_picture() -> Vec<u8> {
+    let (w, h) = (SCREEN_W as usize, SCREEN_H as usize);
+    let mut px = vec![0u8; w * h * 4];
+    let band = h / 10;
+    for y in 0..h {
+        let c: [u8; 4] = if y < band {
+            [0, 220, 255, 255]
+        } else if y >= h - band {
+            [255, 0, 200, 255]
+        } else {
+            [16, 24, 64, 255]
+        };
+        for x in 0..w {
+            px[(y * w + x) * 4..][..4].copy_from_slice(&c);
+        }
+    }
+    let side = ICON_SIZE as usize;
+    let (left, top) = ((w - side) / 2, (h - side) / 2);
+    for y in 0..side {
+        for x in 0..side {
+            let src = &ICON[(y * side + x) * 4..][..4];
+            if src[3] > 0 {
+                px[((top + y) * w + left + x) * 4..][..4].copy_from_slice(src);
+            }
+        }
+    }
+    px
 }
 
 /// The app's icon: its side in pixels, and its RGBA bytes.
@@ -739,7 +848,12 @@ mod tests {
         assert_eq!(HEADER + slot::PHONE_SCREEN_RECT * 8, 344);
         assert_eq!(HEADER + slot::PHONE_APP_POLL * 8, 384);
         assert_eq!(HEADER + slot::PICTURE_RGBA * 8, 592);
+        let p = screen_test_picture();
+        assert_eq!(p.len(), (SCREEN_W * SCREEN_H * 4) as usize);
+        assert_eq!(&p[..4], &[0, 220, 255, 255]);
+        assert_eq!(&p[p.len() - 4..], &[255, 0, 200, 255]);
         assert_eq!(HEADER + slot::PHONE_OVERLAY_SET * 8, 640);
+        assert_eq!(HEADER + slot::PHONE_APP_ADD_CLONE * 8, 400);
         assert_eq!(std::mem::size_of::<Table>(), 648, "the whole table as VISE's header has it");
         assert_eq!(std::mem::offset_of!(Table, entries), HEADER);
     }
