@@ -454,8 +454,9 @@ pub struct Phone {
     turn: usize,
     shown_key: u64,
     rewrites: u32,
-    /// Whether the tile test's picture went up once the tile landed.
-    screen_sent: bool,
+    /// The Co-op app is up in the phone's picture app: when its tile was
+    /// opened, and whether the phone has left the home screen for it yet.
+    in_app: Option<(std::time::Instant, bool)>,
     /// Test 22: steps done, and when the app opened.
     probe: usize,
     probe_from: Option<std::time::Instant>,
@@ -476,6 +477,8 @@ pub struct Phone {
     uibind: crate::uibind::UiBind,
     /// The test tile that opens the game's picture-only app, while it is up.
     picture_app: Option<u32>,
+    /// The unattended phone probe (`phoneprobe.rs`), when asked for.
+    auto: crate::phoneprobe::PhoneProbe,
 }
 
 impl Phone {
@@ -483,7 +486,14 @@ impl Phone {
     /// the menu on the phone when the tile is opened, and closes it with
     /// the phone. `status` is shown in the app's status bar.
     /// `custom`: the phone's screen as set by hand (thousandths), if it is.
-    pub fn tick(&mut self, m: &Mod, menu: &mut Menu, wanted: bool, custom: Option<[u16; 4]>, status: &str) {
+    /// The unattended phone probe, read at load.
+    pub fn set_auto(&mut self, p: crate::phoneprobe::PhoneProbe) {
+        self.auto = p;
+    }
+
+    /// `free`: this player stands in the world, free roaming (for the
+    /// unattended phone probe).
+    pub fn tick(&mut self, m: &Mod, menu: &mut Menu, wanted: bool, custom: Option<[u16; 4]>, status: &str, free: bool) {
         if !vicehook::active() {
             return;
         }
@@ -503,6 +513,19 @@ impl Phone {
         }
         if self.vise.is_none() {
             return;
+        }
+        if self.auto.active() {
+            let open = self.vise.as_ref().is_some_and(Vise::is_open);
+            let want = self.auto.step(free, open, self.uibind.settings_up());
+            for control in want.hold {
+                crate::phoneprobe::hold(m, control);
+            }
+            if let Some(app) = want.open_app {
+                match crate::uibind::send_phone_event(app) {
+                    Ok(()) => dlog!(Info, "phoneprobe", "asked the phone to open app {app}"),
+                    Err(e) => dlog!(Warn, "phoneprobe", "the phone event can't be sent: {e}"),
+                }
+            }
         }
         if let (Some(v), Some(tile)) = (self.vise.as_ref(), self.picture_app) {
             let mut opened = 0;
@@ -524,15 +547,10 @@ impl Phone {
                 self.say(why);
             }
         }
-        if TILE_TEST && self.tile.is_some() && !self.screen_sent {
-            // Up before the first open, so the picture app finds it then.
-            self.screen_sent = true;
-            self.upload_screen(status);
-        }
         if self.vise.as_ref().is_some_and(Vise::is_open) {
             *lock_in_hand() = Some(std::time::Instant::now());
         }
-        if self.picture_tick(m, menu, status) {
+        if self.picture_tick(m, menu, status) || self.app_tick(m, menu, status) {
             return;
         }
         let Some(v) = self.vise.as_ref() else { return };
@@ -559,8 +577,16 @@ impl Phone {
                 // of ours goes on the phone; what the game puts up is logged.
                 let focus = self.vise.as_ref().and_then(Vise::state).map(|st| st.focus());
                 dlog!(Info, "phone", "tile test: the Co-op tile was opened (focus {focus:?}); the overlay stays off, and every UI object the game registers or lets go in the next 20 s is logged");
-                crate::uibind::trace_objects_for(20_000);
-                self.upload_screen(status);
+                // The menu is opened into the picture (off the screen): the
+                // picture app shows it, sent again whenever it changes.
+                // Until the first goes in, the mod's own file of that name
+                // (gta6coop_screen) is what shows.
+                vicehook::menu_into_picture(true);
+                menu.set_open(m, true);
+                self.in_app = Some((std::time::Instant::now(), false));
+                self.picture_wait = true;
+                self.pictures = 0;
+                self.picture_next = 0;
                 // Test 34: ask the phone script to open the picture app,
                 // as a CELLPHONE event named by its id.
                 match crate::uibind::send_phone_event(OPEN_APP) {
@@ -751,13 +777,66 @@ impl Phone {
     /// (`gta6coop_screen`), sent once per open: the tile test's content.
     fn upload_screen(&mut self, status: &str) {
         let Some(v) = self.vise.as_ref() else { return };
-        let Some(px) = vicehook::menu_picture(SCREEN_W as usize, SCREEN_H as usize, status) else {
-            dlog!(Warn, "phone", "tile test: no menu picture could be drawn");
-            return;
-        };
+        // `None`: the menu isn't up, or nothing changed since the last one.
+        let Some(px) = vicehook::menu_picture(SCREEN_W as usize, SCREEN_H as usize, status) else { return };
         let mut key = 0;
         let s = (v.picture_rgba)(v.ctx, c"gta6coop_screen".as_ptr(), SCREEN_W, SCREEN_H, px.as_ptr(), px.len(), &mut key);
-        dlog!(Info, "phone", "tile test: the menu sent as gta6coop_screen: {} key 0x{key:016x}", status_name(s));
+        self.pictures += 1;
+        if s != VISE_OK || self.pictures <= 3 || self.pictures.is_multiple_of(50) {
+            dlog!(Info, "phone", "Co-op app: menu picture {} sent as gta6coop_screen: {} key 0x{key:016x}", self.pictures, status_name(s));
+        }
+    }
+
+    /// While the Co-op app is up in the picture app: the menu's picture is
+    /// sent again when it changes, the pad drives the menu, and the app is
+    /// over when the phone goes back to a tile, is put away, or the menu
+    /// is left. True while it is up.
+    fn app_tick(&mut self, m: &Mod, menu: &mut Menu, status: &str) -> bool {
+        let Some((since, seen)) = self.in_app else { return false };
+        let Some(v) = self.vise.as_ref() else { return false };
+        let open = v.is_open();
+        // The picture app has no tile: the focus slot is -1 while it is up.
+        let away = v.state().is_some_and(|st| st.focus().3 == -1);
+        let seen = seen || (open && away);
+        self.in_app = Some((since, seen));
+        let why = if !open {
+            Some("the phone was put away")
+        } else if seen && !away {
+            Some("the phone went back to its home screen")
+        } else if !seen && since.elapsed().as_millis() > 3000 {
+            Some("the picture app didn't open within 3 s")
+        } else if !menu.is_open() {
+            Some("the menu was left")
+        } else {
+            None
+        };
+        if let Some(why) = why {
+            dlog!(Info, "phone", "the Co-op app is closed: {why} ({} pictures sent)", self.pictures);
+            self.in_app = None;
+            vicehook::menu_into_picture(false);
+            if menu.is_open() {
+                menu.set_open(m, false);
+            }
+            vicehook::set_game_pad(0);
+            return false;
+        }
+        // The press that opened the app isn't the menu's.
+        if self.picture_wait && !accept_pressed(m) {
+            self.picture_wait = false;
+        }
+        if self.picture_wait {
+            vicehook::set_game_pad(0);
+        } else {
+            self.read_game_pad(m);
+        }
+        for &hash in PLAY_CONTROLS.iter() {
+            m.call(n::DISABLE_CONTROL_ACTION, &Args::new().int(0).uint(hash).bool(false));
+        }
+        if m.tick_count() >= self.picture_next {
+            self.picture_next = m.tick_count() + PICTURE_EVERY;
+            self.upload_screen(status);
+        }
+        true
     }
 
     fn send_picture(&mut self, status: &str) {
@@ -861,6 +940,7 @@ impl Phone {
             dlog!(Info, "phone", "screen picture '{}' {SCREEN_W}x{SCREEN_H}: {} key 0x{key:016x}", SCREEN_NAME.to_string_lossy(), status_name(s));
             if s == VISE_OK && key != 0 {
                 self.screen = key;
+                crate::uibind::set_our_picture(key);
             }
         }
         let mut id = 0;

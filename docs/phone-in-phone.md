@@ -476,3 +476,184 @@ Word 0 is now 0xB841988C, and the script thread's TLS +0x1478 is cleared for the
 The same send with the picture app's id (302610546), the event watch off. The script patches from Tests 31-32 (unknown-app jump to the picture case, ownership `ret` → nop) stay in the `gta6coop-phone` mod.
 
 **Result (Test 38).** Pressing the Co-op tile opened the picture app with our picture: **Co-op is its own app on the phone**, through the phone's own app screen, with Weather untouched. The route for any custom tile: VISE reports the press (`app_poll`), the mod sends `CELLPHONE` with the picture app's id like a press (`uibind::send_phone_event`), and the patched phone script opens `app_texture_display_only`, which shows the VISE picture named by its fixed TiledTextureId.
+
+## Test 39: the live menu in the Co-op app
+
+Test 38 showed the mod's own `gta6coop_screen` file: the menu was never drawn (`menu_picture` needs the menu up, and it was closed). Now the tile press opens the menu into the picture (`menu_into_picture(true)`, off the screen), and while the app is up (`Phone::app_tick`) the menu's picture is sent again under the same name whenever it changes (every 2 ticks at most), the pad drives the menu, and play controls are held. The app ends when the phone goes back to a tile (the focus slot leaves -1), is put away, or the menu is left. Open question: does a picture sent again under the same name change what the picture app shows?
+
+**Result (Test 39).** The real menu showed in the Co-op app, the pad moved it (the log shows the moves and a new picture each time), but the screen stayed on the first picture: VISE's `picture_rgba` under the same name returns the same key (0xd5630d2510683c12) and says ok, and the game keeps showing the texture it loaded first. VISE logs nothing. Back left the menu and closed the app. Two opens also ended early: "the picture app didn't open within 3 s" (the focus slot took longer than 3 s to go to -1).
+
+VISE's own phone apps (`scripts/lib/phone_app.luau`) don't refresh pictures either: their rows and live canvases are drawn as an overlay in the phone's screen rectangle. VISE's core has a picture release (`picture.release_texture`; messages at 0x742c5 and 0xa29c5) and an "existing picture texture" path (0x9bbde) not reachable from the C table slots we know.
+
+## How the game's own apps do menus (Settings, read 2026-12-21)
+
+`phone/app_settings/screens/app_settings_ringtone.zmt`: a scroll viewer holds a stack panel whose `Children` are bound (`PATH_ABSOLUTE`) to the script's list `UiSettingsApp._ringtones`, through a `rage__fwuiUIItemCreatorConversion` that makes one row per list item from the row template `phone/app_settings/controls/list_item_phone_settings_radio_toggle_card`. The row binds its text (`TXT_Item_Text.RawText`), toggle and badge to the item's fields. Its `uiScreenSelectableBehavior` sends a `CELLPHONE` script event on Accept, with the item's `_uniqueId` as `HashParameter`. Its `uiFocusedScriptEventBehavior` sends one on focus. The screen's Back is a hotkey behavior. The phone script owns the data: it makes the items, takes the events, and changes fields, and the UI redraws itself. That is why the stock apps are live. The phone script uses no `DATABINDING` natives (none in 947d998bd81f7ac1): the data are script objects (`UiSettingsApp`) the UI reads directly, as Weather's picture field was (Tests 17-22).
+
+To do the same, Co-op needs:
+1. a screen and row template of ours (the vicerpf mod can ship them, as it ships the picture app's change);
+2. the row events: `CELLPHONE` events through the sender at game+0x1b96760, which Test 36's watch already reads;
+3. the data: a list of row objects that the game's UI can read, kept in step with the menu. This is the hard part. Only game scripts make these objects today. Writing one existing field and announcing it worked (the Weather flash). Making a list of new objects means reversing how script objects and arrays are laid out and registered.
+
+## Test 40: how a live list sits in memory
+
+UI type names hash with case-sensitive joaat: `UiWeatherApp` = 165228414 and `UiTextureDisplayOnly` = 3173891860 (both seen before) check out, so `UiSettingsApp` = 1349051353. When `_REGISTER_OBJECT` is called for that type, the mod logs the type argument's memory and the object's memory. It follows pointers two levels deep. Then it reads the object again every second while it's registered, up to 12 reads, logging only changes. Opening Settings → Ringtone should show the object's `_ringtones` field filling, and the layout of a list and its items (`_uniqueId` = joaat 3653670931, and the row text). The type argument should show whether the UI learns field names and offsets from it.
+
+**Result (Test 40, first run).** No reads: `UiSettingsApp` (0x5068E3D9) was registered when Settings opened (object 0x264a91b28, all zeros at that moment), but the probe read the type argument as a pointer. `_REGISTER_OBJECT`'s first argument is the type's hash itself. Fixed. The type argument has nothing to follow, so the probe now reads only the object, again every second while it's registered.
+
+**Result (Test 40).** `UiSettingsApp` was registered at 0x264d91b28. The first 0x100 bytes there stayed zero for the whole visit, Ringtone list included. Either its fields sit further in, or the registered pointer is not where the script keeps them.
+
+## Test 41: the type records
+
+About 40 `_REGISTER_TYPE` calls at startup each pass a pointer to a 0x18-byte record (they all start with 0x20633f58). The probe follows each record three levels deep and logs those that contain the hash of `UiSettingsApp` (0x5068E3D9) or `UiWeatherApp` (0x09D92C7E). Weather's known field `_currentIconTiledTextureId` at +0x30 is the check: if the record lists field hashes with offsets, it is how the UI finds `_ringtones`. It also logs the 1st, 25th, 50th… record as samples, and reads the Settings object to 0x400.
+
+**Result (Test 41).** 250 `_REGISTER_TYPE` calls: about 175 at startup and the rest as scripts start. Each passes a 0x18-byte record: [type info, function table, 0x18xxxxxxx]. The type info is not in the game exe (0x7fff14…; the game image sits near 0x7ffef5…). It looks like a reflected structure: a 64-bit name at +0x10, and at +0x28 a member table of 16-byte entries (a hash such as 0x5d09fe4c, an offset or size, and flag words). No record held `UiSettingsApp`'s or `UiWeatherApp`'s joaat within three levels, and neither hash, nor `_ringtones` or `_uniqueId`, is in the game exe: the names are kept in another form, in another module. The registered `UiSettingsApp` object read as 1 KB of zeros the whole visit. So the data the Settings screen shows is not kept at the registered address.
+
+Where this leaves the native list. Screen files, row templates and row events are understood and within reach. The row data are objects of the script runtime's own reflected types, in another module and under a naming we can't yet match. Building our own list needs that runtime's type system worked out first. That is a long hunt, several rounds of probes at least, with no sure end.
+
+## Test 42: where the Settings fields really are
+
+While `UiSettingsApp` is registered, the mod also watches `_EVENTS_UI_NOTIFY_FIELD_CHANGED` (`N_635b9dbec306df1d`, the field's address) and its by-hash form (`N_329ee9ee5730da8c`, hash and address). It logs up to 120 calls, each with where the address falls (inside the registered object or elsewhere) and what's there, two levels deep. These natives were left unwatched before because ViceHook's watch changes the handler's first bytes, which the mod's own announce relied on. That announce belongs to the Weather picture path, which is off while `TILE_TEST` is on.
+
+**Result (Test 42, first run).** No freeze. All 120 logs went in 1.6 s, mostly to one structure announced every frame at 0x265350da0 and +8, which is not Settings. Kept:
+- `UiSettingsApp` registered at 0x264d91c18, and its +0x30 was announced at once (the object still reads zero there).
+- A burst of announcements at 0x2653508e8…0x265350902 (offsets 0, 8, 0xc, 0x16, 0x18, 0x19, 0x1a), byte- and word-sized fields. Its +0x30 and +0x38 point to structures that hold what looks like a script runtime array: [type info 0x7fff144c4750, 0, count 1 and element size 8 (0x0000000100000008), 0xa (likely capacity), data pointer]. Objects carry a header [0, flags such as 0x501b / 0xc1 / 0xa023, a 64-bit hash, …, 0x7fff144c3cb0].
+
+Second run: each address is logged twice at most, up to 250 logs.
+
+**Result (Test 42, second run).** The Ringtone list showed up. While rows were moved, the script announced 0x20-byte records in one heap array (0x265325dc8, de8, e08, e28 in that run), one per row:
+
+| Offset | Seen | Likely |
+|---|---|---|
+| +0x00 | 0x10001 on the focused row, 0x10000 on the others | flags: the low bit follows focus |
+| +0x08 | the same pointer in every row (an object with header flags 0xc1) | shared row type or template |
+| +0x10 | 0x3c92fe07 in the low half, the row number (5, 6, 7, 8, 9) in the high half | a list hash and the index |
+| +0x18 | a different 64-bit value per row | the row's `_uniqueId` |
+
+A separate object (0x2653503b8…) changed with them: one field took the focused row's id, another a 32-bit 0x5f4b6e6f beside a row id. The registered `UiSettingsApp` address and the block around it (0x264d9xxxx) were announced often but always read as zero. So the live data sits in the 0x2653xxxxx heap, and its reflected types point into an image at 0x7fff1xxxxxxx.
+
+## Test 43: the whole row list, and whose types they are
+
+The first time an announced address starts two rows of that shape, the mod dumps 0x400 bytes before and after it, 0x20 a line, and names the module of every image pointer it meets. It also reads the shared row pointer deeper. Once, it logs the memory region the registered object is in, and the module that owns the type info 0x7fff144c3cb0 (seen in Tests 41 and 42).
+
+**Result (Test 43, first run).** No row dump: this run's rows were 0x28 bytes, not 0x20 (0x265316bf8, c20, c48…, laid out [flags 0x10000/0x10001, shared pointer, index | 0xdbae6b0f << 32, 0, heap pointer]). So row sizes differ by list, and the detector only knew 0x20. The type-info pointer moved too (0x7fff20633cb0 this run), so the fixed address the probe named (it fell inside nvngx_dlss.dll that run) means nothing. The registered object sits in a 0xbff000-byte committed read-write region, yet reads as zero.
+
+Second run: rows of 0x18 to 0x40 bytes are recognised (two rows sharing their second word, flag words 0x1000x), up to three lists are dumped, and the type info is read from the shared object (+0x20) and named live.
+
+**Result (Test 43, second run).** No list was announced this time: the only changes outside the zero block were the Settings state object (0x2653354fc…: the 0x5f4b6e6f word and a row id, a count 0x56/0x57, a heap pointer, then an array header [type info 0x7fff20634750, 16 and 16, 1 and 8, 0xa]) and the burst of byte flags. Rows are only announced when they change on screen.
+
+## Test 44: name the type-info module without the rows
+
+Every announced field outside the registered block is scanned for image pointers (0x7ff0… to 0x7fff…), and each new one is named by module, up to 40. The first two such fields also get 0x400 bytes before and after dumped. None of it depends on moving through a list.
+
+## Unattended probes: `tools\test.ps1 -PhoneProbe`
+
+Nobody at the keyboard. The script builds, tests and installs, writes `phoneprobe.txt` into the mod's data folder, and starts the game as `-Auto` does, pressing Enter in its window until the mod logs that the player is in the world. The mod (`phoneprobe.rs`) waits 20 s in free roam, holds `INPUT_PHONE` through `SET_CONTROL_VALUE_NEXT_FRAME` until VISE says the phone is out, and sends the CELLPHONE open event for Settings (app 2768156407). It then makes 13 presses (6 `INPUT_CELLPHONE_DOWN`, a `SELECT`, 6 more `DOWN`), waits 4 s, and writes `phoneprobe-result.txt`. The script closes the game and prints the notes and the log lines matching `-ProbeLines` (default `Test 4[0-9]|phoneprobe`). `-CloseGame` first closes a running game.
+
+First run (2026-12-21): every step passed in about 65 s from launch. The phone came out on the first try and Settings opened 2 s later. The held cellphone presses don't seem to move the rows, though: hardly any row changes were announced. Rows will need the CELLPHONE events a real press sends, or ViceHook's pad.
+
+**Result (Test 44).** The type info is in **the game's own image**. Under VODKA the game is loaded as `larp-image-<hash>.dll`, and its pointers are image+0xabc3cb0 (the common object type, in every script object's header) and image+0xabc4750 (the array type). The shared row object's own type pointer is image+0x8fdc8f8. These are RVAs of `game_scarlett_master.exe`, so the code that makes script objects and arrays can be found statically, by what refers to 0xabc3cb0 and 0xabc4750.
+
+Arrays, as the Settings data shows them: [array type, count:u32, capacity:u32, 1:u32, 8:u32 (element size), 0xa, then the elements inline (8-byte pointers or values)]. Counts seen: 16/16, 19/19, 8/8 (with 0x10 and 0x12 after it), 16/1. Several hang off one Settings state block (0x2651227e8 that run: [0x53, a pointer, 1, a pointer, 0x817b2949 with 1, 0x0400000101, …]).
+
+### Static search: what makes the script lists (2026-12-22)
+
+Scripts in `scratchpad/re` (`xrefs.py`, `fn.py`, `show.py`, `calls.py`) scan `game_scarlett_master.exe` for RIP-relative references and calls. The type addresses are in the tail of `.data` (0x67e2000 to 0xabce398) and are filled at run time: 116 code references to 0xabc3cb0, 78 to 0xabc4750, 9 to 0x8fdc8f8. Most sit in one block of code, 0x3dd0000 to 0x3e08000.
+
+The script runtime is a managed one, with type objects, tagged type handles and a per-thread heap:
+
+- **New list**: `0x51a42f0(element type, count)` (393 callers through `0xaeb590(count, capacity, element type)`). It reads the element size from type+0x70 (u16) and the flags from type+0x6c. It allocates through `0x68f130(heap, &list type 0xabc4750, 0x28 + count*size, …)`, where the heap is the thread's own: `gs:[0x58]` → [0] → +0x1470 (next to +0x1478, the field the event sender needs cleared). `0x51a4400` writes the header: +0 the list type, +8 the count, +0xc the capacity, +0x10 the element size, +0x14 flags, +0x18 0xa or the element type's +8, +0x20 the element type. The items start at +0x28, matching what was read in play.
+- **Type handles** are tagged: low bits 1 mean "the built-in list type" (0xabc4750), otherwise the handle with its low 3 bits cleared points at a type object. Type objects live on the runtime's heap (0x18xxxxxxxx in play). Each starts [0, flags such as 0xc1/0x4023/0xa023/0xd023, a 64-bit name hash, …] and carries the common type 0xabc3cb0 at +0x20.
+- **Rows** are objects of the phone script's own classes. Every Settings row shares one type object, and Ringtone rows carry their list's hash and index as data.
+
+So building a native list ourselves means, on the script thread: find the row class's type object (from a live Settings row, or by its 64-bit name hash), allocate rows and a list with the game's own calls, fill them, and hang them where a screen bound to our own object reads them. The allocator is reachable. Still unknown: how a class is looked up by name, how the UI's PATH_ABSOLUTE binding (`UiSettingsApp._ringtones`) finds the object (the address `_REGISTER_OBJECT` gets reads as zero, so it isn't the object itself), and the heap's collector, which may free what we make.
+
+### Static search 2: registration, handles, new objects (2026-12-22)
+
+The native handlers are found by their hash: each handler writes its own 64-bit hash on its error path (`movabs rcx, hash`), so a byte search of the exe lands inside it. Every address below is a larp-image RVA, and these equal the exe's.
+
+- **`_REGISTER_OBJECT`** handler 0x44ccee0: args [0] the type hash (u32) and [1] the object. It runs the collector's write barrier, then calls `0x59d4340(hash, &object)`. That function:
+  1. checks the object's class with the UI type manager (`image+0x9e24db0`, vtable+0x18, class id = type+0x18);
+  2. takes the slot for the hash in a map at `image+0x9e24948` (one binding per type hash);
+  3. builds a 0x4d8-byte native binding object (`0x1cb7f30`), which holds the script object through a **GC handle** at +0x4c8, with the class id at +0x4d0 and the owning script's id at +0x4cc (TLS+0x1478 → [+8] → +0x348);
+  4. queues it to the UI.
+- **The collector moves objects.** Writes of a reference check whether the value is in the young space (2 MB from the word at `image+0xabce178`) and mark a card byte (table at the word at `image+0xabce1f8`, one byte per 512 bytes from the word at `image+0xabce1e8`). That's why the registered address read zero: by the time we looked, the object had been moved out of the young space.
+- **GC handles** (`0x131db20`): the table is at heap+0x1608 (heap = TLS+0x1470), with +8 the entries, +0x14 the stride, +0x38 the entries used. An entry is `object | 1<<56`; a free entry has 0 in its top byte. The handle is `index<<4 | generation<<28 | 0x80000002`. A handle is a root: it keeps the object alive and follows it when it moves.
+- **New object** `0x5369240(type, 0)`: size = type+0x70 + 8, from the thread's heap; word 0 = the type (`0x4debac0` just stores it). **New list** `0x51a42f0(element type, count)`.
+
+So an object's word 0 is its class. A `UiSettingsApp` of our own would be `0x5369240(settings[0], 0)` on the script thread, registered under its hash (which makes the handle that keeps it). Its lists and rows would be filled with barriers, re-reading the root through its handle after every allocation, since any allocation may collect.
+
+Test 45 (in `uibind.rs`) checks this in play: at the register call it keeps the object's first words and the script heap, then searches the handle table for an object with the same class word, and reads that one instead.
+
+#### Test 45 result (unattended `-PhoneProbe`, 2026-12-22, log coop-20261222-095223.log)
+
+Confirmed. At the call, `UiSettingsApp` sat at 0x264d92008, inside the young space (0x264c90000 + 2 MB), and read [type 0x1802af2c30, …]. A moment later that address read all zeros. The handle table (base 0x253dd2df0, stride 8, 0x44e entries used; script heap 0x115d2bea0, the same as the mod's tick thread's TLS+0x1470) had exactly one object of that type: slot 0x35c → **0x2653348b0**, the live object. Every later read through the handle showed it full:
+
+- Fields from +0x80 on hold lists, using the list layout found statically. The list type 0x7fff1e504750 = image+0xabc4750, so the image base was 0x7fff13948000. Examples: a list of 4 items (count 4, capacity 4, element size 8, element type 0x1802b6d728), and lists of (type, value) pairs at +0xe8 and +0xf0.
+- The class object (0x1802af2c30) has its 64-bit name hash at +0x10, a pointer at +0x20 to its parent or metatype, and at +0x28 a table of 0x20-byte records [name-hash-like word, 0x70, 0x00000200ffff0704, index]. This looks like the field table the UI uses to find fields by name.
+
+So the live Settings data can be read and followed at will now: through the handle, not the registered address.
+
+### Test 46: an object of our own (2026-12-22, coop-20261222-110905.log)
+
+On the script thread (`on_timer`, like the event sender), the mod called `0x5369240(UiSettingsApp's class, 0)` and then `0x59d4340(hash, &object)` (what `_REGISTER_OBJECT` does), under a hash no screen uses. It checks both functions' first bytes first.
+
+**Result:** it worked with no crash. The new object was 0x264d90098 (young space), word 0 the class, the rest zero. Its handle was slot 0x404. A second later the collector had moved it to 0x265335870, and the handle followed it. It still held its class word over 6 reads, and the game ran on normally. So the mod can create script objects of the game's classes and keep them alive.
+
+**Names:** type hashes are joaat of the class name **with case kept** (`UiSettingsApp` = 0x5068e3d9, `UiWeatherApp` = 0x09d92f7e); field names like `_uniqueId` (3653670931) hash the same way. So a screen of ours that binds `PATH_ABSOLUTE UiCoopApp.<field>` looks its object up under joaat("UiCoopApp") = 0xbe0d311e (`uibind::COOP_APP`).
+
+The Ringtone row template (`list_item_phone_settings_radio_toggle_card`) binds `_uniqueId` (focus and Accept event parameter), `_enabled`, `_text`, `_rawText`, `_toggled` and `_notificationVisible`. The screen binds the list `UiSettingsApp._ringtones` through `rage__fwuiUIItemCreatorConversion`. The hashes aren't in the exe: the class metadata is loaded at run time. Test 47 searches the runtime's memory for them, to get each field's offset.
+
+### Test 47: field names in memory (2026-12-22)
+
+The mod searched the runtime's committed memory from 0x18_0000_0000 (342 regions, 0x26607000 bytes, 23 s, on a thread of its own reading with `ReadProcessMemory`) for each bound field name as case-kept joaat and as text. There were no joaat hits, and the text hits were only parts of resource paths. The class metadata names things with 64-bit hashes that aren't plain joaat, FNV-64 or murmur3 of the name (`UiSettingsApp`'s is 0x05ab496e7cfa5db1). So field offsets have to come from the data, not the names. The search is off now (`NAME_SEARCH`).
+
+The first try read in place on the game's thread, and the game crashed itself at image+0x2215c35, its own `mov [0], 0` after a report hook: a stalled thread is fatal. **Long work never runs on the game's thread.**
+
+### The probe opens Ringtone by itself (2026-12-22)
+
+The main Settings screen's Ringtone row sends `CELLPHONE` with `HashParameter` `RINGTONE`. The probe now sends that same event (joaat("ringtone") = 2492723097, through the event sender) 3 s after Settings comes up. **Result:** the phone script answered with a burst of announcements over new 0xd8-byte objects in the young space, a pair per object (a field at X and one at X+0xa): the Ringtone rows being built. So the probe reaches Ringtone with nobody at the keyboard.
+
+`UiSettingsApp` itself is small. Word 2 changed from 0xda263d74 to 0x047ba1d5 as Ringtone opened (likely the current screen's hash), and a word at +0x70 took 0x511b4aac. Test 48 copies the 0x200 bytes around each young-space announcement during the call itself, to read the rows before they move.
+
+### Test 48: a Ringtone row as it is built (2026-12-22, coop-20261222-113835.log)
+
+The 0x200 bytes around each young-space announcement were copied during the call. That caught the rows mid-build. A row is a 0xd8-byte object:
+
+| Offset | Seen | Likely |
+|---|---|---|
+| +0x00 | 0x180233f870 in every row | the row's class |
+| +0x08 | 0x3c92fe07 in the low half, the row index (0, 1, 2…) in the high half | a hash (the class's or the list's) and the index |
+| +0x10 | 64-bit, different per row (c58e8a5d46542b25, 62f941642bf8e671…) | `_uniqueId`. It's the announced field |
+| +0x18 | 0x10000: byte +0x1a = 1 | bools. +0x1a is the second announced field (`_enabled` or `_toggled`) |
+| +0x20, +0x30 | pairs (type 0x7fff1e504398, value): 0, then the row's id again | typed values, likely `_text` as a label hash |
+| +0x40 to +0x98 | six pairs (type 0x7fff1e5045b8, 0) | empty typed values, likely strings such as `_rawText` |
+| +0xa0, +0xa8 | 1, 0x182ab1c440 | |
+
+Before them sat a 7-entry array (element size 0x18, header [count 7, capacity 7], flags 0x401b) of [0xffffffff | n, n, row pointer] entries: a dictionary keyed by row index, with a bucket array of [0x182ab1c440, 0x12…0x19] pairs. Test 49 walks the pointers from the live Settings object to these rows, to name the field that holds them.
+
+### Tests 49–51: the list chain, and a native list changed live (2026-12-22)
+
+**Test 49/50 chain** (from the live `UiSettingsApp`, found through its handle):
+
+- **Settings +0x88** → wrapper, class 0x180033e878, 0x20 bytes: `[class, list, count 0x19 | 0x19, 0]`. Settings +0x80 and +0x90 are wrappers of the same class.
+- **wrapper +0x8** → list, the runtime's array type (image+0xabc4750): count 0x20, capacity 0x20, element size 8, element class 0x180036af48; item pointers from +0x28.
+- **item**, class 0x180036af48, 0x18 bytes: `[class, row, 0x3c92fe07]`.
+- **row**, class 0x180233f870, 0x20 bytes: `[class, index<<32 | 0x3c92fe07, id u64, flags 0x10000]`. The 0xd8 seen in the young space was a row plus what was allocated right after it.
+
+**Pictures:** `test.ps1 -PhoneProbe` now saves the game window to `bot-logs\probe-shot-<name>.png` whenever the mod logs `phoneprobe shot <name>`. The probe asks for `settings`, `ringtone` and `swapped`. The window has to be in front: it's copied from the screen.
+
+**Test 51:** on the script thread, under the UI lock, row 0's +0x10 was overwritten with row 1's value and announced (`take`, `changed(row+0x10)`, `release`, as for Weather's picture). **Result:** the event sent as "RINGTONE" (joaat("ringtone") = 2492723097) had opened **Wallpaper**. So these rows are wallpaper tiles, and +0x10 is the tile's picture id. In the pictures, tile 1 changed from the purple wallpaper to the green one (tile 2's) and the game kept running. **So the game's own list redraws live from a field we write and announce.** Row +0x10 is a 64-bit picture name, the same kind of key as the VISE picture the Co-op app already shows (`TiledTextureId`).
+
+Next: put a VISE picture of ours into a wallpaper tile (a native tile showing our image), then the rows' text, then a screen of our own (`UiCoopApp`, an object of ours) built from these classes.
+
+### Tests 52–60: the Co-op app's own native screen, filled from our object (2026-12-22)
+
+- **Test 52:** our VISE picture's key (`gta6coop_screen`, name64 0xd5630d2510683c12) written into Wallpaper row 0's +0x10 and announced. **Result:** the native tile showed our picture.
+- **Test 53:** the vicerpf pack (`phone_picture_app.py`, now without `--picture`) gives the Co-op app (the picture app) Settings' **Wallpaper screen**, and the mod registers an object of `UiSettingsApp`'s class. **Result:** a native screen, with header, Back hint and footer, opened from the Co-op path. The grid was empty.
+- **Test 54:** bound to `UiCoopApp`, nothing showed. Bindings find fields through the class's own reflection, so the screen keeps `UiSettingsApp.*`. The mod registers its object under `UiSettingsApp` (0x5068e3d9) once Settings is closed.
+- **Test 56:** reading the UI's binding map. The map is at image+0x9e24948: +0 the number of 16-slot groups, +8 the groups. Each group is 0x190 bytes: 16 control bytes, then 16 entries of 0x18 (key u32 at +0x10, value = binding+8 at +0x18). A binding holds a GC handle at +0x4c8 and its owner script at +0x4cc. **Registration inserts and silently does nothing if the key is already there** (`0x59d44b0`, `0x59d4340`). Entries are erased per script when that script ends (`0x131ccd0` → `0x44ce9b0`). Settings' entry goes away about 1 s after its second EXIT. After that, ours took the key (owner script 7, the phone script, like Settings').
+- **Test 57:** our object is a full copy of Settings (0xb8 bytes). **Result:** the footer showed "Livid Circles" **from our object**.
+- **Test 58:** Settings **empties its wallpaper list when it closes** (count 0, version bumped, items zeroed). So ours gets its own list (`0x51a42f0(element class, count)`) and wrapper (`0x5369240`), both allocated before our object so nothing allocates after it. They're filled with Settings' items while Settings is open.
+- **Test 60, the missing piece:** each app's **flow** (`phone/<app>/flow/<app>.zmt`) has a `rage__StateResourceLoader` that loads its screens' templates and textures. The picture app's loads only its own screen, so the item creator had no `grid_item_phone_settings_card`. The pack now adds Settings' 10 non-screen resources (card templates, textures, feedback context) to the picture app's flow. **Result:** the Co-op app's screen shows the full native wallpaper grid, read from our object, with our Co-op picture as tile 1, SELECT and BACK prompts, and no crash.
+
+Still to do: build the rows ourselves instead of copying Settings' (right now the probe opens Settings first); our own text; acting on SELECT (the CELLPHONE event with the row id); doing this whenever the Co-op tile opens, in normal play.

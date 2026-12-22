@@ -72,6 +72,387 @@ extern "C" fn on_timer(_id: u64, _args: *const u64, _argc: i32, _ret: *const u64
     // watchdog reads this thread's stack if an announce doesn't come back.
     announce_from_here();
     send_from_here();
+    make_from_here();
+    swap_from_here();
+    register_as_settings_from_here();
+    announce_ours_from_here();
+    // Test 56: the script a registration made from here belongs to.
+    let script = game_tls_field(QUEUE_FIELD)
+        .and_then(|t| word(t as usize + 8))
+        .and_then(|t| word(t as usize + 0x348))
+        .map_or(u64::MAX, |id| id & 0xffff_ffff);
+    TIMER_SCRIPT.store(script, Ordering::Relaxed);
+}
+
+/// Test 51: the live Settings object's handle slot + 1 (0 = nothing asked):
+/// row 0 of Ringtone takes row 1's `_uniqueId` (row +0x10), announced, to
+/// see whether a row's text follows it.
+static SWAP_SLOT: AtomicUsize = AtomicUsize::new(0);
+static SWAP_NOTE: Mutex<String> = Mutex::new(String::new());
+/// Test 52: our own VISE picture's key (0 = none yet): when set, row 0
+/// takes it instead of row 1's id, so a native tile shows our picture.
+static OUR_PICTURE: AtomicU64 = AtomicU64::new(0);
+
+/// Test 52: the key of a picture VISE serves (name64 of its name).
+pub fn set_our_picture(key: u64) {
+    OUR_PICTURE.store(key, Ordering::Release);
+}
+
+/// Test 51: rows 0 and 1 of Ringtone, through Settings +0x88 (wrapper) →
+/// +0x8 (list, items from +0x28) → item +0x8 (row).
+fn ringtone_rows(settings: u64) -> Option<(usize, usize)> {
+    let wrapper = word(settings as usize + 0x88)?;
+    let list = word(wrapper as usize + 8)?;
+    let row = |k: usize| word(list as usize + 0x28 + k * 8).and_then(|item| word(item as usize + 8)).map(|r| r as usize);
+    Some((row(0)?, row(1)?))
+}
+
+fn swap_from_here() {
+    let slot = SWAP_SLOT.load(Ordering::Acquire);
+    if slot == 0 || game_allocator().is_none() {
+        return;
+    }
+    let p: [usize; 4] = std::array::from_fn(|i| PIECES[i].load(Ordering::Acquire));
+    if p.contains(&0) || !readable(p[0], 0x20) {
+        return;
+    }
+    // SAFETY: checked readable.
+    if unsafe { std::ptr::read_volatile(p[0] as *const u64) } != LOCK_FREE {
+        return;
+    }
+    if SWAP_SLOT.compare_exchange(slot, 0, Ordering::AcqRel, Ordering::Acquire).is_err() {
+        return;
+    }
+    let note = (|| {
+        let table = handle_table().ok_or("no handle table")?;
+        let settings = handle_object(table, slot - 1).ok_or("the handle is empty")?;
+        let (r0, r1) = ringtone_rows(settings).ok_or("no rows")?;
+        if !readable(r0, 0x20) || !readable(r1, 0x20) {
+            return Err("rows unreadable");
+        }
+        // SAFETY: both rows checked readable; the write is a plain u64 field
+        // (no reference, so no barrier), on the script thread, announced
+        // under the UI lock like a script's own change.
+        unsafe {
+            let was = std::ptr::read_unaligned((r0 + 0x10) as *const u64);
+            let ours = OUR_PICTURE.load(Ordering::Acquire);
+            let new = if ours != 0 { ours } else { std::ptr::read_unaligned((r1 + 0x10) as *const u64) };
+            std::ptr::write_unaligned((r0 + 0x10) as *mut u64, new);
+            let take = std::mem::transmute::<usize, PieceFn>(p[1]);
+            let changed = std::mem::transmute::<usize, PieceFn>(p[2]);
+            let release = std::mem::transmute::<usize, PieceFn>(p[3]);
+            take(p[0]);
+            changed(r0 + 0x10);
+            release(p[0]);
+            let whose = if ours != 0 { "our picture's".to_string() } else { format!("row 1 {r1:#x}'s") };
+            Ok(format!("row 0 {r0:#x} +0x10: {was:#018x} → {new:#018x} ({whose}), announced"))
+        }
+    })();
+    *SWAP_NOTE.lock().unwrap_or_else(PoisonError::into_inner) = match note {
+        Ok(n) => n,
+        Err(e) => format!("not done: {e}"),
+    };
+}
+
+/// Test 46: `0x5369240(class, 0)`, the runtime's "new object of this
+/// class" (size class+0x70 plus 8, from the thread's heap; word 0 = class).
+const NEW_OBJECT_RVA: usize = 0x0536_9240;
+const NEW_OBJECT_START: [u8; 12] = [0x41, 0x57, 0x41, 0x56, 0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xEC, 0x48];
+/// Test 46: `0x59d4340(type hash, &object)`, what `_REGISTER_OBJECT` calls:
+/// a UI binding holding the object by a GC handle (which keeps it alive).
+const REGISTER_RVA: usize = 0x059D_4340;
+/// Test 58: `0x51a42f0(element class, count)`, the runtime's "new list"
+/// (list type image+0xabc4750, items from +0x28).
+const NEW_LIST_RVA: usize = 0x051A_42F0;
+const NEW_LIST_START: [u8; 9] = [0x41, 0x56, 0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x48];
+type NewListFn = unsafe extern "win64" fn(usize, u32) -> usize;
+const REGISTER_START: [u8; 11] = [0x41, 0x57, 0x41, 0x56, 0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x70];
+/// Test 46: the hash ours is registered under: joaat("UiCoopApp"), which no
+/// screen reads, so the real Settings binding is left alone. Type hashes
+/// are joaat of the class name as written (`UiSettingsApp` → 0x5068e3d9,
+/// `UiWeatherApp` → 0x09d92f7e), so a screen bound to `UiCoopApp` would
+/// look ours up by this.
+pub const COOP_APP: u32 = joaat_kept("UiCoopApp");
+
+type NewObjectFn = unsafe extern "win64" fn(usize, usize) -> usize;
+type RegisterFn = unsafe extern "win64" fn(u32, *const usize);
+
+/// Test 46: the class to make one of (0 = nothing asked), and the result:
+/// the handle slot ours sits in (`usize::MAX` = not yet / failed).
+static MAKE_CLASS: AtomicU64 = AtomicU64::new(0);
+static MADE_SLOT: AtomicUsize = AtomicUsize::new(usize::MAX);
+static MADE_NOTE: Mutex<String> = Mutex::new(String::new());
+/// Test 54: when our object was first seen made (ms, 0 = not yet).
+static MADE_SEEN_AT: AtomicU64 = AtomicU64::new(0);
+/// Test 54: our object's handle slot + 1, for the script thread to
+/// announce its +0x88 once the Co-op screen is open (0 = nothing asked).
+static ANNOUNCE_OURS: AtomicUsize = AtomicUsize::new(0);
+static ANNOUNCE_NOTE: Mutex<String> = Mutex::new(String::new());
+static ANNOUNCED_COUNT: AtomicUsize = AtomicUsize::new(0);
+
+/// Test 54: announces our object's wallpaper field, as a script does when
+/// it sets one, so a screen already bound to it reads it again.
+/// Test 55: our object's handle slot + 1 (0 = nothing asked): registered
+/// again, under `UiSettingsApp`'s own name, once Settings is closed, so the
+/// Co-op screen (Wallpaper's, bound to `UiSettingsApp._wallpapers`) reads it.
+static REGISTER_AS_SETTINGS: AtomicUsize = AtomicUsize::new(0);
+static REGISTER_NOTE: Mutex<String> = Mutex::new(String::new());
+
+fn register_as_settings_from_here() {
+    let slot = REGISTER_AS_SETTINGS.swap(0, Ordering::AcqRel);
+    if slot == 0 {
+        return;
+    }
+    let Some(base) = crate::vicehook::game_base() else { return };
+    let note = match handle_table().and_then(|t| handle_object(t, slot - 1)) {
+        Some(ours) => {
+            let at = ours as usize;
+            // SAFETY: the game's own registration (checked by its start
+            // bytes when ours was made), on the script thread, for an
+            // object of UiSettingsApp's class.
+            unsafe {
+                let register = std::mem::transmute::<usize, RegisterFn>(base + REGISTER_RVA);
+                register(SETTINGS_APP, &at);
+            }
+            let wrapper = word(at + WALLPAPERS_AT).unwrap_or(0) as usize;
+            let list = word(wrapper + 8).unwrap_or(0) as usize;
+            format!(
+                "registered ours {ours:#x} as UiSettingsApp ({SETTINGS_APP:#x}); +0x88 = wrapper {wrapper:#x}: {}; list {list:#x}: {}",
+                dump(wrapper as u64, 0x20),
+                dump(list as u64, 0x40)
+            )
+        }
+        None => "not done: our handle is empty".into(),
+    };
+    *REGISTER_NOTE.lock().unwrap_or_else(PoisonError::into_inner) = note;
+}
+
+fn announce_ours_from_here() {
+    let slot = ANNOUNCE_OURS.load(Ordering::Acquire);
+    if slot == 0 || game_allocator().is_none() {
+        return;
+    }
+    let p: [usize; 4] = std::array::from_fn(|i| PIECES[i].load(Ordering::Acquire));
+    if p.contains(&0) || !readable(p[0], 0x20) {
+        return;
+    }
+    // SAFETY: checked readable.
+    if unsafe { std::ptr::read_volatile(p[0] as *const u64) } != LOCK_FREE {
+        return;
+    }
+    if ANNOUNCE_OURS.compare_exchange(slot, 0, Ordering::AcqRel, Ordering::Acquire).is_err() {
+        return;
+    }
+    let note = match handle_table().and_then(|t| handle_object(t, slot - 1)) {
+        Some(ours) => {
+            let at = ours as usize + WALLPAPERS_AT;
+            // SAFETY: the pieces are the game's own take/changed/release,
+            // called on the script thread with the lock free, as Test 51.
+            unsafe {
+                let take = std::mem::transmute::<usize, PieceFn>(p[1]);
+                let changed = std::mem::transmute::<usize, PieceFn>(p[2]);
+                let release = std::mem::transmute::<usize, PieceFn>(p[3]);
+                take(p[0]);
+                changed(at);
+                // Test 59: what Settings announces as it builds a list: the
+                // wrapper and list words, and each row's id (+0x10) and
+                // flags (+0x1a), as Test 48 caught them.
+                let mut n = 1;
+                if let Some(w) = word(at).map(|w| w as usize)
+                    && readable(w, 0x20)
+                    && let Some(l) = word(w + 8).map(|l| l as usize)
+                    && readable(l, 0x28)
+                {
+                    for a in [w + 8, w + 0x10, l + 8] {
+                        changed(a);
+                        n += 1;
+                    }
+                    let count = (word(l + 8).unwrap_or(0) & 0xffff) as usize;
+                    for k in 0..count.min(64) {
+                        if let Some(row) = word(l + 0x28 + k * 8).and_then(|item| word(item as usize + 8)).map(|r| r as usize)
+                            && readable(row, 0x20)
+                        {
+                            changed(row + 0x10);
+                            changed(row + 0x1a);
+                            n += 2;
+                        }
+                    }
+                }
+                release(p[0]);
+                ANNOUNCED_COUNT.store(n, Ordering::Relaxed);
+            }
+            format!("announced ours {ours:#x} +0x88 (= {:x?}) and {} more fields (Test 59)", word(at), ANNOUNCED_COUNT.load(Ordering::Relaxed) - 1)
+        }
+        None => "not done: our handle is empty".into(),
+    };
+    *ANNOUNCE_NOTE.lock().unwrap_or_else(PoisonError::into_inner) = note;
+}
+
+/// Test 56: the UI's binding map (`_REGISTER_OBJECT`'s): +0 the number of
+/// 16-slot groups (u32), +8 the groups. A group is 0x190 bytes: 16 control
+/// bytes (top bit set = empty), then 16 entries of 0x18: key u32 at +0x10,
+/// value at +0x18 (the binding + 8). The binding holds the object's GC
+/// handle at +0x4c8 and its owning script's id at +0x4cc.
+const BINDING_MAP: usize = 0x9e2_4948;
+
+/// Test 56: what the map holds for `key`: (binding, owner script, object).
+fn binding_of(key: u32) -> Option<(u64, u32, Option<u64>)> {
+    let base = crate::vicehook::game_base()?;
+    let groups = word(base + BINDING_MAP)? as u32 as usize;
+    let at = word(base + BINDING_MAP + 8)? as usize;
+    if groups == 0 || groups > 0x1000 || !readable(at, groups * 0x190) {
+        return None;
+    }
+    for g in 0..groups {
+        let group = at + g * 0x190;
+        for slot in 0..16 {
+            // SAFETY: the whole table was checked readable.
+            let control = unsafe { std::ptr::read_volatile((group + slot) as *const u8) };
+            if control & 0x80 != 0 {
+                continue;
+            }
+            let entry = group + 0x10 + slot * 0x18;
+            // SAFETY: as above.
+            if unsafe { std::ptr::read_volatile(entry as *const u32) } != key {
+                continue;
+            }
+            let binding = word(entry + 8)?.wrapping_sub(8);
+            if !readable(binding as usize, 0x4d8) {
+                return Some((binding, 0, None));
+            }
+            let handle = word(binding as usize + 0x4c8)?;
+            let owner = (word(binding as usize + 0x4c8)? >> 32) as u32;
+            let index = ((handle as u32) >> 4) & 0x00ff_ffff;
+            let object = handle_table().and_then(|t| handle_object(t, index as usize));
+            return Some((binding, owner, object));
+        }
+    }
+    None
+}
+
+/// Test 56: the id of the script running now (TLS+0x1478 → [+8] → +0x348),
+/// as a registration made from here would record it.
+static TIMER_SCRIPT: AtomicU64 = AtomicU64::new(0);
+
+/// Test 53: what was shared, for the log.
+static SHARED_NOTE: Mutex<String> = Mutex::new(String::new());
+/// Test 53: the live Settings object's handle slot + 1 (0 = none): ours
+/// takes its +0x88 (the wallpaper list's wrapper) before it is registered.
+static MAKE_SHARE_FROM: AtomicUsize = AtomicUsize::new(0);
+/// The field of `UiSettingsApp` the Wallpaper screen's grid reads
+/// (`_wallpapers`): Test 49's chain, Test 51's picture.
+const WALLPAPERS_AT: usize = 0x88;
+
+/// Test 46: asks the script thread to make an object of `class` and
+/// register it under `COOP_APP`. Checks this build's code first.
+fn make_object(class: u64) -> Result<(), String> {
+    let base = vicehook::game_base().ok_or("no game base")?;
+    bytes_at(base + NEW_OBJECT_RVA, &NEW_OBJECT_START).map_err(|e| format!("new object: {e}"))?;
+    bytes_at(base + REGISTER_RVA, &REGISTER_START).map_err(|e| format!("register: {e}"))?;
+    MAKE_CLASS.store(class, Ordering::Release);
+    Ok(())
+}
+
+fn make_from_here() {
+    let class = MAKE_CLASS.load(Ordering::Acquire);
+    if class == 0 || game_allocator().is_none() || MAKE_CLASS.compare_exchange(class, 0, Ordering::AcqRel, Ordering::Acquire).is_err() {
+        return;
+    }
+    let Some(base) = vicehook::game_base() else { return };
+    // SAFETY: both functions' first bytes were checked; this is a game
+    // script thread with its heap (TLS+0x1470), as the game's own callers
+    // are. The new object is only on our stack until it is registered, and
+    // nothing allocates in between, so the collector can't lose it.
+    let (object, slot) = unsafe {
+        let new = std::mem::transmute::<usize, NewObjectFn>(base + NEW_OBJECT_RVA);
+        // Test 58: a wallpaper list of our own, filled from Settings' (which
+        // Settings empties when it closes, Test 57). The list and its
+        // wrapper are made first and ours last, so nothing allocates after
+        // ours; each is checked still in place after the next allocation.
+        let share = MAKE_SHARE_FROM.load(Ordering::Acquire);
+        let mut own: Option<(usize, usize, usize)> = None; // (list, wrapper, count)
+        let mut own_note = String::from("no own list");
+        if share != 0
+            && bytes_at(base + NEW_LIST_RVA, &NEW_LIST_START).is_ok()
+            && let Some(t) = handle_table()
+            && let Some(settings) = handle_object(t, share - 1)
+            && let Some(wrapper) = word(settings as usize + WALLPAPERS_AT)
+            && let Some(list) = word(wrapper as usize + 8)
+            && let Some(list_type) = word(list as usize)
+            && let Some(element) = word(list as usize + 0x20)
+            && let Some(wrapper_class) = word(wrapper as usize)
+        {
+            let count = (word(list as usize + 8).unwrap_or(0) & 0xffff_ffff) as u32;
+            let new_list = std::mem::transmute::<usize, NewListFn>(base + NEW_LIST_RVA);
+            let l = new_list(element as usize, count);
+            let w = if l != 0 { new(wrapper_class as usize, 0) } else { 0 };
+            own_note = format!("list {l:#x} ({count} of {element:#x}), wrapper {w:#x}");
+            if l != 0 && w != 0 && word(l) == Some(list_type) {
+                own = Some((l, w, count as usize));
+            }
+        }
+        let object = new(class as usize, 0);
+        if let Some((l, w, _)) = own
+            && (word(l).is_none_or(|c| c & 0xffff_ffff_0000_0000 == 0) || word(w).is_none_or(|c| c & 0xffff_ffff_0000_0000 == 0))
+        {
+            own = None;
+            own_note.push_str("; moved by the allocations, not used");
+        }
+        if object == 0 {
+            *MADE_NOTE.lock().unwrap_or_else(PoisonError::into_inner) = "new object gave 0".into();
+            return;
+        }
+        // Test 53: share Settings' wallpaper list. Ours is new (young), so
+        // a reference to an older object in it needs no card mark: the
+        // collector reads young objects whole.
+        let share = MAKE_SHARE_FROM.swap(0, Ordering::AcqRel);
+        let mut shared = None;
+        let mut copied = 0;
+        if share != 0
+            && let Some(t) = handle_table()
+            && let Some(settings) = handle_object(t, share - 1)
+            && let Some(wrapper) = word(settings as usize + WALLPAPERS_AT)
+            && readable(object + WALLPAPERS_AT, 8)
+        {
+            std::ptr::write_unaligned((object + WALLPAPERS_AT) as *mut u64, wrapper);
+            shared = Some(wrapper);
+            // Test 57: every field of Settings, not only the list: the size
+            // is the class's +0x70 (u16) + 8, as `0x5369240` allocates.
+            // Ours is young, so its references need no card marks.
+            let class = word(object).unwrap_or(0) as usize;
+            let size = if readable(class + 0x70, 2) { std::ptr::read_unaligned((class + 0x70) as *const u16) as usize + 8 } else { 0 };
+            if size > 8 && size <= 0x1000 && readable(settings as usize, size) && readable(object, size) {
+                std::ptr::copy_nonoverlapping((settings as usize + 8) as *const u8, (object + 8) as *mut u8, size - 8);
+                copied = size;
+            }
+            // Test 58: our own list, holding Settings' items, in our own
+            // wrapper (Settings' wrapper copied, its list swapped for ours).
+            if let Some((l, w, count)) = own
+                && let Some(list) = word(wrapper as usize + 8)
+                && readable(list as usize + 0x28, count * 8)
+                && readable(l + 0x28, count * 8)
+                && readable(w, 0x20)
+            {
+                std::ptr::copy_nonoverlapping((list as usize + 0x28) as *const u8, (l + 0x28) as *mut u8, count * 8);
+                std::ptr::copy_nonoverlapping((wrapper as usize + 8) as *const u8, (w + 8) as *mut u8, 0x18);
+                std::ptr::write_unaligned((w + 8) as *mut u64, l as u64);
+                std::ptr::write_unaligned((object + WALLPAPERS_AT) as *mut u64, w as u64);
+                own_note.push_str(&format!("; ours +0x88 = our wrapper: {} list: {}", dump(w as u64, 0x20), dump(l as u64, 0x40)));
+            }
+        }
+        SHARED_NOTE.lock().unwrap_or_else(PoisonError::into_inner).clone_from(&format!("ours +{WALLPAPERS_AT:#x} = {shared:x?} (Settings' wallpaper list); Test 57: copied {copied:#x} bytes of Settings; Test 58: {own_note}"));
+        let register = std::mem::transmute::<usize, RegisterFn>(base + REGISTER_RVA);
+        let at = object;
+        register(COOP_APP, &at);
+        // The handle was made just now and nothing has run the collector
+        // since: its entry still holds the object's address.
+        let slot = handle_table().and_then(|(b, s, used)| {
+            (0..used.min(1 << 20)).rev().find(|&i| word(b + i * s).is_some_and(|e| e & 0x00ff_ffff_ffff_ffff == object as u64 && e >> 56 != 0))
+        });
+        (object, slot)
+    };
+    MADE_SLOT.store(slot.unwrap_or(usize::MAX - 1), Ordering::Release);
+    *MADE_NOTE.lock().unwrap_or_else(PoisonError::into_inner) = format!("made {object:#x} (class {class:#x}), handle slot {slot:x?}: {}", dump(object as u64, 0x40));
 }
 
 /// The phone's UI script events (Test 33 caught the home screen's Select
@@ -463,6 +844,7 @@ const LOCK_FREE: u64 = 0xffff_ffff_0000_0000;
 static TRACE_UNTIL: AtomicU64 = AtomicU64::new(0);
 
 /// Logs every UI object registered or let go for the next `ms`.
+#[allow(dead_code)] // research tool: logs UI objects the game registers
 pub fn trace_objects_for(ms: u64) {
     TRACE_UNTIL.store(now_ms() + ms, Ordering::Relaxed);
 }
@@ -634,6 +1016,14 @@ const ICON_FIELD: u64 = 0x30;
 pub const TEXTURE_DISPLAY: u32 = 3_173_891_860;
 /// joaat("UiWeatherApp").
 pub const WEATHER_APP: u32 = 165_228_414;
+/// `UiSettingsApp` (case-sensitive joaat): Test 40 reads its live lists.
+pub const SETTINGS_APP: u32 = 1_349_051_353;
+/// Test 42: watch the field-changed natives while Settings is up.
+const NOTIFY_WATCH: bool = true;
+/// How many announcements Test 42 logs.
+const NOTIFY_LOGS: u32 = 250;
+/// How many times the Settings object is read again while it is up.
+const SETTINGS_READS: u32 = 30;
 
 const QUEUE: usize = 1024;
 
@@ -657,10 +1047,300 @@ extern "C" fn on_call(id: u64, args: *const u64, argc: i32, _ret: *const u64) {
             *cell = unsafe { *args.add(i) };
         }
     }
+    // Test 45: the object is only where the call says while the call lasts
+    // (the collector moves it later), so its type pointer and first words
+    // are read now, on the script's own thread.
+    if id == REGISTER_OBJECT && a[0] as u32 == SETTINGS_APP && a[1] > 0x10000 && readable(a[1] as usize, 0x40) {
+        let mut head = [0u64; 8];
+        for (i, w) in head.iter_mut().enumerate() {
+            // SAFETY: checked readable above.
+            *w = unsafe { std::ptr::read_unaligned((a[1] as usize + i * 8) as *const u64) };
+        }
+        *SETTINGS_HEAD.lock().unwrap_or_else(PoisonError::into_inner) = Some((a[1], head));
+        SCRIPT_HEAP.store(game_tls_field(ALLOCATOR_AT).unwrap_or(0), Ordering::Relaxed);
+    }
+    // Test 48: an announced field in the young space is only there while
+    // the call lasts (new rows are made there and moved later), so the
+    // 0x200 bytes around it are copied now.
+    if id == NOTIFY || id == NOTIFY_BY_HASH {
+        let at = if id == NOTIFY { a[0] } else { a[1] } as usize;
+        capture_young(at);
+    }
     let mut q = calls();
     if q.len() < QUEUE {
         q.push_back(Seen { native: id, args: a });
     }
+}
+
+/// Test 48: young-space fields copied at their announcement: the field's
+/// address and 0x100 bytes before and after it.
+static YOUNG_COPIES: Mutex<Vec<(usize, Vec<u8>)>> = Mutex::new(Vec::new());
+/// Test 48: how many are kept a run (one per 0x200 window).
+const YOUNG_COPIES_MAX: usize = 16;
+static YOUNG_COPIED: AtomicUsize = AtomicUsize::new(0);
+
+fn capture_young(at: usize) {
+    if SETTINGS_HEAD.lock().unwrap_or_else(PoisonError::into_inner).is_none() {
+        return;
+    }
+    let Some(young) = vicehook::game_base().and_then(|b| word(b + YOUNG_AT)) else { return };
+    let young = young as usize;
+    if at < young + 0x100 || at >= young + 0x20_0000 - 0x100 {
+        return;
+    }
+    let mut copies = YOUNG_COPIES.lock().unwrap_or_else(PoisonError::into_inner);
+    if YOUNG_COPIED.load(Ordering::Relaxed) >= YOUNG_COPIES_MAX || copies.iter().any(|(c, _)| at.abs_diff(*c) < 0x200) {
+        return;
+    }
+    YOUNG_COPIED.fetch_add(1, Ordering::Relaxed);
+    let mut buf = vec![0u8; 0x200];
+    let got = copy_memory(at - 0x100, &mut buf);
+    buf.truncate(got);
+    // Test 49: a row's announced field sits at +0x10; its class at +0.
+    if got >= 0x100 && ROW_CLASS.load(Ordering::Relaxed) == 0 {
+        let class = u64::from_le_bytes(buf[0xf0..0xf8].try_into().unwrap_or([0; 8]));
+        if (0x18_0000_0000..0x19_0000_0000).contains(&class) {
+            ROW_CLASS.store(class, Ordering::Relaxed);
+            ROW_CLASS_AT.store(now_ms(), Ordering::Relaxed);
+        }
+    }
+    copies.push((at, buf));
+}
+
+/// Test 49: the class word 0x10 before the first announced young field
+/// that has one (a Ringtone row's class).
+static ROW_CLASS: AtomicU64 = AtomicU64::new(0);
+static ROW_CLASS_AT: AtomicU64 = AtomicU64::new(0);
+
+/// Test 49: from `root`, follows heap pointers (0x2_0000_0000 up to
+/// 0x3_0000_0000) up to 5 levels and 2000 objects, reading 0x200 bytes of
+/// each without faulting, and returns the paths (field offsets) to objects
+/// whose word 0 is `class`, up to 6.
+fn paths_to_class(root: u64, class: u64) -> Vec<String> {
+    let mut seen = HashSet::new();
+    let mut queue = VecDeque::from([(root, String::new(), 0u32)]);
+    let mut out = Vec::new();
+    let mut buf = [0u8; 0x200];
+    while let Some((at, path, depth)) = queue.pop_front() {
+        if seen.len() >= 2000 || out.len() >= 6 {
+            break;
+        }
+        if !seen.insert(at) {
+            continue;
+        }
+        let got = copy_memory(at as usize, &mut buf);
+        if got < 8 {
+            continue;
+        }
+        let words: Vec<u64> = buf[..got].as_chunks::<8>().0.iter().map(|w| u64::from_le_bytes(*w)).collect();
+        if words[0] == class && at != root {
+            out.push(format!("{path} → {at:#x}"));
+            continue;
+        }
+        if depth >= 5 {
+            continue;
+        }
+        for (i, &w) in words.iter().enumerate().skip(1) {
+            if (0x2_0000_0000..0x3_0000_0000).contains(&w) && w % 8 == 0 {
+                queue.push_back((w, format!("{path}+{:#x}", i * 8), depth + 1));
+            }
+        }
+    }
+    out
+}
+
+/// Test 48: a copy as lines of four words, offsets from the field.
+fn copy_text(at: usize, bytes: &[u8]) -> String {
+    bytes
+        .as_chunks::<8>()
+        .0
+        .chunks(4)
+        .enumerate()
+        .map(|(i, ws)| {
+            let off = i as isize * 0x20 - 0x100;
+            let words: Vec<String> = ws.iter().map(|w| format!("{:016x}", u64::from_le_bytes(*w))).collect();
+            format!("{}{:#05x} (@{:#x}): {}", if off < 0 { "-" } else { "+" }, off.unsigned_abs(), (at as isize + off) as usize, words.join(" "))
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// Test 45: the Settings object as `_REGISTER_OBJECT` saw it: its address
+/// then and its first 0x40 bytes (word 0 is its type).
+static SETTINGS_HEAD: Mutex<Option<(u64, [u64; 8])>> = Mutex::new(None);
+/// Test 45: the script thread's heap (its TLS+0x1470) at that call.
+static SCRIPT_HEAP: AtomicU64 = AtomicU64::new(0);
+
+/// Test 45: the game's collector (larp-image RVAs, from the
+/// `_REGISTER_OBJECT` handler at 0x44ccee0 and the handle maker 0x131db20).
+/// The young space starts at the word at `YOUNG_AT` and is 2 MB; handles
+/// live in a table at heap+`HANDLES`, the heap being TLS+0x1470.
+const YOUNG_AT: usize = 0xabc_e178;
+const HANDLES: usize = 0x1608;
+
+/// Reads a u64 if readable.
+fn word(at: usize) -> Option<u64> {
+    // SAFETY: checked readable first.
+    (at > 0x10000 && readable(at, 8)).then(|| unsafe { std::ptr::read_unaligned(at as *const u64) })
+}
+
+/// Test 45: the handle table: (base, stride, entries in use so far).
+fn handle_table() -> Option<(usize, usize, usize)> {
+    let heap = match SCRIPT_HEAP.load(Ordering::Relaxed) {
+        0 => game_tls_field(ALLOCATOR_AT)?,
+        h => h,
+    } as usize;
+    let t = heap.checked_add(HANDLES)?;
+    let base = word(t + 8)? as usize;
+    let stride = (word(t + 0x10)? >> 32) as u32 as usize;
+    let used = word(t + 0x38)? as u32 as usize;
+    ((8..=0x40).contains(&stride) && used > 0).then_some((base, stride, used))
+}
+
+/// Test 45: the object behind handle slot `index`, if the slot holds one.
+fn handle_object(table: (usize, usize, usize), index: usize) -> Option<u64> {
+    let e = word(table.0 + index * table.1)?;
+    let o = e & 0x00ff_ffff_ffff_ffff;
+    (e >> 56 != 0 && o > 0x10000).then_some(o)
+}
+
+/// Jenkins' one-at-a-time hash of `name` as written (UI type and field
+/// names hash with case kept, unlike control names).
+const fn joaat_kept(name: &str) -> u32 {
+    let b = name.as_bytes();
+    let mut h: u32 = 0;
+    let mut i = 0;
+    while i < b.len() {
+        h = h.wrapping_add(b[i] as u32);
+        h = h.wrapping_add(h << 10);
+        h ^= h >> 6;
+        i += 1;
+    }
+    h = h.wrapping_add(h << 3);
+    h ^= h >> 11;
+    h.wrapping_add(h << 15)
+}
+
+/// Test 47: field names the Settings screens bind, as joaat and as text.
+const FIELD_NAMES: [&str; 8] = ["_ringtones", "_uniqueId", "_enabled", "_text", "_rawText", "_toggled", "_notificationVisible", "UiSettingsApp"];
+
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn GetCurrentProcess() -> *mut std::ffi::c_void;
+    fn ReadProcessMemory(process: *mut std::ffi::c_void, at: *const std::ffi::c_void, to: *mut std::ffi::c_void, len: usize, read: *mut usize) -> i32;
+}
+
+/// Copies memory at `at` into `to` without faulting if it went away (the
+/// game frees and moves memory while a search runs): the bytes copied.
+fn copy_memory(at: usize, to: &mut [u8]) -> usize {
+    let mut got = 0usize;
+    // SAFETY: ReadProcessMemory on our own process checks the source and
+    // fails instead of faulting; `to` is a valid buffer of its length.
+    let ok = unsafe { ReadProcessMemory(GetCurrentProcess(), at as *const _, to.as_mut_ptr().cast(), to.len(), &mut got) };
+    if ok == 0 { 0 } else { got }
+}
+
+/// Test 47: off. The names aren't in the runtime's memory as joaat or text
+/// (2026-12-22: 342 regions, 0x26607000 bytes, no hits).
+const NAME_SEARCH: bool = false;
+
+/// Test 47: the search's result, once its thread is done.
+static NAMES_FOUND: Mutex<Option<String>> = Mutex::new(None);
+
+/// Test 47: searches the runtime's metadata memory (committed regions from
+/// 0x18_0000_0000 to 0x18_4000_0000, at most 1 GB, copied 1 MB at a time on
+/// a thread of its own so the game never waits) for each name's case-kept
+/// joaat (u32, 4-aligned) and its ASCII text, logging up to 6 hits a needle
+/// with the 0x60 bytes around each. (The first try read in place on the
+/// game's thread and the game crashed, 2026-12-22.)
+fn find_field_names() -> String {
+    const CHUNK: usize = 1 << 20;
+    const OVERLAP: usize = 64;
+    let needles: Vec<(String, Vec<u8>)> = FIELD_NAMES
+        .iter()
+        .flat_map(|n| [(format!("joaat {n}"), joaat_kept(n).to_le_bytes().to_vec()), (format!("text {n}"), n.as_bytes().to_vec())])
+        .collect();
+    let mut hits: Vec<Vec<usize>> = vec![Vec::new(); needles.len()];
+    let mut buf = vec![0u8; CHUNK + OVERLAP];
+    let mut at = 0x18_0000_0000usize;
+    let mut read = 0usize;
+    let mut regions = 0u32;
+    while at < 0x18_4000_0000 && read < 1 << 30 {
+        let Some((b, s, state, protect)) = crate::glass::region_of(at) else { break };
+        let end = b + s.max(0x1000);
+        if state == 0x1000 && protect & 0xEE != 0 && protect & 0x100 == 0 {
+            regions += 1;
+            let mut from = b;
+            while from < end && read < 1 << 30 {
+                let len = (end - from).min(CHUNK + OVERLAP);
+                let got = copy_memory(from, &mut buf[..len]);
+                read += got;
+                let mem = &buf[..got];
+                for (k, (name, n)) in needles.iter().enumerate() {
+                    let aligned = name.starts_with("joaat");
+                    let mut i = 0;
+                    while hits[k].len() < 6 && i + n.len() <= mem.len() {
+                        let Some(p) = mem[i..].windows(n.len()).position(|w| w == n.as_slice()) else { break };
+                        let p = i + p;
+                        // A hit in the overlap is found again by the next chunk.
+                        if p < CHUNK && (!aligned || (from + p) % 4 == 0) {
+                            hits[k].push(from + p);
+                        }
+                        i = p + 1;
+                    }
+                }
+                from += CHUNK;
+            }
+        }
+        at = end;
+    }
+    let mut out = vec![format!("{regions} regions, {read:#x} bytes read")];
+    let mut around = [0u8; 0x60];
+    for (k, (name, _)) in needles.iter().enumerate() {
+        out.push(format!("{name}: {} hits", hits[k].len()));
+        for &h in &hits[k] {
+            let from = (h & !0xf).saturating_sub(0x20);
+            let got = copy_memory(from, &mut around);
+            let words: Vec<String> = around[..got].as_chunks::<8>().0.iter().map(|c| format!("{:016x}", u64::from_le_bytes(*c))).collect();
+            out.push(format!("  {h:#x} (from {from:#x}): {}", words.join(" ")));
+        }
+    }
+    out.join("\n")
+}
+
+/// Test 45: the handle slots whose object has type word `ty`, up to 8.
+fn handles_of_type(table: (usize, usize, usize), ty: u64) -> Vec<(usize, u64)> {
+    let (base, stride, used) = table;
+    let used = used.min(1 << 20);
+    let mut out = Vec::new();
+    if !readable(base, used * stride) {
+        return out;
+    }
+    // One VirtualQuery a region, not one an entry.
+    let mut ok: Option<(usize, usize)> = None;
+    for i in 0..used {
+        // SAFETY: the whole table was checked readable.
+        let e = unsafe { std::ptr::read_unaligned((base + i * stride) as *const u64) };
+        let o = (e & 0x00ff_ffff_ffff_ffff) as usize;
+        if e >> 56 == 0 || o < 0x10000 {
+            continue;
+        }
+        let inside = ok.is_some_and(|(b, s)| o >= b && o + 8 <= b + s);
+        if !inside {
+            if !readable(o, 8) {
+                continue;
+            }
+            ok = crate::glass::region_of(o).map(|(b, s, _, _)| (b, s));
+        }
+        // SAFETY: inside a region found readable.
+        if unsafe { std::ptr::read_unaligned(o as *const u64) } == ty {
+            out.push((i, o as u64));
+            if out.len() >= 8 {
+                break;
+            }
+        }
+    }
+    out
 }
 
 /// Reads an i32 at `at` if that memory can be read.
@@ -668,6 +1348,93 @@ fn read_i32(at: u64) -> Option<u32> {
     let at = usize::try_from(at).ok()?;
     // SAFETY: checked readable first.
     (at > 0x10000 && readable(at, 4)).then(|| unsafe { std::ptr::read_unaligned(at as *const u32) })
+}
+
+/// `len` bytes at `at`, then (to `depth` levels) 0x60 bytes behind each
+/// distinct pointer-looking word in them, each line tagged with its path.
+fn deep_dump(at: u64, len: usize, depth: u32) -> String {
+    fn walk(at: u64, len: usize, depth: u32, path: &str, seen: &mut HashSet<u64>, out: &mut Vec<String>) {
+        if !seen.insert(at) || out.len() > 60 {
+            return;
+        }
+        out.push(format!("{path} @{at:#x}: {}", dump(at, len)));
+        if depth == 0 {
+            return;
+        }
+        let Ok(p) = usize::try_from(at) else { return };
+        if p < 0x10000 || !readable(p, len) {
+            return;
+        }
+        for i in 0..len / 8 {
+            // SAFETY: checked readable above.
+            let w = unsafe { std::ptr::read_unaligned((p + i * 8) as *const u64) };
+            // Heap and image addresses of this process (canonical, 8-aligned).
+            if w > 0x1_0000_0000 && w < 0x7fff_ffff_ffff && w % 8 == 0 && usize::try_from(w).is_ok_and(|q| readable(q, 0x60)) {
+                walk(w, 0x60, depth - 1, &format!("{path}+{:#x}", i * 8), seen, out);
+            }
+        }
+    }
+    let mut out = Vec::new();
+    walk(at, len, depth, "", &mut HashSet::new(), &mut out);
+    out.join("\n")
+}
+
+/// The row size when `at` starts two rows sharing their second word, a
+/// heap pointer (Test 42: 0x20-byte Ringtone rows; Test 43's run: 0x28).
+fn row_stride(at: u64) -> Option<usize> {
+    let p = usize::try_from(at).ok()?;
+    if p < 0x10000 || p % 8 != 0 || !readable(p, 0x80) {
+        return None;
+    }
+    // SAFETY: checked readable.
+    let w = |i: usize| unsafe { std::ptr::read_unaligned((p + i * 8) as *const u64) };
+    let shared = w(1);
+    if !(0x1_0000_0000..0x7ff0_0000_0000).contains(&shared) || w(0) >> 16 != 1 {
+        return None;
+    }
+    [0x18, 0x20, 0x28, 0x30, 0x38, 0x40].into_iter().find(|&s| w(s / 8 + 1) == shared && w(s / 8) >> 16 == 1)
+}
+
+/// 0x400 bytes before and after `at`, a row a line, with every distinct
+/// image pointer named by module.
+fn rows_around(at: u64, stride: usize) -> String {
+    let start = at.saturating_sub(0x400 / stride as u64 * stride as u64);
+    let mut out = Vec::new();
+    let mut named = HashSet::new();
+    for line in 0..(0x800 / stride) as u64 {
+        let a = start + line * stride as u64;
+        let text = dump(a, stride);
+        out.push(format!("{:+#06x} @{a:#x}: {text}", a as i64 - at as i64));
+        if let Ok(p) = usize::try_from(a)
+            && readable(p, stride)
+        {
+            for i in 0..stride / 8 {
+                // SAFETY: checked readable.
+                let w = unsafe { std::ptr::read_unaligned((p + i * 8) as *const u64) };
+                if w > 0x7ff0_0000_0000 && w < 0x7fff_ffff_ffff && named.insert(w) {
+                    out.push(format!("      {w:#x} is {:?}", crate::glass::module_of(w as usize)));
+                }
+            }
+        }
+    }
+    // The shared pointer, read deeper.
+    if let Ok(p) = usize::try_from(at)
+        && readable(p, 0x10)
+    {
+        // SAFETY: checked readable.
+        let shared = unsafe { std::ptr::read_unaligned((p + 8) as *const u64) };
+        out.push(format!("shared pointer:\n{}", deep_dump(shared, 0x100, 1)));
+        // Its fifth word was an image pointer in every script object seen
+        // (the type info); name the module that holds it.
+        if let Ok(q) = usize::try_from(shared)
+            && readable(q, 0x28)
+        {
+            // SAFETY: checked readable.
+            let ty = unsafe { std::ptr::read_unaligned((q + 0x20) as *const u64) };
+            out.push(format!("its type info {ty:#x} is in {:?}", crate::glass::module_of(ty as usize)));
+        }
+    }
+    out.join("\n")
 }
 
 fn dump(at: u64, len: usize) -> String {
@@ -769,6 +1536,44 @@ pub struct UiBind {
     /// Offsets of Weather's announcements seen since it was registered.
     offsets: Vec<u64>,
     notes: u32,
+    /// Test 40: the Settings app's object and type while registered, the
+    /// reads made so far, and the last read (to log only changes).
+    settings: Option<(u64, u64)>,
+    settings_reads: u32,
+    settings_last: String,
+    settings_next: u64,
+    /// Test 41: type records seen, and how many named a wanted type.
+    types_seen: u32,
+    types_logged_full: u32,
+    /// Test 42: announcements logged, and how often each address came.
+    notify_logs: u32,
+    notify_seen: std::collections::HashMap<u64, u32>,
+    /// Test 43: the row list and the places are logged once.
+    rows_dumped: u32,
+    places_logged: bool,
+    /// Test 44: image pointers already named, and blocks dumped.
+    images_named: HashSet<u64>,
+    around_dumped: u32,
+    /// Test 45: the handle slot holding the live Settings object, once the
+    /// table was searched (once per registration).
+    live: Option<usize>,
+    live_searched: bool,
+    /// Test 46: our own object was asked for, and how often it was read.
+    made_asked: bool,
+    made_reads: u32,
+    /// Test 47: the field names were searched for.
+    names_searched: bool,
+    /// Test 48: young copies logged.
+    young_logged: u32,
+    /// Test 49: the paths to the rows were logged.
+    row_paths_logged: bool,
+    /// Test 51: the swap was asked for.
+    swap_asked: bool,
+    /// Test 55: ours was registered under UiSettingsApp's name.
+    registered_as_settings: bool,
+    /// Test 56: binding map logs so far, and when the last was.
+    map_logs: u32,
+    map_logged_at: u64,
 }
 
 impl UiBind {
@@ -783,6 +1588,12 @@ impl UiBind {
                 // sit 8 bytes past the registered pointer.
                 (UNREGISTER_OBJECT, "unregister object"),
             ]
+                .into_iter()
+                // Test 42: the announcements too, to see where the fields
+                // the Settings screen shows live. The mod's own announce
+                // (Weather's picture path) is off while `TILE_TEST` is on.
+                .chain(if NOTIFY_WATCH { vec![(NOTIFY, "field changed"), (NOTIFY_BY_HASH, "field changed by hash")] } else { vec![] })
+                .collect::<Vec<_>>()
                 .iter()
                 .filter(|(id, _)| vicehook::watch_native(*id, on_call))
                 .map(|(_, n)| *n)
@@ -797,6 +1608,194 @@ impl UiBind {
         let seen: Vec<Seen> = calls().drain(..).collect();
         for s in seen {
             self.take(s);
+        }
+        self.read_settings();
+        // Test 54: 9.5 s after ours was made the Co-op screen is open
+        // (the probe opens it ~8.4 s after); announce our field then.
+        let seen = MADE_SEEN_AT.load(Ordering::Acquire);
+        let slot = MADE_SLOT.load(Ordering::Acquire);
+        // Test 55: Settings is closed 6.5 s after ours (the probe's second
+        // EXIT), and the Co-op screen opens 8.5 s after: register between.
+        if seen != 0 && slot != usize::MAX && !self.registered_as_settings && now_ms() >= seen + 7300 {
+            self.registered_as_settings = true;
+            REGISTER_AS_SETTINGS.store(slot + 1, Ordering::Release);
+            dlog!(Info, "uibind", "Test 55: asked the script thread to register ours as UiSettingsApp");
+        }
+        let note = std::mem::take(&mut *REGISTER_NOTE.lock().unwrap_or_else(PoisonError::into_inner));
+        if !note.is_empty() {
+            dlog!(Info, "uibind", "Test 55: {note}");
+        }
+        if seen != 0 && slot != usize::MAX && now_ms() >= seen + 9500 && MADE_SEEN_AT.swap(0, Ordering::AcqRel) != 0 {
+            ANNOUNCE_OURS.store(slot + 1, Ordering::Release);
+            dlog!(Info, "uibind", "Test 54: asked the script thread to announce our +0x88");
+        }
+        // Test 56: once a second while ours exists, what the binding map
+        // holds for UiSettingsApp and UiCoopApp.
+        if slot != usize::MAX && now_ms() >= self.map_logged_at + 1000 && self.map_logs < 25 {
+            self.map_logged_at = now_ms();
+            self.map_logs += 1;
+            let ours = handle_table().and_then(|t| handle_object(t, slot));
+            dlog!(
+                Info,
+                "uibind",
+                "Test 56: map UiSettingsApp {:x?} UiCoopApp {:x?}; ours {ours:x?}; timer script {:#x}",
+                binding_of(SETTINGS_APP),
+                binding_of(COOP_APP),
+                TIMER_SCRIPT.load(Ordering::Relaxed)
+            );
+        }
+        let note = std::mem::take(&mut *ANNOUNCE_NOTE.lock().unwrap_or_else(PoisonError::into_inner));
+        if !note.is_empty() {
+            dlog!(Info, "uibind", "Test 54: {note}");
+        }
+        // Test 51: the swap's outcome, once.
+        let swap = std::mem::take(&mut *SWAP_NOTE.lock().unwrap_or_else(PoisonError::into_inner));
+        if !swap.is_empty() {
+            dlog!(Info, "uibind", "Test 51: {swap}");
+        }
+        // Test 48: the young-space copies made at announcements.
+        let copies: Vec<(usize, Vec<u8>)> = std::mem::take(&mut *YOUNG_COPIES.lock().unwrap_or_else(PoisonError::into_inner));
+        for (at, bytes) in copies {
+            self.young_logged += 1;
+            dlog!(Info, "uibind", "Test 48: young field {at:#x} as announced ({}):\n{}", self.young_logged, copy_text(at, &bytes));
+        }
+        // Test 47: the search runs on its own thread and may take a while.
+        if let Some(text) = NAMES_FOUND.lock().unwrap_or_else(PoisonError::into_inner).take() {
+            dlog!(Info, "uibind", "Test 47: field names in the runtime's memory {text}");
+        }
+    }
+
+    /// Test 40: while `UiSettingsApp` is registered, reads it (and what its
+    /// pointers lead to) every second, logging each time it changed.
+    fn read_settings(&mut self) {
+        let Some((object, ty)) = self.settings else { return };
+        let now = now_ms();
+        if self.settings_reads >= SETTINGS_READS || now < self.settings_next {
+            return;
+        }
+        self.settings_next = now + 1000;
+        // Test 45: the object moves after registering; find it again
+        // through the collector's handle table (its type word stays).
+        if !self.live_searched {
+            self.live_searched = true;
+            let head = *SETTINGS_HEAD.lock().unwrap_or_else(PoisonError::into_inner);
+            let young = vicehook::game_base().and_then(|b| word(b + YOUNG_AT));
+            let table = handle_table();
+            let in_young = young.map(|y| object >= y && object < y + 0x20_0000);
+            dlog!(
+                Info,
+                "uibind",
+                "Test 45: registered at {object:#x}; young space {young:x?} (holds it: {in_young:?}); handle table {table:x?}; heap {:x?}; at the call it read {head:x?}; now it reads {}",
+                (SCRIPT_HEAP.load(Ordering::Relaxed), game_tls_field(ALLOCATOR_AT)),
+                dump(object, 0x40)
+            );
+            if let (Some(t), Some((_, h))) = (table, head) {
+                let found = handles_of_type(t, h[0]);
+                dlog!(Info, "uibind", "Test 45: handles whose object has type {:#x}: {found:x?}", h[0]);
+                self.live = found.first().map(|&(i, _)| i);
+                for &(i, o) in found.iter().take(2) {
+                    dlog!(Info, "uibind", "Test 45: handle slot {i:#x}, object {o:#x}:\n{}", deep_dump(o, 0x100, 2));
+                }
+            }
+        }
+        // Test 47: where the field names live, once per run.
+        if NAME_SEARCH && !self.names_searched && self.live.is_some() {
+            self.names_searched = true;
+            let _ = std::thread::Builder::new().name("uibind-names".into()).spawn(|| {
+                let t = now_ms();
+                let text = find_field_names();
+                *NAMES_FOUND.lock().unwrap_or_else(PoisonError::into_inner) = Some(format!("({} ms):\n{text}", now_ms() - t));
+            });
+        }
+        // Test 49: once a row's class is known, the path from Settings to it.
+        let row_class = ROW_CLASS.load(Ordering::Relaxed);
+        if row_class != 0 && !self.row_paths_logged && now_ms() >= ROW_CLASS_AT.load(Ordering::Relaxed) + 3000 && let (Some(i), Some(t)) = (self.live, handle_table()) && let Some(o) = handle_object(t, i) {
+            self.row_paths_logged = true;
+            let t0 = now_ms();
+            let paths = paths_to_class(o, row_class);
+            dlog!(Info, "uibind", "Test 49: from Settings {o:#x} to rows of class {row_class:#x} ({} ms): {paths:?}", now_ms() - t0);
+            // Test 50: the chain Settings +0x88 → wrapper +0x8 → list
+            // (items from +0x28) → item +0x8 → row, and the classes'
+            // metadata tables (+0x28 of a class), to see where row text is.
+            let wrapper = word(o as usize + 0x88);
+            let list = wrapper.and_then(|w| word(w as usize + 8));
+            let items: Vec<u64> = list.map(|l| (0..3).filter_map(|k| word(l as usize + 0x28 + k * 8)).collect()).unwrap_or_default();
+            let mut text = vec![format!("wrapper {wrapper:x?}: {}", wrapper.map(|w| dump(w, 0x40)).unwrap_or_default())];
+            text.push(format!("list {list:x?}: {}", list.map(|l| dump(l, 0x80)).unwrap_or_default()));
+            for (k, &it) in items.iter().enumerate() {
+                text.push(format!("item {k} {it:#x}: {}", dump(it, 0x60)));
+                if let Some(row) = word(it as usize + 8) {
+                    text.push(format!("  row {row:#x}:\n{}", deep_dump(row, 0x40, 1)));
+                }
+            }
+            for (name, class) in [("row", Some(row_class)), ("item", items.first().and_then(|&i| word(i as usize))), ("wrapper", wrapper.and_then(|w| word(w as usize)))] {
+                if let Some(c) = class {
+                    text.push(format!("{name} class {c:#x}: {}", dump(c, 0x80)));
+                    if let Some(t) = word(c as usize + 0x28) {
+                        text.push(format!("  its +0x28 table {t:#x}: {}", dump(t, 0x100)));
+                    }
+                }
+            }
+            dlog!(Info, "uibind", "Test 50: the Ringtone chain:\n{}", text.join("\n"));
+        }
+        // Test 51: 6 s after the rows came, swap row 0's id (the probe takes
+        // pictures before and after).
+        if row_class != 0 && !self.swap_asked && now_ms() >= ROW_CLASS_AT.load(Ordering::Relaxed) + 6000 && let Some(i) = self.live {
+            self.swap_asked = true;
+            if PIECES[0].load(Ordering::Acquire) == 0 {
+                match notify_pieces() {
+                    Ok(n) => {
+                        PIECES[1].store(n.take as usize, Ordering::Release);
+                        PIECES[2].store(n.changed as usize, Ordering::Release);
+                        PIECES[3].store(n.release as usize, Ordering::Release);
+                        PIECES[0].store(n.lock, Ordering::Release);
+                    }
+                    Err(e) => dlog!(Warn, "uibind", "Test 51: no announce pieces: {e}"),
+                }
+            }
+            SWAP_SLOT.store(i + 1, Ordering::Release);
+            dlog!(Info, "uibind", "Test 51: asked the script thread to swap row 0's id");
+        }
+        // Test 46: make one of the same class ourselves, once, and follow it.
+        // Test 53: only once the Wallpaper rows exist (3 s after the swap),
+        // so ours can share Settings' wallpaper list (+0x88).
+        if !self.made_asked && let Some(i) = self.live && row_class != 0 && now_ms() >= ROW_CLASS_AT.load(Ordering::Relaxed) + 9000 {
+            self.made_asked = true;
+            MAKE_SHARE_FROM.store(i + 1, Ordering::Release);
+            let head = *SETTINGS_HEAD.lock().unwrap_or_else(PoisonError::into_inner);
+            if let Some((_, h)) = head {
+                dlog!(Info, "uibind", "Test 46: asking the script thread for a new object of class {:#x}: {:?}", h[0], make_object(h[0]));
+            }
+        }
+        let slot = MADE_SLOT.load(Ordering::Acquire);
+        if slot != usize::MAX && self.made_reads < 6 {
+            self.made_reads += 1;
+            if self.made_reads == 1 {
+                dlog!(Info, "uibind", "Test 46: {}", MADE_NOTE.lock().unwrap_or_else(PoisonError::into_inner));
+                dlog!(Info, "uibind", "Test 53: {} — registered as UiCoopApp ({COOP_APP:#x})", SHARED_NOTE.lock().unwrap_or_else(PoisonError::into_inner));
+            }
+            let ours = handle_table().and_then(|t| handle_object(t, slot));
+            dlog!(
+                Info,
+                "uibind",
+                "Test 46: ours, read {}: slot {slot:#x} → {ours:x?}: {}",
+                self.made_reads,
+                ours.map(|o| dump(o, 0x40)).unwrap_or_default()
+            );
+            dlog!(Info, "uibind", "Test 54: ours +0x88 = {:x?}", ours.and_then(|o| word(o as usize + WALLPAPERS_AT)));
+            if self.made_reads == 1 {
+                MADE_SEEN_AT.store(now_ms(), Ordering::Release);
+            }
+        }
+        let object = match (self.live, handle_table()) {
+            (Some(i), Some(t)) => handle_object(t, i).unwrap_or(object),
+            _ => object,
+        };
+        let text = deep_dump(object, 0x400, 2);
+        if text != self.settings_last {
+            self.settings_reads += 1;
+            dlog!(Info, "uibind", "Test 40: UiSettingsApp {object:#x} (type {ty:#x}), read {}:\n{text}", self.settings_reads);
+            self.settings_last = text;
         }
     }
 
@@ -817,6 +1816,17 @@ impl UiBind {
         }
         match s.native {
             REGISTER_OBJECT => {
+                // The type comes as its hash (not a pointer), as Weather's
+                // check below reads it.
+                if s.args[0] as u32 == SETTINGS_APP {
+                    dlog!(Info, "uibind", "Test 40: UiSettingsApp registered: object {:#x}", s.args[1]);
+                    self.settings = Some((s.args[1], s.args[0]));
+                    self.live = None;
+                    self.live_searched = false;
+                    self.settings_reads = 0;
+                    self.settings_last.clear();
+                    self.settings_next = 0;
+                }
                 // arg 0 is the type's hash; arg 1 is the object.
                 if s.args[0] as u32 == WEATHER_APP {
                     dlog!(Info, "uibind", "UiWeatherApp registered at {:#x}", s.args[1]);
@@ -840,17 +1850,84 @@ impl UiBind {
                 }
             }
             REGISTER_TYPE => {
+                // Test 41: the type records of Settings and Weather (whose
+                // field offsets are known), found by their hashes inside.
+                self.types_seen += 1;
+                let text = deep_dump(s.args[0], 0x18, 3);
+                let wanted = ["5068e3d9", "09d92c7e"].iter().any(|h| text.contains(h));
+                if wanted && self.types_logged_full < 6 {
+                    self.types_logged_full += 1;
+                    dlog!(Info, "uibind", "Test 41: type record {} at {:#x} names Settings or Weather:\n{text}", self.types_seen, s.args[0]);
+                }
+                if self.types_seen == 1 || self.types_seen.is_multiple_of(25) {
+                    dlog!(Info, "uibind", "Test 41: type record {} at {:#x}:\n{}", self.types_seen, s.args[0], deep_dump(s.args[0], 0x18, 2));
+                }
                 if self.notes < 40 {
                     self.notes += 1;
                     dlog!(Debug, "uibind", "register type: {:#x} (reads {:?})", s.args[0], read_i32(s.args[0]).map(|t| format!("{t:#x}")));
                 }
             }
             UNREGISTER_OBJECT => {
+                if self.settings.is_some_and(|(o, _)| o == s.args[0]) {
+                    dlog!(Info, "uibind", "Test 40: UiSettingsApp let go");
+                    self.settings = None;
+                }
                 if self.weather == Some(s.args[0]) {
                     dlog!(Info, "uibind", "UiWeatherApp let go (announcements at {})", self.offsets_text());
                     self.weather = None;
                     PENDING_AT.store(0, Ordering::Release);
                 }
+            }
+            NOTIFY | NOTIFY_BY_HASH if NOTIFY_WATCH && self.settings.is_some() && self.notify_logs < NOTIFY_LOGS => {
+                let (hash, at) = if s.native == NOTIFY { (None, s.args[0]) } else { (Some(s.args[0] as u32), s.args[1]) };
+                // Each address twice at most: Test 42's first run was used up
+                // by one object announced every frame.
+                let n = self.notify_seen.entry(at).or_insert(0);
+                *n += 1;
+                if *n > 2 {
+                    return;
+                }
+                self.notify_logs += 1;
+                let object = self.settings.map_or(0, |(o, _)| o);
+                // Test 43: once each, the list the rows sit in. Test 42 saw
+                // the Ringtone rows as 0x20-byte records whose second word,
+                // a pointer, is the same in every row.
+                if self.rows_dumped < 3
+                    && let Some(stride) = row_stride(at)
+                {
+                    self.rows_dumped += 1;
+                    dlog!(Info, "uibind", "Test 43: rows of {stride:#x} around {at:#x}:\n{}", rows_around(at, stride));
+                }
+                // Test 44: name the module of every image pointer the
+                // announced fields hold, without needing the rows to move.
+                if let Ok(p) = usize::try_from(at)
+                    && p % 4 == 0
+                    && readable(p, 0x60)
+                {
+                    for i in 0..12 {
+                        // SAFETY: checked readable.
+                        let w = unsafe { std::ptr::read_unaligned((p + i * 8) as *const u64) };
+                        if w > 0x7ff0_0000_0000 && w < 0x7fff_ffff_ffff && self.images_named.len() < 40 && self.images_named.insert(w) {
+                            dlog!(Info, "uibind", "Test 44: {w:#x} (in a field at {at:#x}) is {:?}", crate::glass::module_of(w as usize));
+                        }
+                    }
+                }
+                if self.around_dumped < 2 && at >> 24 != object >> 24 {
+                    self.around_dumped += 1;
+                    dlog!(Info, "uibind", "Test 44: around {at:#x}:\n{}", rows_around(at & !7, 0x20));
+                }
+                if !self.places_logged {
+                    self.places_logged = true;
+                    dlog!(Info, "uibind", "Test 43: the registered object {object:#x} is in region {:x?}", crate::glass::region_of(object as usize));
+                }
+                let place = if at >= object && at < object + 0x1000 { format!("Settings object +{:#x}", at - object) } else { "elsewhere".into() };
+                dlog!(
+                    Info,
+                    "uibind",
+                    "Test 42: field changed{} at {at:#x} ({place}):\n{}",
+                    hash.map(|h| format!(" (hash {h:#x})")).unwrap_or_default(),
+                    deep_dump(at, 0x40, 2)
+                );
             }
             NOTIFY_BY_HASH => {
                 if let Some(o) = self.weather
@@ -936,6 +2013,11 @@ impl UiBind {
         self.icon_field().map(|at| unsafe { std::ptr::read_unaligned(at as *const u64) })
     }
 
+    /// The Settings app's UI object is registered now.
+    pub fn settings_up(&self) -> bool {
+        self.settings.is_some()
+    }
+
     /// Announces Weather's current-icon field to the screen through the
     /// game's own handler of `_EVENTS_UI_NOTIFY_FIELD_CHANGED`.
     ///
@@ -989,4 +2071,17 @@ impl UiBind {
         }
     }
 
+}
+
+#[cfg(test)]
+mod joaat_tests {
+    use super::*;
+
+    #[test]
+    fn ui_names_hash_with_case_kept() {
+        assert_eq!(joaat_kept("UiSettingsApp"), SETTINGS_APP);
+        assert_eq!(joaat_kept("UiWeatherApp"), 0x09d9_2f7e);
+        assert_eq!(joaat_kept("_uniqueId"), 3_653_670_931);
+        assert_eq!(COOP_APP, 0xbe0d_311e);
+    }
 }

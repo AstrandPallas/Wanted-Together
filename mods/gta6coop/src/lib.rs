@@ -15,6 +15,7 @@
 //! `mod coop dump` writes everything the mod knows into it.
 
 mod autotest;
+mod phoneprobe;
 mod commands;
 mod companion;
 mod crowd;
@@ -231,6 +232,7 @@ fn main(m: Mod) {
     c.kept = feature::load_kept(&m, &mut c.features);
     header(&m, &c);
     c.auto = autotest::AutoTest::load(&m);
+    c.phone.set_auto(phoneprobe::PhoneProbe::load(&m));
     dlog!(Info, "mod", "experimental switches (off unless kept on): {:?}", c.kept);
     let menu_key = c.settings.menu_key;
     *coop() = Some(c);
@@ -404,7 +406,8 @@ fn tick(m: &Mod, menu: &mut Menu, typing: &mut Option<Typing>) {
             }
         }
         let status = status_short(c);
-        c.phone.tick(m, menu, c.settings.phone_app, c.settings.phone_screen, &status);
+        let free = c.me_state.as_ref().is_some_and(|s| s.activity == coop_net::activity::FREE && !s.scene && !s.dead);
+        c.phone.tick(m, menu, c.settings.phone_app, c.settings.phone_screen, &status, free);
     }
     for action in actions {
         dlog!(Info, "menu", "{action:?}");

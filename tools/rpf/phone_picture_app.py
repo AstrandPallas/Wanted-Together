@@ -24,7 +24,11 @@ through vicerpf's mod loader (vicerpf_mods.dll), which turns the check off.
 The result is a vicerpf mod, "gta6coop-phone", installed into VODKA's mods
 folder with `vicerpf mod install`. The game's files are not touched.
 
-  python phone_picture_app.py <game folder> <vicerpf.exe> <work folder> [<VODKA mods folder>]
+Without --picture, the picture app's screen becomes the Co-op app's native
+screen instead: Settings' Wallpaper screen, reading the UiSettingsApp object
+the mod registers while the Co-op app is open.
+
+  python phone_picture_app.py [--picture] <game folder> <vicerpf.exe> <work folder> [<VODKA mods folder>]
 """
 import subprocess
 import sys
@@ -35,6 +39,15 @@ import rbf
 ARCHIVE = "data/ui/ui_content.rpf"
 PICTURE_SCREEN = "phone/app_texture_display_only/screens/app_texture_display_only_main.zmt"
 WEATHER_SCREEN = "phone/app_weather/screens/app_weather_main.zmt"
+WALLPAPER_SCREEN = "phone/app_settings/screens/app_settings_wallpaper.zmt"
+# The apps' flows: each loads what its screens use (its "resource loader").
+PICTURE_FLOW = "phone/app_texture_display_only/flow/app_texture_display_only.zmt"
+SETTINGS_FLOW = "phone/app_settings/flow/app_settings.zmt"
+# The object the Co-op screen reads. Bindings find fields by the class's own
+# reflection, so a name the game doesn't know ("UiCoopApp") binds nothing
+# (Test 54): the screen keeps UiSettingsApp, and the mod registers an object
+# of that class under that name while the Co-op app is open.
+COOP_OBJECT = "UiSettingsApp"
 PICTURE = "app_texture_display_only"
 
 
@@ -95,6 +108,50 @@ def show_our_picture(picture_root):
     ET.SubElement(tiled, "rbf-text").text = SCREEN_PICTURE
 
 
+def coop_list_screen(wallpaper_root):
+    """The Co-op app's native screen: Settings' Wallpaper screen (a grid of
+    picture cards, a footer line, Back = CELLPHONE EXIT like Weather's),
+    reading the mod's object instead of the Settings app's."""
+    if COOP_OBJECT == "UiSettingsApp":
+        return sum(1 for t in wallpaper_root.iter("rbf-text") if t.text and t.text.startswith("UiSettingsApp."))
+    renamed = 0
+    for t in wallpaper_root.iter("rbf-text"):
+        if t.text and t.text.startswith("UiSettingsApp."):
+            t.text = COOP_OBJECT + t.text[len("UiSettingsApp"):]
+            renamed += 1
+    if renamed == 0:
+        raise SystemExit("the Wallpaper screen binds nothing of UiSettingsApp")
+    return renamed
+
+
+def load_settings_parts(picture_flow, settings_flow):
+    """Adds what Settings loads for its screens' parts (the card templates,
+    their textures, its feedback context) to the picture app's resource
+    loader: without them the Co-op screen's grid has no template to build
+    tiles from and stays empty (Tests 53-59). Settings' own screens aren't
+    added: the Co-op app has one screen of its own."""
+    def resources(root):
+        found = [r for r in root.iter("Resources")]
+        if len(found) != 1:
+            raise SystemExit(f"expected one resource list in a flow, found {len(found)}")
+        return found[0]
+    ours, theirs = resources(picture_flow), resources(settings_flow)
+    have = {ET_text(i) for i in ours}
+    added = 0
+    for item in theirs:
+        if item.get("type") == "UIObjectSceneStreamingDependencyResource" or ET_text(item) in have:
+            continue
+        ours.append(item)
+        added += 1
+    if added == 0:
+        raise SystemExit("Settings' flow loads nothing to add")
+    return added
+
+
+def ET_text(item):
+    return " ".join(t.text or "" for t in item.iter("rbf-text"))
+
+
 def extract_one(vicerpf, archive, exe, entry, out):
     run(vicerpf, "extract", archive, "--exe", exe, "-p", "*" + entry, "-o", out)
     found = [f for f in out.rglob("*.zmt") if f.as_posix().endswith(entry)]
@@ -104,6 +161,9 @@ def extract_one(vicerpf, archive, exe, entry, out):
 
 
 def main(argv):
+    # --picture: the earlier screen (our one picture) instead of the list.
+    picture_only = "--picture" in argv
+    argv = [a for a in argv if a != "--picture"]
     if len(argv) not in (3, 4):
         print(__doc__)
         return 2
@@ -125,14 +185,28 @@ def main(argv):
     # The picture app's screen, with Weather's Back behavior.
     pv, picture = rbf.load(extract_one(vicerpf, archive, exe, PICTURE_SCREEN, work / "screens"))
     _, weather = rbf.load(extract_one(vicerpf, archive, exe, WEATHER_SCREEN, work / "screens"))
-    px = rbf.to_xml(picture)
-    add_back(px, rbf.to_xml(weather))
-    show_our_picture(px)
+    if picture_only:
+        px = rbf.to_xml(picture)
+        add_back(px, rbf.to_xml(weather))
+        show_our_picture(px)
+        what = f"shows {SCREEN_PICTURE}"
+    else:
+        _, wallpaper = rbf.load(extract_one(vicerpf, archive, exe, WALLPAPER_SCREEN, work / "screens"))
+        px = rbf.to_xml(wallpaper)
+        n = coop_list_screen(px)
+        fv, flow = rbf.load(extract_one(vicerpf, archive, exe, PICTURE_FLOW, work / "flows"))
+        _, settings_flow = rbf.load(extract_one(vicerpf, archive, exe, SETTINGS_FLOW, work / "flows"))
+        fx = rbf.to_xml(flow)
+        added = load_settings_parts(fx, rbf.to_xml(settings_flow))
+        flow_out = mod / "data.rpf" / ARCHIVE / PICTURE_FLOW
+        flow_out.parent.mkdir(parents=True, exist_ok=True)
+        flow_out.write_bytes(rbf.dump(fv, rbf.from_xml(fx)))
+        what = f"shows the Wallpaper grid reading {COOP_OBJECT} ({n} bindings), loading {added} of Settings' parts"
     screen = mod / "data.rpf" / ARCHIVE / PICTURE_SCREEN
     screen.parent.mkdir(parents=True, exist_ok=True)
     screen.write_bytes(rbf.dump(pv, rbf.from_xml(px)))
     run(vicerpf, "mod", "init", mod, "--name", "gta6coop-phone", "--game", game)
-    print(f"built {mod}: VISE's tiles open {PICTURE}, which has a Back button and shows {SCREEN_PICTURE}")
+    print(f"built {mod}: VISE's tiles open {PICTURE}, which has a Back button and {what}")
     if len(argv) == 4:
         said = run(vicerpf, "mod", "install", game, mod, "--mods", argv[3])
         print(said.strip())
