@@ -44,12 +44,21 @@
 //!
 //! **Copying them (guest).** For each door of the host's round the guest
 //! finds its own: the object of the same model nearest where the host's
-//! stands (`GET_CLOSEST_OBJECT_OF_TYPE`), then its door handle. It locks it
-//! and sets its open ratio like the host's, and keeps pushing the ratio
-//! while the door swings back. A door that drops out of the rounds is
-//! unlocked and shut again, and on `reset` everything set is undone. A door
-//! pushed open for a moment (a ped walking through) is not sent: it has to
-//! stay open [`HELD`] first, or be locked open.
+//! stands (`GET_CLOSEST_OBJECT_OF_TYPE`), then its door handle. First it
+//! reads that door's own flag and ratio; then it locks it and sets its open
+//! ratio like the host's (writing only what differs), and keeps pushing the
+//! ratio while the door swings back. A door that drops out of the rounds is
+//! given back as the guest's game had it (its own flag and ratio, as read),
+//! and on `reset` everything set is undone. A property whose read failed is
+//! neither written nor given back. A door pushed open for a moment (a ped
+//! walking through) is not sent: it has to stay open [`HELD`] first, or be
+//! locked open.
+//!
+//! **Native budget (host).** A listing's item sets are read
+//! [`LISTED_PER_FRAME`] items a frame (a listing takes some frames; the next
+//! starts [`SCAN_EVERY`] after the last began, once it is through), and only
+//! [`SAMPLED_PER_TICK`] known doors are read per [`SAMPLE_EVERY`], in turn.
+//! `IS_DOOR_CLOSED` is asked no more once it agreed [`CLOSED_ENOUGH`] times.
 
 use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
@@ -257,6 +266,14 @@ const KEEP_RADIUS: f32 = 45.0;
 /// The most an item set may list, and new objects asked about per scan.
 const MAX_LISTED: i32 = 1024;
 const PROBES_PER_SCAN: usize = 48;
+/// Items read from the listing's item sets per frame (all sets together):
+/// a full listing of two sets of [`MAX_LISTED`] takes 32 frames.
+const LISTED_PER_FRAME: usize = 64;
+/// Known doors read per [`SAMPLE_EVERY`], in turn.
+const SAMPLED_PER_TICK: usize = 8;
+/// `IS_DOOR_CLOSED` is only a check on the ratio guess: asked no more once
+/// it agreed this often.
+const CLOSED_ENOUGH: u32 = 20;
 /// Objects known not to be doors, before the list starts over.
 const NOT_DOORS_CAP: usize = 4096;
 /// Open this far (either way) counts as open.
@@ -317,6 +334,59 @@ fn canonical(mut doors: Vec<Door>) -> Vec<Door> {
     doors
 }
 
+/// One item set of a listing, read a few items a frame.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ItemSet {
+    id: i32,
+    size: i32,
+    next: i32,
+}
+
+impl ItemSet {
+    fn done(&self) -> bool {
+        self.next >= self.size
+    }
+}
+
+/// A listing of the objects near the players, read over several frames.
+/// Its item sets live until it is read through or dropped
+/// ([`Doors::drop_listing`], on every reset and give-up).
+#[derive(Debug, Default)]
+struct Listing {
+    sets: Vec<ItemSet>,
+    items: Vec<Guid>,
+}
+
+fn destroy(m: &Mod, l: &Listing) {
+    for s in &l.sets {
+        call(m, n::DESTROY_ITEMSET, "DESTROY_ITEMSET", &Args::new().int(s.id));
+    }
+}
+
+/// The next items to read, at most `budget`, as (set, index), moving the
+/// sets on past them.
+fn next_items(sets: &mut [ItemSet], budget: usize) -> Vec<(i32, i32)> {
+    let mut out = Vec::new();
+    for s in sets.iter_mut() {
+        while !s.done() && out.len() < budget {
+            out.push((s.id, s.next));
+            s.next += 1;
+        }
+    }
+    out
+}
+
+/// Up to `n` of `len` things in turn from `at`: their indices, and where the
+/// next turn starts.
+fn in_turn(len: usize, at: usize, n: usize) -> (Vec<usize>, usize) {
+    if len == 0 {
+        return (Vec::new(), 0);
+    }
+    let start = at % len;
+    let take = n.min(len);
+    ((0..take).map(|i| (start + i) % len).collect(), (start + take) % len)
+}
+
 /// The doors to send within the cap: the nearest to either player first.
 fn choose(mut cands: Vec<(f32, Door)>, cap: usize) -> Vec<Door> {
     cands.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| key(&a.1).cmp(&key(&b.1))));
@@ -361,7 +431,8 @@ impl Book {
     fn take(&mut self, round: u32, doors: Vec<Door>, now: Instant) {
         self.heard = Some(now);
         let newer = self.current.is_none_or(|c| (round.wrapping_sub(c) as i32) > 0);
-        if self.current != Some(round) {
+        let starts = self.current != Some(round);
+        if starts {
             if !newer {
                 return;
             }
@@ -369,8 +440,12 @@ impl Book {
             self.started = Some(now);
         }
         if doors.is_empty() {
-            // An empty round: every door is as the map has it.
-            self.doors.clear();
+            // An empty batch starting a newer round: every door is as the
+            // map has it. One of the round already current says nothing: a
+            // late duplicate, or a packet whose doors were all thrown out.
+            if starts {
+                self.doors.clear();
+            }
             return;
         }
         for d in doors {
@@ -397,11 +472,29 @@ impl Book {
     }
 }
 
-/// What the guest did to one of its own doors, to be undone.
+/// One of the guest's own doors: how it was before this mod touched it, and
+/// what this mod set on it since, to be undone.
+///
+/// The door's own flag and ratio are read when the door is first taken up
+/// (`was_*`; `None` until a read worked). A property whose own value is not
+/// known is neither written nor given back: a door locked by default in
+/// the guest's game stays locked, an open one stays open.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 struct Applied {
-    locked: bool,
+    was_locked: Option<bool>,
+    was_ratio: Option<f32>,
+    /// The lock this mod set, when it differs from the door's own.
+    locked: Option<bool>,
+    /// The ratio this mod set, when it differs from the door's own.
     open: Option<f32>,
+}
+
+impl Applied {
+    /// The door as first read, nothing set yet.
+    #[cfg(test)]
+    fn read(locked: bool, ratio: f32) -> Applied {
+        Applied { was_locked: Some(locked), was_ratio: Some(ratio), ..Applied::default() }
+    }
 }
 
 /// One thing to do to a door.
@@ -417,39 +510,47 @@ enum Act {
 fn acts(want: &Door, applied: Applied, now_ratio: Option<f32>, pushed: Option<Duration>) -> Vec<Act> {
     let mut out = Vec::new();
     let lock = want.state & door::LOCKED != 0;
-    if lock != applied.locked {
+    // As far as known: what this mod set, else the door's own. Not known:
+    // left alone until it is.
+    if let Some(is) = applied.locked.or(applied.was_locked)
+        && is != lock
+    {
         out.push(Act::Lock(lock));
     }
-    if want.state & door::OPEN != 0 {
-        let off = now_ratio.is_none_or(|r| (r - want.open).abs() > RATIO_OFF);
-        let due = pushed.is_none_or(|p| p >= PUSH_EVERY);
-        if applied.open != Some(want.open) || (off && due) {
-            out.push(Act::Ratio(want.open));
+    if let Some(was) = applied.was_ratio {
+        if want.state & door::OPEN != 0 {
+            let off = now_ratio.is_none_or(|r| (r - want.open).abs() > RATIO_OFF);
+            let due = pushed.is_none_or(|p| p >= PUSH_EVERY);
+            if applied.open.unwrap_or(was) != want.open || (off && due) {
+                out.push(Act::Ratio(want.open));
+            }
+        } else if applied.open.is_some() {
+            // The host's is shut again: as this game had it.
+            out.push(Act::Ratio(was));
         }
-    } else if applied.open.is_some() {
-        out.push(Act::Ratio(0.0));
     }
     out
 }
 
-/// What gives a door back to the map: unlocked and shut, as far as this mod
-/// changed it.
+/// What gives a door back as this game had it: only what this mod changed,
+/// back to what it read before.
 fn undo(applied: Applied) -> Vec<Act> {
     let mut out = Vec::new();
-    if applied.locked {
-        out.push(Act::Lock(false));
+    if let (Some(_), Some(was)) = (applied.locked, applied.was_locked) {
+        out.push(Act::Lock(was));
     }
-    if applied.open.is_some() {
-        out.push(Act::Ratio(0.0));
+    if let (Some(_), Some(was)) = (applied.open, applied.was_ratio) {
+        out.push(Act::Ratio(was));
     }
     out
 }
 
-/// `applied` after `act` went through.
+/// `applied` after `act` went through. Setting a door back to its own value
+/// leaves nothing to undo.
 fn after(mut applied: Applied, act: Act) -> Applied {
     match act {
-        Act::Lock(on) => applied.locked = on,
-        Act::Ratio(r) => applied.open = (r != 0.0).then_some(r),
+        Act::Lock(on) => applied.locked = (applied.was_locked != Some(on)).then_some(on),
+        Act::Ratio(r) => applied.open = (applied.was_ratio != Some(r)).then_some(r),
     }
     applied
 }
@@ -505,6 +606,8 @@ pub struct Doors {
     // The host.
     known: HashMap<Guid, HostDoor>,
     not_doors: HashSet<Guid>,
+    listing: Option<Listing>,
+    sample_at: usize,
     last_scan: Option<Instant>,
     last_sample: Option<Instant>,
     last_send: Option<Instant>,
@@ -539,7 +642,7 @@ impl Doors {
         dlog!(Warn, "doors", "doors are not shared for the rest of this game run: {why}");
         self.broken = Some(why);
         self.release_all(m, "switched off");
-        self.forget_host();
+        self.forget_host(m);
     }
 
     /// A nonsense answer of `nat`; gives up after a few.
@@ -636,8 +739,9 @@ impl Doors {
 
     // ---- The host.
 
-    /// The objects round `at`, from an item set (as objects.rs does).
-    fn list(&mut self, m: &Mod, at: Vector3) -> Result<Vec<Guid>, String> {
+    /// Fills an item set with the objects round `at` (as objects.rs does);
+    /// its items are read over the next frames ([`Doors::walk`]).
+    fn fill(&mut self, m: &Mod, at: Vector3, into: &mut Listing) -> Result<(), String> {
         let set = call(m, n::CREATE_ITEMSET, "CREATE_ITEMSET", &Args::new().bool(true)).map(Result4::int);
         self.checks.first(Nat::ItemSet, || format!("{set:?}"));
         let set = match set {
@@ -645,23 +749,52 @@ impl Doors {
             Some(s) if s == 0 || s == -1 => return Err(format!("CREATE_ITEMSET gave {s}")),
             Some(s) => s,
         };
+        // Owned from here: destroyed with the listing, whatever happens.
+        into.sets.push(ItemSet { id: set, size: 0, next: 0 });
         let count = call(m, n::_GET_ENTITIES_NEAR_POINT, "_GET_ENTITIES_NEAR_POINT", &Args::new().vector(at).float(SCAN_RADIUS).int(set).int(0)).map(Result4::int);
         let size = call(m, n::GET_ITEMSET_SIZE, "GET_ITEMSET_SIZE", &Args::new().int(set)).map(Result4::int);
         self.checks.first(Nat::NearPoint, || format!("{count:?} / {size:?}"));
-        let mut out = Vec::new();
-        if let Some(size) = size.filter(|s| (0..=MAX_LISTED).contains(s)) {
-            for i in 0..size {
-                let item = call(m, n::GET_INDEXED_ITEM_IN_ITEMSET, "GET_INDEXED_ITEM_IN_ITEMSET", &Args::new().int(i).int(set));
-                if let Some(g) = item.map(Result4::guid).filter(|g| g.is_some()) {
-                    out.push(g);
-                }
-            }
-        }
-        call(m, n::DESTROY_ITEMSET, "DESTROY_ITEMSET", &Args::new().int(set));
         match size {
             None => Err("GET_ITEMSET_SIZE could not be called".into()),
             Some(s) if !(0..=MAX_LISTED).contains(&s) => Err(format!("GET_ITEMSET_SIZE gave {s}")),
-            _ => Ok(out),
+            Some(s) => {
+                if let Some(last) = into.sets.last_mut() {
+                    last.size = s;
+                }
+                Ok(())
+            }
+        }
+    }
+
+    /// Starts a listing round the players: one item set each.
+    fn start_listing(&mut self, m: &Mod, anchors: &[[f32; 3]]) -> Result<(), String> {
+        let mut listing = Listing::default();
+        for a in anchors {
+            if let Err(why) = self.fill(m, v3(*a), &mut listing) {
+                destroy(m, &listing);
+                return Err(why);
+            }
+        }
+        self.listing = Some(listing);
+        Ok(())
+    }
+
+    /// Reads the next few items of the listing; `true` once all are read.
+    fn walk(&mut self, m: &Mod) -> bool {
+        let Some(l) = self.listing.as_mut() else { return true };
+        for (set, i) in next_items(&mut l.sets, LISTED_PER_FRAME) {
+            let item = call(m, n::GET_INDEXED_ITEM_IN_ITEMSET, "GET_INDEXED_ITEM_IN_ITEMSET", &Args::new().int(i).int(set));
+            if let Some(g) = item.map(Result4::guid).filter(|g| g.is_some()) {
+                l.items.push(g);
+            }
+        }
+        l.sets.iter().all(ItemSet::done)
+    }
+
+    /// Lets go of a listing half read, its item sets with it.
+    fn drop_listing(&mut self, m: &Mod) {
+        if let Some(l) = self.listing.take() {
+            destroy(m, &l);
         }
     }
 
@@ -675,9 +808,17 @@ impl Doors {
         if anchors.is_empty() {
             return;
         }
-        if self.last_scan.is_none_or(|t| now.saturating_duration_since(t) >= SCAN_EVERY) {
+        if self.listing.is_none() && self.last_scan.is_none_or(|t| now.saturating_duration_since(t) >= SCAN_EVERY) {
             self.last_scan = Some(now);
-            self.scan(m, f, &anchors);
+            if let Err(why) = self.start_listing(m, &anchors) {
+                self.give_up(m, why);
+                return;
+            }
+        }
+        if self.listing.is_some() && self.walk(m) {
+            let l = self.listing.take().unwrap_or_default();
+            destroy(m, &l);
+            self.scan(m, f, &anchors, l.items);
             if !self.active() {
                 return;
             }
@@ -688,24 +829,12 @@ impl Doors {
         }
     }
 
-    /// Lists the objects near the players and finds the doors among them.
-    fn scan(&mut self, m: &Mod, f: &Frame, anchors: &[[f32; 3]]) {
+    /// Finds the doors among the objects a listing near the players gave.
+    fn scan(&mut self, m: &Mod, f: &Frame, anchors: &[[f32; 3]], listed: Vec<Guid>) {
         self.counts.scans += 1;
         let skip: Vec<Guid> = [f.me, f.stand_in, f.their_car].into_iter().flatten().collect();
-        let mut listed: Vec<Guid> = Vec::new();
-        let mut items = 0usize;
-        for a in anchors {
-            match self.list(m, v3(*a)) {
-                Ok(list) => {
-                    items += list.len();
-                    listed.extend(list.into_iter().filter(|g| !skip.contains(g)));
-                }
-                Err(why) => {
-                    self.give_up(m, why);
-                    return;
-                }
-            }
-        }
+        let items = listed.len();
+        let mut listed: Vec<Guid> = listed.into_iter().filter(|g| !skip.contains(g)).collect();
         listed.sort_unstable_by_key(|g| (g.high, g.low));
         listed.dedup();
         if self.not_doors.len() > NOT_DOORS_CAP {
@@ -773,8 +902,12 @@ impl Doors {
 
     /// Reads the known doors and sends a round when due or changed.
     fn sample(&mut self, m: &Mod, f: &Frame, anchors: &[[f32; 3]], now: Instant) {
-        let guids: Vec<Guid> = self.known.keys().copied().collect();
-        for g in guids {
+        // A few doors each time, in turn; the others keep what they last read.
+        let mut guids: Vec<Guid> = self.known.keys().copied().collect();
+        guids.sort_unstable_by_key(|g| (g.high, g.low));
+        let (picked, next) = in_turn(guids.len(), self.sample_at, SAMPLED_PER_TICK);
+        self.sample_at = next;
+        for g in picked.into_iter().map(|i| guids[i]) {
             let Some(handle) = self.known.get(&g).map(|d| d.handle) else { continue };
             let Some(ratio) = self.ratio(m, handle) else {
                 if !self.active() {
@@ -786,9 +919,11 @@ impl Doors {
             if !self.active() {
                 return;
             }
-            self.check_closed(m, handle, ratio);
-            if !self.active() {
-                return;
+            if self.agree < CLOSED_ENOUGH {
+                self.check_closed(m, handle, ratio);
+                if !self.active() {
+                    return;
+                }
             }
             if let Some(d) = self.known.get_mut(&g) {
                 d.ratio = ratio;
@@ -820,7 +955,9 @@ impl Doors {
         self.sent_round = Some(round);
     }
 
-    fn forget_host(&mut self) {
+    fn forget_host(&mut self, m: &Mod) {
+        self.drop_listing(m);
+        self.sample_at = 0;
         self.known.clear();
         self.not_doors.clear();
         self.sent_round = None;
@@ -930,30 +1067,55 @@ impl Doors {
             }
             return;
         }
-        let Some((want, applied, pushed)) = self.mine.get(&k).map(|c| (c.want.clone(), c.applied, c.pushed)) else { return };
-        let now_ratio = if want.state & door::OPEN != 0 { self.ratio(m, handle) } else { None };
+        let Some((want, mut applied, pushed)) = self.mine.get(&k).map(|c| (c.want.clone(), c.applied, c.pushed)) else { return };
+        // The door's own state, read before anything is written to it (and
+        // again on later frames while a read failed).
+        let mut first_ratio = None;
+        if applied.was_locked.is_none() {
+            applied.was_locked = self.locked(m, handle);
+            if !self.active() {
+                return;
+            }
+        }
+        if applied.was_ratio.is_none() {
+            first_ratio = self.ratio(m, handle);
+            applied.was_ratio = first_ratio;
+            if !self.active() {
+                return;
+            }
+        }
+        if let (Some(r), Some(l)) = (first_ratio, applied.was_locked) {
+            dlog!(Debug, "doors", "this game's door {handle:#x} was {} at ratio {r:.2}: given back so", if l { "locked" } else { "unlocked" });
+        }
+        let now_ratio = match first_ratio {
+            Some(r) => Some(r),
+            None if want.state & door::OPEN != 0 => self.ratio(m, handle),
+            None => None,
+        };
         if !self.active() {
             return;
         }
-        let mut applied = applied;
+        // Kept up to date before each write, so a give-up part way through
+        // undoes exactly what went through.
+        if let Some(c) = self.mine.get_mut(&k) {
+            c.applied = applied;
+        }
         for a in acts(&want, applied, now_ratio, pushed.map(|t| now.saturating_duration_since(t))) {
             if !self.act(m, handle, a) {
                 return;
             }
             applied = after(applied, a);
-            if let Act::Ratio(_) = a
-                && let Some(c) = self.mine.get_mut(&k)
-            {
-                c.pushed = Some(now);
+            if let Some(c) = self.mine.get_mut(&k) {
+                c.applied = applied;
+                if let Act::Ratio(_) = a {
+                    c.pushed = Some(now);
+                }
             }
-        }
-        if let Some(c) = self.mine.get_mut(&k) {
-            c.applied = applied;
         }
     }
 
-    /// Gives one door back to the map: unlocked and shut, as far as this mod
-    /// changed it.
+    /// Gives one door back as this game had it before: only what this mod
+    /// changed, back to the flag and ratio it read first.
     fn release(&mut self, m: &Mod, k: Key, why: &str) {
         let Some(c) = self.mine.remove(&k) else { return };
         if let Slot::Own { entity, handle } = c.slot
@@ -1011,8 +1173,8 @@ impl Feature for Doors {
     fn step(&mut self, m: &Mod, f: &Frame) -> Option<(String, bool)> {
         if !self.active() {
             self.release_all(m, "doors are off");
-            if !self.known.is_empty() {
-                self.forget_host();
+            if !self.known.is_empty() || self.listing.is_some() {
+                self.forget_host(m);
             }
             self.book.clear();
             return None;
@@ -1022,8 +1184,8 @@ impl Feature for Doors {
             self.book.clear();
             self.host_step(m, f);
         } else {
-            if !self.known.is_empty() {
-                self.forget_host();
+            if !self.known.is_empty() || self.listing.is_some() {
+                self.forget_host(m);
             }
             self.guest_step(m, f);
         }
@@ -1032,8 +1194,8 @@ impl Feature for Doors {
 
     fn idle(&mut self, m: &Mod, _me: Option<Guid>) {
         self.release_all(m, "not connected");
-        if !self.known.is_empty() {
-            self.forget_host();
+        if !self.known.is_empty() || self.listing.is_some() {
+            self.forget_host(m);
         }
         self.book.clear();
     }
@@ -1079,7 +1241,7 @@ impl Feature for Doors {
 
     fn reset(&mut self, m: &Mod, _me: Option<Guid>) {
         self.release_all(m, "the session ended");
-        self.forget_host();
+        self.forget_host(m);
         self.book.clear();
         self.disagree = 0;
         self.agree = 0;
@@ -1240,32 +1402,134 @@ mod tests {
 
     #[test]
     fn the_guest_locks_opens_and_keeps_pushing_a_door_that_swings_back() {
+        let free = Applied::read(false, 0.0);
         let locked = a_door(1, 0.0, door::LOCKED, 0.0);
-        assert_eq!(acts(&locked, Applied::default(), None, None), vec![Act::Lock(true)]);
-        assert!(acts(&locked, Applied { locked: true, open: None }, None, None).is_empty(), "done already");
+        assert_eq!(acts(&locked, free, None, None), vec![Act::Lock(true)]);
+        let set_lock = after(free, Act::Lock(true));
+        assert!(acts(&locked, set_lock, None, None).is_empty(), "done already");
         let open = a_door(1, 0.0, door::OPEN, 0.5);
-        assert_eq!(acts(&open, Applied::default(), Some(0.0), None), vec![Act::Ratio(0.5)]);
-        let set = Applied { locked: false, open: Some(0.5) };
+        assert_eq!(acts(&open, free, Some(0.0), None), vec![Act::Ratio(0.5)]);
+        let set = after(free, Act::Ratio(0.5));
+        assert_eq!(set.open, Some(0.5));
         assert!(acts(&open, set, Some(0.48), Some(Duration::from_secs(2))).is_empty(), "where it should be");
         assert_eq!(acts(&open, set, Some(0.1), Some(Duration::from_secs(2))), vec![Act::Ratio(0.5)], "swung back: pushed again");
         assert!(acts(&open, set, Some(0.1), Some(Duration::from_millis(100))).is_empty(), "not every frame");
         let both = a_door(1, 0.0, door::LOCKED | door::OPEN, -1.0);
         assert_eq!(acts(&both, set, Some(0.5), None), vec![Act::Lock(true), Act::Ratio(-1.0)], "now locked open the other way");
-        assert_eq!(acts(&open, Applied { locked: true, open: Some(0.5) }, Some(0.5), Some(Duration::from_secs(2))), vec![Act::Lock(false)]);
-        assert_eq!(acts(&locked, Applied { locked: true, open: Some(0.5) }, None, None), vec![Act::Ratio(0.0)], "the host shut it, still locked");
+        let locked_open = after(set, Act::Lock(true));
+        assert_eq!(acts(&open, locked_open, Some(0.5), Some(Duration::from_secs(2))), vec![Act::Lock(false)]);
+        assert_eq!(acts(&locked, locked_open, None, None), vec![Act::Ratio(0.0)], "the host shut it, still locked: back to the door's own ratio");
+    }
+
+    #[test]
+    fn the_guests_own_lock_and_ratio_are_given_back_as_they_were() {
+        // Locked by default in the guest's game, and the host's is locked too:
+        // nothing written, nothing undone.
+        let own_locked = Applied::read(true, 0.0);
+        let locked = a_door(1, 0.0, door::LOCKED, 0.0);
+        assert!(acts(&locked, own_locked, None, None).is_empty(), "already locked: not written");
+        assert!(undo(own_locked).is_empty(), "never unlocked on release");
+        // The host's is unlocked and held open: unlocked for it, then locked again on release.
+        let open = a_door(1, 0.0, door::OPEN, 0.5);
+        let done = acts(&open, own_locked, Some(0.0), None).into_iter().fold(own_locked, after);
+        assert_eq!((done.locked, done.open), (Some(false), Some(0.5)));
+        assert_eq!(undo(done), vec![Act::Lock(true), Act::Ratio(0.0)], "back to locked and shut");
+        assert_eq!(undo(done).into_iter().fold(done, after), own_locked, "nothing of this mod's left");
+        // Open in the guest's own game: given back open, not shut.
+        let own_open = Applied::read(false, 0.8);
+        let shut_locked = acts(&locked, own_open, None, None).into_iter().fold(own_open, after);
+        assert_eq!(shut_locked.open, None, "the host's is shut: the guest's own ratio is left alone");
+        assert_eq!(undo(shut_locked), vec![Act::Lock(false)]);
+        let pushed = acts(&open, own_open, Some(0.8), None).into_iter().fold(own_open, after);
+        assert_eq!(undo(pushed), vec![Act::Ratio(0.8)], "back to its own 0.8");
+        assert_eq!(acts(&locked, pushed, None, None), vec![Act::Lock(true), Act::Ratio(0.8)], "the host's shut again: the guest's back to its own");
+        // A read that failed: that property is neither written nor given back.
+        let no_flag = Applied { was_ratio: Some(0.0), ..Applied::default() };
+        assert!(acts(&locked, no_flag, None, None).is_empty(), "lock not known: not written");
+        assert_eq!(acts(&open, no_flag, Some(0.0), None), vec![Act::Ratio(0.5)]);
+        let no_ratio = Applied { was_locked: Some(false), ..Applied::default() };
+        assert_eq!(acts(&open, no_ratio, Some(0.0), None), vec![], "ratio not known: not written");
+        let mut odd = Applied { was_locked: None, was_ratio: None, locked: Some(true), open: Some(0.5) };
+        assert!(undo(odd).is_empty(), "nothing known to give back");
+        odd.was_ratio = Some(0.2);
+        assert_eq!(undo(odd), vec![Act::Ratio(0.2)]);
     }
 
     #[test]
     fn only_what_was_set_is_undone() {
-        assert!(undo(Applied::default()).is_empty(), "nothing set, nothing touched");
-        assert_eq!(undo(Applied { locked: true, open: None }), vec![Act::Lock(false)]);
-        assert_eq!(undo(Applied { locked: false, open: Some(-0.4) }), vec![Act::Ratio(0.0)]);
-        assert_eq!(undo(Applied { locked: true, open: Some(1.0) }), vec![Act::Lock(false), Act::Ratio(0.0)]);
+        let free = Applied::read(false, 0.0);
+        assert!(undo(Applied::default()).is_empty(), "nothing read, nothing touched");
+        assert!(undo(free).is_empty(), "nothing set, nothing touched");
+        assert_eq!(undo(Applied { locked: Some(true), ..free }), vec![Act::Lock(false)]);
+        assert_eq!(undo(Applied { open: Some(-0.4), ..free }), vec![Act::Ratio(0.0)]);
+        assert_eq!(undo(Applied { locked: Some(true), open: Some(1.0), ..free }), vec![Act::Lock(false), Act::Ratio(0.0)]);
         // The bookkeeping follows each act, so undo matches what was done.
         let want = a_door(1, 0.0, door::LOCKED | door::OPEN, 0.7);
-        let applied = acts(&want, Applied::default(), None, None).into_iter().fold(Applied::default(), after);
-        assert_eq!(applied, Applied { locked: true, open: Some(0.7) });
-        assert_eq!(undo(applied).into_iter().fold(applied, after), Applied::default(), "back to as the map has it");
+        let applied = acts(&want, free, None, None).into_iter().fold(free, after);
+        assert_eq!((applied.locked, applied.open), (Some(true), Some(0.7)));
+        assert_eq!(undo(applied).into_iter().fold(applied, after), free, "back to as this game had it");
+    }
+
+    #[test]
+    fn a_late_duplicate_or_emptied_packet_of_the_current_round_wipes_nothing() {
+        let t = Instant::now();
+        let a = a_door(1, 0.0, door::LOCKED, 0.0);
+        let b = a_door(2, 0.0, door::OPEN, 0.5);
+        let mut book = Book::default();
+        book.take(7, vec![a.clone(), b.clone()], t);
+        // coop-net drops doors it can't take: a duplicate (or garbled) packet
+        // of round 7 drained later comes as (7, []).
+        book.take(7, vec![], t + Duration::from_millis(50));
+        assert_eq!(book.wanted(t + Duration::from_millis(60)), canonical(vec![a.clone(), b.clone()]), "round 7 still has both");
+        assert_eq!(book.wanted(t + GRACE + Duration::from_millis(60)), canonical(vec![a.clone(), b.clone()]), "and after the grace too");
+        book.take(8, vec![], t + Duration::from_millis(900));
+        assert!(book.wanted(t + Duration::from_millis(900)).is_empty(), "an empty batch starting round 8: none");
+        book.take(8, vec![a.clone()], t + Duration::from_millis(950));
+        book.take(8, vec![], t + Duration::from_millis(960));
+        assert_eq!(book.wanted(t + Duration::from_millis(970)), vec![a.clone()], "round 8's own empty duplicate");
+    }
+
+    #[test]
+    fn a_listing_is_read_a_few_items_a_frame() {
+        let mut sets = vec![ItemSet { id: 1, size: 100, next: 0 }, ItemSet { id: 2, size: 30, next: 0 }];
+        let mut read = Vec::new();
+        let mut frames = 0;
+        while !sets.iter().all(ItemSet::done) {
+            let got = next_items(&mut sets, LISTED_PER_FRAME);
+            assert!(got.len() <= LISTED_PER_FRAME);
+            read.extend(got);
+            frames += 1;
+            assert!(frames < 100);
+        }
+        assert_eq!(frames, 3, "130 items, 64 a frame");
+        assert_eq!(read.len(), 130);
+        assert_eq!(read[0], (1, 0));
+        assert_eq!(read[99], (1, 99));
+        assert_eq!(read[100], (2, 0));
+        assert_eq!(read[129], (2, 29));
+        assert!(next_items(&mut sets, LISTED_PER_FRAME).is_empty(), "nothing more");
+        let mut empty = vec![ItemSet { id: 3, size: 0, next: 0 }];
+        assert!(next_items(&mut empty, 64).is_empty() && empty[0].done(), "an empty set is done at once");
+        let full = 2 * MAX_LISTED as usize;
+        assert!(full.div_ceil(LISTED_PER_FRAME) <= 32, "two full sets well within a second at 60 fps");
+    }
+
+    #[test]
+    fn known_doors_are_sampled_in_turn() {
+        assert_eq!(in_turn(0, 5, 8), (vec![], 0));
+        assert_eq!(in_turn(3, 0, 8), (vec![0, 1, 2], 0), "fewer than the cap: all of them");
+        assert_eq!(in_turn(20, 0, 8), ((0..8).collect(), 8));
+        assert_eq!(in_turn(20, 16, 8), (vec![16, 17, 18, 19, 0, 1, 2, 3], 4), "round the end");
+        assert_eq!(in_turn(5, 17, 2), (vec![2, 3], 4), "a cursor past a shrunk list");
+        let mut seen = HashSet::new();
+        let mut at = 0;
+        for _ in 0..3 {
+            let (picked, next) = in_turn(20, at, SAMPLED_PER_TICK);
+            assert!(picked.len() <= SAMPLED_PER_TICK);
+            seen.extend(picked);
+            at = next;
+        }
+        assert_eq!(seen.len(), 20, "every door read within three ticks");
     }
 
     #[test]
