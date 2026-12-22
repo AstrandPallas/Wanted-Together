@@ -9,6 +9,16 @@
 //! confirmed in this build yet: the first answers are logged, a date that
 //! makes no sense is never sent or set, and the guest stops setting it if
 //! three tries in a row do not take.
+//!
+//! Rain and wind go the same way (`GET_RAIN_LEVEL`, `GET_WIND_SPEED`,
+//! `SET_RAIN`, `SET_WIND_SPEED`, all named in the catalogue but untested in
+//! this build). The guest holds the host's weather blend already, and the
+//! blend may carry the rain and wind by itself: so the guest sets them only
+//! when its own reading stays off the host's for two seconds, and from then
+//! on follows the host's changes. There is no native to read the wind's
+//! direction (none falls between `GET_CURR_WEATHER_STATE` and
+//! `GET_WIND_SPEED`), so the host sends none; a guest given one sets it with
+//! the unnamed row that falls where `SET_WIND_DIRECTION` would (a guess).
 
 use std::time::{Duration, Instant};
 
@@ -39,7 +49,18 @@ pub const NATIVES: &[(&str, u64)] = &[
     ("GET_CLOCK_MONTH", n::GET_CLOCK_MONTH),
     ("GET_CLOCK_YEAR", n::GET_CLOCK_YEAR),
     ("SET_CLOCK_DATE", n::SET_CLOCK_DATE),
+    ("GET_RAIN_LEVEL", n::GET_RAIN_LEVEL),
+    ("GET_WIND_SPEED", n::GET_WIND_SPEED),
+    ("SET_RAIN", n::SET_RAIN),
+    ("SET_WIND_SPEED", n::SET_WIND_SPEED),
+    ("SET_WIND_DIRECTION?", SET_WIND_DIRECTION),
 ];
+
+/// `void SET_WIND_DIRECTION(float)`, a guess: the only row between
+/// `SET_WEATHER_TYPE` and `SET_WIND_SPEED` in docs/game-map.md (handler
+/// 0x3e92150, one float, nothing back). Given radians, as this build's
+/// headings are.
+const SET_WIND_DIRECTION: u64 = 0xa0a8_2dd5_d52b_bf6e;
 
 /// A calendar date as the game counts it: day of month (1-31), month (0-11),
 /// year.
@@ -222,6 +243,10 @@ pub struct WorldSync {
     date_told: bool,
     /// The guest's setting of the host's date.
     date: DateApply,
+    /// Rain and wind: read on the host, set on the guest.
+    air: Air,
+    /// The host's rain and wind last logged.
+    air_logged: Option<(Option<f32>, Option<f32>)>,
 }
 
 /// Seconds between two times of day, the short way round.
@@ -246,8 +271,339 @@ fn kinds(w: Option<(u32, u32, f32)>) -> Option<(u32, u32)> {
     w.map(|(from, to, _)| (from, to))
 }
 
+// ---- Rain and wind.
+
+/// A rain level read from a game, if it is one: 0 to 1, a hair over either
+/// end taken as the end.
+fn rain_of(raw: f32) -> Option<f32> {
+    (raw.is_finite() && (-0.01..=1.01).contains(&raw)).then(|| raw.clamp(0.0, 1.0))
+}
+
+/// A wind speed read from a game, if it is one: 0 to 100 m/s.
+fn wind_of(raw: f32) -> Option<f32> {
+    (raw.is_finite() && (-0.01..=100.0).contains(&raw)).then(|| raw.max(0.0))
+}
+
+/// A wind direction in degrees, if it is one, as 0 to 360.
+fn dir_of(deg: f32) -> Option<f32> {
+    (deg.is_finite() && deg.abs() <= 3600.0).then(|| deg.rem_euclid(360.0))
+}
+
+/// Degrees between two directions, the short way round.
+fn angle_gap(a: f32, b: f32) -> f32 {
+    let d = (a - b).rem_euclid(360.0);
+    d.min(360.0 - d)
+}
+
+/// Unanswered or nonsense reads in a row after which the host stops asking.
+const READ_TRIES: u8 = 3;
+
+/// The host's reading of one value, which gives up after [`READ_TRIES`] bad
+/// answers in a row.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Reader {
+    /// The first answer has been logged.
+    told: bool,
+    misses: u8,
+    /// Given up: not asked again this session.
+    off: bool,
+}
+
+/// What a [`Reader`] made of one answer, for the log.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Read {
+    /// A value to send.
+    Value(f32),
+    /// Nothing to send this time (none, or nonsense: the raw answer).
+    Miss(Option<f32>),
+    /// That miss was the last: the reader is off now.
+    GaveUp(Option<f32>),
+    /// Off: not asked.
+    Off,
+}
+
+impl Reader {
+    /// Takes the answer `ask` gives (`None`: the native could not be called),
+    /// kept only when `sane` makes a value of it.
+    fn read(&mut self, ask: impl FnOnce() -> Option<f32>, sane: fn(f32) -> Option<f32>) -> Read {
+        if self.off {
+            return Read::Off;
+        }
+        let raw = ask();
+        match raw.and_then(sane) {
+            Some(v) => {
+                self.misses = 0;
+                Read::Value(v)
+            }
+            None => {
+                self.misses += 1;
+                if self.misses >= READ_TRIES {
+                    self.off = true;
+                    Read::GaveUp(raw)
+                } else {
+                    Read::Miss(raw)
+                }
+            }
+        }
+    }
+
+    /// [`Reader::read`], logged: the first answer, and giving up.
+    fn read_logged(&mut self, name: &str, ask: impl FnOnce() -> Option<f32>, sane: fn(f32) -> Option<f32>) -> Option<f32> {
+        let r = self.read(ask, sane);
+        let first = !std::mem::replace(&mut self.told, true);
+        match r {
+            Read::Value(v) => {
+                if first {
+                    dlog!(Info, "world", "{name} answers {v} (not yet confirmed in this build)");
+                }
+                Some(v)
+            }
+            Read::Miss(raw) => {
+                if first {
+                    dlog!(Warn, "world", "{name} answers {raw:?}, which makes no sense: not sent while that lasts");
+                }
+                None
+            }
+            Read::GaveUp(raw) => {
+                dlog!(Warn, "world", "{name} answered {raw:?} {READ_TRIES} times in a row: no longer read or sent this session");
+                None
+            }
+            Read::Off => None,
+        }
+    }
+}
+
+/// How far the guest's own value may be from the host's before it is set,
+/// and how far the host's must move before it is set again.
+#[derive(Clone, Copy, Debug)]
+struct Tune {
+    off_by: f32,
+    step: f32,
+}
+
+const RAIN: Tune = Tune { off_by: 0.1, step: 0.05 };
+/// Metres a second.
+const WIND: Tune = Tune { off_by: 1.0, step: 0.5 };
+/// Degrees the host's wind must turn before it is set again.
+const DIR_STEP: f32 = 10.0;
+/// Seconds in a row the guest's own value must be off the host's before it
+/// is set: the blend set this second may not have reached it yet.
+const OFF_FOR: u8 = 2;
+/// Sets in a row that do not read back before the guest stops setting (the
+/// game may ease towards a set value).
+const SET_TRIES: u8 = 5;
+
+/// What the guest does about one of the host's values (rain or wind speed).
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Hold {
+    /// Left to this game: its weather blend (the host's) gives it. `off` is
+    /// how many seconds in a row its own value was not the host's.
+    Own { off: u8 },
+    /// Set to `to`; whether it took is read next second.
+    Set { to: f32, misses: u8 },
+    /// Given up: the game does not keep it set.
+    Off,
+}
+
+impl Default for Hold {
+    fn default() -> Self {
+        Hold::Own { off: 0 }
+    }
+}
+
+/// What to do this second.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Step {
+    Leave,
+    Set(f32),
+    /// Stop setting and give the value back to the game.
+    GiveUp,
+}
+
+/// The next [`Hold`] and what to do, from this game's own reading `mine`
+/// (`None`: unreadable) and the host's `want`.
+fn next(hold: Hold, mine: Option<f32>, want: f32, t: Tune) -> (Hold, Step) {
+    let near = |a: f32, b: f32, by: f32| (a - b).abs() <= by;
+    match hold {
+        Hold::Own { off } => {
+            if mine.is_some_and(|v| near(v, want, t.off_by)) {
+                (Hold::Own { off: 0 }, Step::Leave)
+            } else if off + 1 >= OFF_FOR {
+                (Hold::Set { to: want, misses: 0 }, Step::Set(want))
+            } else {
+                (Hold::Own { off: off + 1 }, Step::Leave)
+            }
+        }
+        Hold::Set { to, misses } => {
+            // Unreadable: it cannot be checked, so it is taken to have worked.
+            if mine.is_none_or(|v| near(v, to, t.off_by)) {
+                if near(want, to, t.step) {
+                    (Hold::Set { to, misses: 0 }, Step::Leave)
+                } else {
+                    (Hold::Set { to: want, misses: 0 }, Step::Set(want))
+                }
+            } else if misses + 1 >= SET_TRIES {
+                (Hold::Off, Step::GiveUp)
+            } else {
+                (Hold::Set { to: want, misses: misses + 1 }, Step::Set(want))
+            }
+        }
+        Hold::Off => (Hold::Off, Step::Leave),
+    }
+}
+
+/// Whether the guest sets the host's wind direction again: the first time,
+/// or once it has turned [`DIR_STEP`] from what was set.
+fn dir_due(set: Option<f32>, want: f32) -> bool {
+    set.is_none_or(|was| angle_gap(was, want) > DIR_STEP)
+}
+
+/// What `SET_RAIN` and `SET_WIND_SPEED` are given to let the game's own
+/// weather drive them again (GTA V's way; untested in this build).
+const LET_GO: f32 = -1.0;
+
+/// The host's rain and wind on the guest, and their reading on the host.
+#[derive(Default)]
+struct Air {
+    rain_read: Reader,
+    wind_read: Reader,
+    rain: Hold,
+    wind: Hold,
+    /// The first comparison has been logged.
+    rain_told: bool,
+    wind_told: bool,
+    /// The wind direction last set, in degrees, and whether setting it is
+    /// given up.
+    dir: Option<f32>,
+    dir_off: bool,
+}
+
+fn rain_level(m: &Mod) -> Option<f32> {
+    nat!(m, GET_RAIN_LEVEL, &Args::new()).map(|r| r.float())
+}
+
+fn wind_speed(m: &Mod) -> Option<f32> {
+    nat!(m, GET_WIND_SPEED, &Args::new()).map(|r| r.float())
+}
+
+impl Air {
+    /// On the host: this game's rain and wind to send.
+    fn host(&mut self, m: &Mod) -> (Option<f32>, Option<f32>) {
+        let rain = self.rain_read.read_logged("GET_RAIN_LEVEL", || rain_level(m), rain_of);
+        let wind = self.wind_read.read_logged("GET_WIND_SPEED", || wind_speed(m), wind_of);
+        (rain, wind)
+    }
+
+    /// On the guest, after the host's blend is set: the host's rain and wind.
+    fn guest(&mut self, m: &Mod, w: &WorldState) {
+        if let Some(want) = w.rain.and_then(rain_of) {
+            let mine = rain_level(m).and_then(rain_of);
+            let (hold, step) = next(self.rain, mine, want, RAIN);
+            self.rain = Self::apply(m, "SET_RAIN", n::SET_RAIN, "rain", (self.rain, hold), step, mine, want, &mut self.rain_told);
+        }
+        if let Some(want) = w.wind.and_then(wind_of) {
+            let mine = wind_speed(m).and_then(wind_of);
+            let (hold, step) = next(self.wind, mine, want, WIND);
+            self.wind = Self::apply(m, "SET_WIND_SPEED", n::SET_WIND_SPEED, "wind", (self.wind, hold), step, mine, want, &mut self.wind_told);
+        }
+        if let Some(want) = w.wind_dir.and_then(dir_of)
+            && !self.dir_off
+            && dir_due(self.dir, want)
+        {
+            let r = call(m, SET_WIND_DIRECTION, "SET_WIND_DIRECTION?", &Args::new().float(want.to_radians()));
+            if r.is_some() {
+                if self.dir.is_none() {
+                    dlog!(Info, "world", "SET_WIND_DIRECTION? (unnamed row {SET_WIND_DIRECTION:#x}, a guess) set to the host's {want:.0} degrees");
+                }
+                self.dir = Some(want);
+            } else {
+                dlog!(Warn, "world", "SET_WIND_DIRECTION? ({SET_WIND_DIRECTION:#x}) could not be called: the wind's direction is not followed");
+                self.dir_off = true;
+            }
+        }
+    }
+
+    /// Does `step` for one value and logs what is worth knowing; the new hold.
+    #[allow(clippy::too_many_arguments)]
+    fn apply(
+        m: &Mod,
+        name: &'static str,
+        hash: u64,
+        what: &str,
+        (was, hold): (Hold, Hold),
+        step: Step,
+        mine: Option<f32>,
+        want: f32,
+        told: &mut bool,
+    ) -> Hold {
+        match step {
+            Step::Leave => {
+                if !*told && hold == (Hold::Own { off: 0 }) {
+                    *told = true;
+                    dlog!(Info, "world", "the host's weather blend carries its {what} here: this game reads {mine:?}, the host {want}; not set");
+                }
+                hold
+            }
+            Step::Set(v) => {
+                if call(m, hash, name, &Args::new().float(v)).is_none() {
+                    dlog!(Warn, "world", "{name} could not be called: the host's {what} is not followed");
+                    return Hold::Off;
+                }
+                match was {
+                    Hold::Own { .. } => {
+                        *told = true;
+                        dlog!(
+                            Info,
+                            "world",
+                            "this game's {what} reads {mine:?} under the host's blend, the host's {want}: the blend does not carry it, {name}({v}) (untested in this build)"
+                        );
+                    }
+                    Hold::Set { misses: 0, .. } if matches!(hold, Hold::Set { misses: 0, .. }) => {
+                        dlog!(Debug, "world", "host {what} changed: {name}({v})");
+                    }
+                    _ => dlog!(Debug, "world", "{name}({v}) again: this game read {mine:?}"),
+                }
+                hold
+            }
+            Step::GiveUp => {
+                dlog!(
+                    Warn,
+                    "world",
+                    "{name} did not take {SET_TRIES} times (this game reads {mine:?}, the host {want}): no longer setting the {what}, {name}({LET_GO})"
+                );
+                call(m, hash, name, &Args::new().float(LET_GO));
+                hold
+            }
+        }
+    }
+
+    /// Gives this game's own rain and wind back, where they were set.
+    fn release(&mut self, m: &Mod) {
+        for (hold, name, hash) in [(self.rain, "SET_RAIN", n::SET_RAIN), (self.wind, "SET_WIND_SPEED", n::SET_WIND_SPEED)] {
+            if matches!(hold, Hold::Set { .. }) {
+                call(m, hash, name, &Args::new().float(LET_GO));
+                dlog!(Info, "world", "{name}({LET_GO}): this game's own again (untested in this build)");
+            }
+        }
+        if self.dir.is_some() {
+            // No reading to put back, and no known way to let go of it: the
+            // game's next weather change moves it, or it stays.
+            dlog!(Info, "world", "the wind's direction stays where the host's was (no way to give it back is known)");
+        }
+    }
+}
+
+/// Whether two readings of one value differ by more than `by` (or one is
+/// missing and the other is not), for the host's log.
+fn moved(a: Option<f32>, b: Option<f32>, by: f32) -> bool {
+    match (a, b) {
+        (Some(a), Some(b)) => (a - b).abs() > by,
+        (a, b) => a.is_some() != b.is_some(),
+    }
+}
+
 impl WorldSync {
-    /// On the host: sends the world (clock, weather, date), the rules and
+    /// On the host: sends the world (clock, weather, date, rain, wind), the rules and
     /// `extras` once a second.
     pub fn host_tick_with(&mut self, m: &Mod, session: &Session, rules: Rules, extras: HostExtras) {
         if self.last.is_some_and(|t| t.elapsed() < WORLD_EVERY) {
@@ -257,6 +613,7 @@ impl WorldSync {
         match world::clock(m) {
             Some((hour, minute, second)) => {
                 let date = self.host_date(m);
+                let (rain, wind) = self.air.host(m);
                 let w = WorldState {
                     hour,
                     minute,
@@ -266,8 +623,15 @@ impl WorldSync {
                     date,
                     save: extras.save,
                     crowd: extras.crowd,
-                    ..WorldState::default()
+                    rain,
+                    wind,
+                    // No native to read it (see the top of this file).
+                    wind_dir: None,
                 };
+                if self.air_logged.is_none_or(|(rain, wind)| moved(rain, w.rain, RAIN.off_by) || moved(wind, w.wind, WIND.off_by)) {
+                    dlog!(Info, "world", "host rain now {:?}, wind {:?} m/s", w.rain, w.wind);
+                    self.air_logged = Some((w.rain, w.wind));
+                }
                 // Only a change of weather, not each step of a transition between two.
                 if self.applied.is_none_or(|was| kinds(was.weather) != kinds(w.weather)) {
                     dlog!(Info, "world", "host weather now {} at {hour:02}:{minute:02}:{second:02}", weather_text(w.weather));
@@ -431,6 +795,7 @@ impl WorldSync {
             dlog!(Debug, "world", "SET_CURR_WEATHER_STATE refused {}", weather_text(w.weather));
         }
         self.guest_date(m, w.date);
+        self.air.guest(m, w);
         if !self.held {
             self.held = true;
             dlog!(Info, "world", "following the host's time and weather: {w:?}; this game had {mine:?}");
@@ -453,6 +818,7 @@ impl WorldSync {
 
     /// Gives the clock and weather back to this game.
     pub fn release(&mut self, m: &Mod) {
+        self.air.release(m);
         if self.held {
             world::pause_clock(m, false);
             world::release_weather(m);
@@ -529,6 +895,139 @@ mod tests {
         assert!(!date_sane((31, 1, 2026)));
         assert!(!date_sane((1, 12, 2026)));
         assert!(!date_sane((1, 0, 0)));
+    }
+
+    #[test]
+    fn only_real_rain_and_wind_are_taken() {
+        assert_eq!(rain_of(0.0), Some(0.0));
+        assert_eq!(rain_of(0.4), Some(0.4));
+        assert_eq!(rain_of(1.0), Some(1.0));
+        assert_eq!(rain_of(1.005), Some(1.0), "a hair over is the end");
+        assert_eq!(rain_of(-0.005), Some(0.0));
+        assert_eq!(rain_of(-1.0), None, "-1 is 'not overridden', not a level");
+        assert_eq!(rain_of(2.0), None);
+        assert_eq!(rain_of(f32::NAN), None);
+        assert_eq!(rain_of(f32::INFINITY), None);
+        assert_eq!(wind_of(0.0), Some(0.0));
+        assert_eq!(wind_of(12.5), Some(12.5));
+        assert_eq!(wind_of(-0.001), Some(0.0));
+        assert_eq!(wind_of(-1.0), None);
+        assert_eq!(wind_of(250.0), None);
+        assert_eq!(wind_of(f32::NAN), None);
+        assert_eq!(dir_of(90.0), Some(90.0));
+        assert_eq!(dir_of(-90.0), Some(270.0));
+        assert_eq!(dir_of(720.0), Some(0.0));
+        assert_eq!(dir_of(1.0e6), None);
+        assert_eq!(dir_of(f32::NAN), None);
+        // Whatever is taken passes the protocol's own check.
+        for raw in [-0.01, 0.0, 0.5, 1.01] {
+            let w = WorldState { rain: rain_of(raw), wind: wind_of(raw * 100.0), ..WorldState::default() };
+            assert!(w.is_sane(), "{raw}");
+        }
+    }
+
+    #[test]
+    fn wind_turns_the_short_way_round() {
+        assert!((angle_gap(350.0, 10.0) - 20.0).abs() < 1e-4);
+        assert!((angle_gap(10.0, 350.0) - 20.0).abs() < 1e-4);
+        assert!((angle_gap(0.0, 180.0) - 180.0).abs() < 1e-4);
+        assert!(dir_due(None, 0.0), "the first one is always set");
+        assert!(!dir_due(Some(355.0), 3.0));
+        assert!(dir_due(Some(355.0), 20.0));
+    }
+
+    #[test]
+    fn the_host_gives_up_reading_after_a_few_bad_answers() {
+        let mut r = Reader::default();
+        assert_eq!(r.read(|| Some(0.3), rain_of), Read::Value(0.3));
+        assert_eq!(r.read(|| Some(7.0), rain_of), Read::Miss(Some(7.0)));
+        assert_eq!(r.read(|| None, rain_of), Read::Miss(None));
+        // A good answer starts the count again.
+        assert_eq!(r.read(|| Some(0.0), rain_of), Read::Value(0.0));
+        assert!(matches!(r.read(|| Some(f32::NAN), rain_of), Read::Miss(Some(x)) if x.is_nan()));
+        assert_eq!(r.read(|| None, rain_of), Read::Miss(None));
+        assert_eq!(r.read(|| None, rain_of), Read::GaveUp(None));
+        let mut asked = false;
+        assert_eq!(
+            r.read(
+                || {
+                    asked = true;
+                    Some(0.5)
+                },
+                rain_of
+            ),
+            Read::Off
+        );
+        assert!(!asked, "off: the native is not called again");
+    }
+
+    #[test]
+    fn rain_the_blend_carries_is_left_alone() {
+        let mut hold = Hold::default();
+        for _ in 0..10 {
+            let (h, step) = next(hold, Some(0.62), 0.6, RAIN);
+            assert_eq!(step, Step::Leave);
+            hold = h;
+        }
+        assert_eq!(hold, Hold::Own { off: 0 });
+    }
+
+    #[test]
+    fn rain_the_blend_does_not_carry_is_set_after_two_seconds() {
+        let (h, step) = next(Hold::default(), Some(0.0), 0.8, RAIN);
+        assert_eq!(step, Step::Leave, "the blend set this second may not have reached it yet");
+        let (h, step) = next(h, Some(0.0), 0.8, RAIN);
+        assert_eq!(step, Step::Set(0.8));
+        assert_eq!(h, Hold::Set { to: 0.8, misses: 0 });
+        // One second off then back is not enough.
+        let (h, _) = next(Hold::default(), Some(0.0), 0.8, RAIN);
+        let (h, step) = next(h, Some(0.75), 0.8, RAIN);
+        assert_eq!((h, step), (Hold::Own { off: 0 }, Step::Leave));
+        // Unreadable here: set (on joining), as nothing says the blend carries it.
+        let (h, _) = next(Hold::default(), None, 0.3, RAIN);
+        assert_eq!(next(h, None, 0.3, RAIN).1, Step::Set(0.3));
+    }
+
+    #[test]
+    fn set_rain_follows_only_real_changes() {
+        let held = Hold::Set { to: 0.5, misses: 0 };
+        assert_eq!(next(held, Some(0.5), 0.53, RAIN), (held, Step::Leave), "a small move is not set");
+        assert_eq!(next(held, Some(0.5), 0.7, RAIN), (Hold::Set { to: 0.7, misses: 0 }, Step::Set(0.7)));
+        assert_eq!(next(held, None, 0.5, RAIN), (held, Step::Leave), "unreadable: taken to have worked");
+    }
+
+    #[test]
+    fn rain_that_does_not_take_is_given_up() {
+        let mut hold = Hold::Set { to: 1.0, misses: 0 };
+        let mut steps = Vec::new();
+        for _ in 0..SET_TRIES {
+            let (h, step) = next(hold, Some(0.0), 1.0, RAIN);
+            steps.push(step);
+            hold = h;
+        }
+        assert_eq!(steps.last(), Some(&Step::GiveUp));
+        assert!(steps[..steps.len() - 1].iter().all(|s| *s == Step::Set(1.0)));
+        assert_eq!(hold, Hold::Off);
+        assert_eq!(next(hold, Some(0.0), 0.2, RAIN), (Hold::Off, Step::Leave));
+        // Reading back in time clears the count.
+        let (h, _) = next(Hold::Set { to: 1.0, misses: 0 }, Some(0.0), 1.0, RAIN);
+        assert_eq!(next(h, Some(0.98), 1.0, RAIN), (Hold::Set { to: 1.0, misses: 0 }, Step::Leave));
+    }
+
+    #[test]
+    fn wind_uses_its_own_bounds() {
+        let held = Hold::Set { to: 8.0, misses: 0 };
+        assert_eq!(next(held, Some(8.6), 8.3, WIND).1, Step::Leave);
+        assert_eq!(next(held, Some(8.0), 9.0, WIND).1, Step::Set(9.0));
+        assert_eq!(next(Hold::Own { off: 0 }, Some(4.5), 5.0, WIND).1, Step::Leave);
+    }
+
+    #[test]
+    fn host_logs_only_real_moves() {
+        assert!(!moved(Some(0.5), Some(0.55), 0.1));
+        assert!(moved(Some(0.5), Some(0.7), 0.1));
+        assert!(moved(None, Some(0.0), 0.1));
+        assert!(!moved(None, None, 0.1));
     }
 
     #[test]
