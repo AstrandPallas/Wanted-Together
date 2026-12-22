@@ -266,6 +266,7 @@ impl WorldSync {
                     date,
                     save: extras.save,
                     crowd: extras.crowd,
+                    ..WorldState::default()
                 };
                 // Only a change of weather, not each step of a transition between two.
                 if self.applied.is_none_or(|was| kinds(was.weather) != kinds(w.weather)) {

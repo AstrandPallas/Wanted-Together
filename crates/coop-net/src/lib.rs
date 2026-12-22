@@ -26,7 +26,7 @@ pub const MAX_TEST_TEXT: usize = 120;
 /// Bumped whenever a message changes shape. Host and guest must match.
 /// 5: the host-authoritative world (entities, scripts, the save).
 /// 6: logs sent to the partner (`LogPart`)
-pub const PROTOCOL: u32 = 7;
+pub const PROTOCOL: u32 = 8;
 /// The UDP port a host listens on unless told otherwise.
 pub const DEFAULT_PORT: u16 = 30140;
 /// The largest packet sent or read. Well under a typical path MTU.
@@ -405,6 +405,16 @@ pub struct WorldState {
     /// turns its own off near the host and shows the host's ([`Ent`]).
     #[serde(default)]
     pub crowd: bool,
+    /// How hard it rains, 0 (dry) to 1. `None` when it could not be read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rain: Option<f32>,
+    /// Wind speed in metres a second. `None` when it could not be read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wind: Option<f32>,
+    /// Where the wind blows to, in degrees (0 north, counter-clockwise, as
+    /// headings). `None` when it could not be read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wind_dir: Option<f32>,
 }
 
 impl Default for WorldState {
@@ -418,6 +428,9 @@ impl Default for WorldState {
             date: None,
             save: None,
             crowd: false,
+            rain: None,
+            wind: None,
+            wind_dir: None,
         }
     }
 }
@@ -433,6 +446,9 @@ impl WorldState {
             && self
                 .date
                 .is_none_or(|(d, mo, _)| (1..=31).contains(&d) && mo < 12)
+            && self.rain.is_none_or(|r| r.is_finite() && (0.0..=1.0).contains(&r))
+            && self.wind.is_none_or(|w| w.is_finite() && (0.0..=100.0).contains(&w))
+            && self.wind_dir.is_none_or(|d| d.is_finite() && d.abs() <= 3600.0)
     }
 }
 
@@ -456,6 +472,40 @@ pub mod ent {
     pub const POLICE: u16 = 1 << 7;
     /// A vehicle with its doors locked.
     pub const LOCKED: u16 = 1 << 8;
+    /// A vehicle's lights are on, and on full beam.
+    pub const LIGHTS: u16 = 1 << 9;
+    pub const HIGH_BEAMS: u16 = 1 << 10;
+    /// A vehicle's indicators: left, right (both: hazard lights).
+    pub const INDICATOR_LEFT: u16 = 1 << 11;
+    pub const INDICATOR_RIGHT: u16 = 1 << 12;
+    /// A vehicle's horn sounds.
+    pub const HORN: u16 = 1 << 13;
+
+    /// The highest number the host gives an entity: the numbers above are
+    /// [`super::Ent::target`]'s players.
+    pub const MAX_ID: u16 = 65_533;
+    /// [`super::Ent::target`]: the host's own player.
+    pub const TARGET_HOST: u16 = 65_535;
+    /// [`super::Ent::target`]: the guest (on the host, the guest's stand-in).
+    pub const TARGET_GUEST: u16 = 65_534;
+
+    /// [`super::Ent::task`]: what a ped is busy with, so the guest's copy
+    /// can be set doing the same. Not bones or animations: a coarse kind.
+    pub mod task {
+        /// Nothing worth copying (walking, standing, driving).
+        pub const NONE: u8 = 0;
+        /// A scenario: leaning, smoking, drinking, using a bench.
+        pub const SCENARIO: u8 = 1;
+        pub const SITTING: u8 = 2;
+        /// On a mobile phone.
+        pub const PHONE: u8 = 3;
+        pub const COWER: u8 = 4;
+        pub const COVER: u8 = 5;
+        pub const FLEE: u8 = 6;
+        pub const HANDS_UP: u8 = 7;
+        /// The highest task value taken.
+        pub const MAX: u8 = 7;
+    }
 }
 
 /// One of the host's peds or vehicles, as the host's game has it now. The
@@ -495,9 +545,38 @@ pub struct Ent {
     /// A ped's weapon in hand (0 none or unknown).
     #[serde(rename = "w", default, skip_serializing_if = "is_zero")]
     pub weapon: u32,
+    /// The point a ped aims or shoots at, while it does.
+    #[serde(rename = "a", default, skip_serializing_if = "Option::is_none")]
+    pub aim: Option<[f32; 3]>,
+    /// Who a ped aims or shoots at: another entity's id,
+    /// [`ent::TARGET_HOST`], [`ent::TARGET_GUEST`], or 0 (none, or only the
+    /// point in `aim` is known).
+    #[serde(rename = "t", default, skip_serializing_if = "is_zero16")]
+    pub target: u16,
+    /// A vehicle's open doors, one bit each: front left, front right, rear
+    /// left, rear right, bonnet, boot (bit 0 to 5).
+    #[serde(rename = "d", default, skip_serializing_if = "is_zero8")]
+    pub doors: u8,
+    /// A vehicle's burst tyres, one bit per wheel (the game's wheel index).
+    #[serde(rename = "y", default, skip_serializing_if = "is_zero8")]
+    pub tyres: u8,
+    /// A vehicle's smashed windows, one bit per window (the game's index).
+    #[serde(rename = "n", default, skip_serializing_if = "is_zero8")]
+    pub windows: u8,
+    /// What a ped is busy with: an [`ent::task`] value.
+    #[serde(rename = "q", default, skip_serializing_if = "is_zero8")]
+    pub task: u8,
 }
 
 fn is_zero(v: &u32) -> bool {
+    *v == 0
+}
+
+fn is_zero16(v: &u16) -> bool {
+    *v == 0
+}
+
+fn is_zero8(v: &u8) -> bool {
     *v == 0
 }
 
@@ -514,14 +593,19 @@ impl Ent {
     pub fn is_sane(&self) -> bool {
         let ok = |v: &[f32; 3], limit: f32| v.iter().all(|c| c.is_finite() && c.abs() < limit);
         self.id != 0
+            && self.id <= ent::MAX_ID
             && self.kind <= ent::VEHICLE
             && self.model != 0
             && ok(&self.pos, 100_000.0)
             && ok(&self.rot, 100_000.0)
             && ok(&self.vel, 1_000.0)
             && (-100_000..=100_000).contains(&self.health)
-            && self.car.is_none_or(|c| c != 0 && c != self.id)
+            && self.car.is_none_or(|c| c != 0 && c != self.id && c <= ent::MAX_ID)
             && (-1..16).contains(&self.seat)
+            && self.aim.as_ref().is_none_or(|a| ok(a, 100_000.0))
+            && self.target != self.id
+            && self.doors < 1 << 6
+            && self.task <= ent::task::MAX
     }
 }
 
@@ -610,6 +694,96 @@ impl Boom {
             && (-1..=MAX_BOOM_KIND).contains(&self.kind)
             && self.scale.is_finite()
             && (0.0..=10.0).contains(&self.scale)
+    }
+}
+
+/// What a [`Hazard`] is.
+pub mod hazard {
+    /// A fire burning on the ground or on something.
+    pub const FIRE: u8 = 0;
+    /// Something thrown or fired that is still flying: a grenade, a rocket,
+    /// a molotov.
+    pub const PROJECTILE: u8 = 1;
+}
+
+/// A fire or a flying projectile in the host's game near the players
+/// ([`Msg::Hazards`]), or one the guest's game made that the host should
+/// make for real ([`Msg::HazardAsk`]). Short field names: several go in
+/// each packet.
+#[derive(Clone, Debug, PartialEq, Default, Serialize, Deserialize)]
+pub struct Hazard {
+    /// The host's number for it, kept while it lasts (never 0). In a
+    /// [`Msg::HazardAsk`] the guest's own number.
+    #[serde(rename = "i")]
+    pub id: u16,
+    /// A [`hazard`] kind.
+    #[serde(rename = "k")]
+    pub kind: u8,
+    #[serde(rename = "p")]
+    pub pos: [f32; 3],
+    /// Metres a second (a projectile's flight; 0 for a fire).
+    #[serde(rename = "v", default)]
+    pub vel: [f32; 3],
+    /// How big: a fire's spread as the game counts it, 1 a projectile.
+    #[serde(rename = "s", default)]
+    pub scale: f32,
+    /// A projectile's weapon hash (0 unknown); 0 for a fire.
+    #[serde(rename = "w", default, skip_serializing_if = "is_zero")]
+    pub weapon: u32,
+}
+
+/// The most hazards one [`Msg::Hazards`] round may carry in all.
+pub const MAX_HAZARDS: usize = 32;
+
+impl Hazard {
+    pub fn is_sane(&self) -> bool {
+        let ok = |v: &[f32; 3], limit: f32| v.iter().all(|c| c.is_finite() && c.abs() < limit);
+        self.id != 0
+            && self.kind <= hazard::PROJECTILE
+            && ok(&self.pos, 100_000.0)
+            && ok(&self.vel, 1_000.0)
+            && self.scale.is_finite()
+            && (0.0..=50.0).contains(&self.scale)
+    }
+}
+
+/// [`Door::state`] bits.
+pub mod door {
+    /// Locked shut.
+    pub const LOCKED: u8 = 1;
+    /// Open (its `open` ratio says how far).
+    pub const OPEN: u8 = 1 << 1;
+}
+
+/// A door or gate of the map near the players, as the host's game has it
+/// ([`Msg::Doors`]). Both games have the same doors, so it is named by its
+/// model and where it stands; the guest finds its own and sets it the same.
+#[derive(Clone, Debug, PartialEq, Default, Serialize, Deserialize)]
+pub struct Door {
+    /// 64-bit model hash.
+    #[serde(rename = "m")]
+    pub model: u64,
+    /// Where it stands (its hinge, or the place the game names it by).
+    #[serde(rename = "p")]
+    pub pos: [f32; 3],
+    /// [`door`] bits.
+    #[serde(rename = "s", default)]
+    pub state: u8,
+    /// How far open, -1 to 1 (the game's open ratio; 0 shut).
+    #[serde(rename = "o", default)]
+    pub open: f32,
+}
+
+/// The most doors one [`Msg::Doors`] round may carry in all.
+pub const MAX_DOORS: usize = 32;
+
+impl Door {
+    pub fn is_sane(&self) -> bool {
+        self.model != 0
+            && self.pos.iter().all(|c| c.is_finite() && c.abs() < 100_000.0)
+            && self.state <= (door::LOCKED | door::OPEN)
+            && self.open.is_finite()
+            && (-1.0..=1.0).contains(&self.open)
     }
 }
 
@@ -878,6 +1052,22 @@ pub enum Msg {
     /// Guest to host: this player walked into the copy of pickup `prop`.
     /// The host decides whether it is collected.
     Collect { id: u32, prop: u16 },
+    /// Guest to host: an explosion went off in the guest's game that the
+    /// guest caused (its grenade, its shot at a car's tank). The host makes
+    /// it for real, so its game decides who it hurts, and does not send it
+    /// back as a [`Msg::Boom`].
+    BoomAsk { id: u32, boom: Boom },
+    /// Host to guest, a few rounds a second: the fires and flying
+    /// projectiles near either player. One round may take several messages;
+    /// a hazard missing from rounds for a while is gone.
+    Hazards { round: u32, hazards: Vec<Hazard> },
+    /// Guest to host: a fire the guest's game started (its molotov, a
+    /// burning car of its own): the host starts it for real.
+    HazardAsk { id: u32, hazard: Hazard },
+    /// Host to guest, about once a second and on a change: the state of the
+    /// doors and gates near either player that are not as the map has them
+    /// (locked, or open). A door left out is shut and unlocked.
+    Doors { round: u32, doors: Vec<Door> },
     /// Hole punching: sent to the other side's address before the link is
     /// up, so each router lets the other's packets in. Ignored on arrival.
     Punch,
@@ -995,6 +1185,9 @@ mod tests {
                     date: Some((31, 11, 2026)),
                     save: Some(u64::MAX),
                     crowd: true,
+                    rain: Some(0.75),
+                    wind: Some(12.5),
+                    wind_dir: Some(-270.25),
                 },
             },
             Msg::Ping {
@@ -1114,6 +1307,10 @@ mod tests {
             Msg::Props { round: 3, props: vec![busy_prop(1), Prop { id: 2, kind: prop::PROP, model: 9, ..Prop::default() }] },
             Msg::Boom { id: 19, boom: Boom { pos: [-1000.5, 2000.25, 30.0], kind: 7, scale: 1.5 } },
             Msg::Collect { id: 20, prop: 65_535 },
+            Msg::BoomAsk { id: 21, boom: Boom { pos: [1.0, 2.0, 3.0], kind: 2, scale: 1.0 } },
+            Msg::Hazards { round: 4, hazards: vec![Hazard { id: 1, kind: hazard::FIRE, pos: [1.0, 2.0, 3.0], scale: 3.0, ..Hazard::default() }, Hazard { id: 2, kind: hazard::PROJECTILE, pos: [4.0, 5.0, 6.0], vel: [10.0, 0.0, 2.5], scale: 1.0, weapon: u32::MAX }] },
+            Msg::HazardAsk { id: 22, hazard: Hazard { id: 9, kind: hazard::FIRE, pos: [1.0, 2.0, 3.0], scale: 1.0, ..Hazard::default() } },
+            Msg::Doors { round: 5, doors: vec![Door { model: u64::MAX, pos: [-1.5, 2.5, 3.0], state: door::LOCKED | door::OPEN, open: -0.75 }] },
             Msg::Punch,
             Msg::Bye,
         ] {
@@ -1134,9 +1331,15 @@ mod tests {
             vel: round2([-99.99, 99.99, -9.99]),
             health: 10_000,
             flags: u16::MAX,
-            car: Some(65_535),
+            car: Some(ent::MAX_ID),
             seat: 15,
             weapon: u32::MAX,
+            aim: Some(round2([-12_345.68, 23_456.79, -123.456])),
+            target: ent::TARGET_GUEST,
+            doors: 0b11_1111,
+            tyres: u8::MAX,
+            windows: u8::MAX,
+            task: ent::task::MAX,
         }
     }
 
@@ -1230,11 +1433,14 @@ mod tests {
         }
     }
 
+    /// Worst case, every field long (an armed ped aiming, every vehicle bit
+    /// set): four still fit. A street round is mostly far shorter ents, and
+    /// `send_ents` splits by size anyway.
     #[test]
-    fn five_busy_entities_fit_in_one_packet() {
+    fn four_busy_entities_fit_in_one_packet() {
         let msg = Msg::Ents {
             round: u32::MAX,
-            ents: (1..=5).map(busy_ent).collect(),
+            ents: (1..=4).map(busy_ent).collect(),
         };
         let len = encode(&msg).len();
         assert!(len <= MAX_PACKET, "{len} bytes");

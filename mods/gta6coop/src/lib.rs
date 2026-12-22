@@ -639,7 +639,9 @@ fn frame(m: &Mod, c: &mut Coop) {
             | Event::MissionEnded { .. }
             | Event::LogReceived { .. }
             | Event::Boom(_)
-            | Event::Collected { .. }) => {
+            | Event::Collected { .. }
+            | Event::BoomAsked(_)
+            | Event::HazardAsked(_)) => {
                 match &e {
                     Event::LogReceived { name, bytes, missing } => dlog!(Debug, "net", "for the features: a log {name} ({} bytes, {missing} parts missing)", bytes.len()),
                     _ => dlog!(Debug, "net", "for the features: {e:?}"),

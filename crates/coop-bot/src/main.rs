@@ -937,6 +937,8 @@ impl Bot {
                 Event::Collected { prop } => self.collected(prop),
                 Event::Boom(b) => self.log.say("crowd", &format!("the game's host sent an explosion (type {}) at ({:.1}, {:.1}, {:.1})", b.kind, b.pos[0], b.pos[1], b.pos[2])),
                 Event::LogReceived { name, bytes, missing } => self.log_received(&name, &bytes, missing),
+                Event::BoomAsked(b) => self.log.say("crowd", &format!("the guest asked for an explosion (type {}) at ({:.1}, {:.1}, {:.1})", b.kind, b.pos[0], b.pos[1], b.pos[2])),
+                Event::HazardAsked(h) => self.log.say("crowd", &format!("the guest asked for a fire at ({:.1}, {:.1}, {:.1})", h.pos[0], h.pos[1], h.pos[2])),
                 e @ (Event::SaveAsked
                 | Event::SaveOffered(_)
                 | Event::SaveWanted { .. }

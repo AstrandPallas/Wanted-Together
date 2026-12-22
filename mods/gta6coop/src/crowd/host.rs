@@ -426,6 +426,7 @@ impl Crowd {
                 car,
                 seat: if car.is_some() { d.seat } else { 0 },
                 weapon: d.weapon,
+                ..Ent::default()
             };
             if !e.is_sane() {
                 continue;

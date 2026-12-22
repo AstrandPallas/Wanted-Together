@@ -200,7 +200,7 @@ impl Crowd {
                     flags: (if cop { ent::POLICE } else { 0 }) | self.mission_flag(did),
                     car: Some(id),
                     seat: -1,
-                    weapon: 0,
+                    ..Ent::default()
                 });
             }
         }
