@@ -721,3 +721,19 @@ So for a Co-op app that opens any number of times, there are two routes:
 - **Test 77:** `phone_picture_app.py` (`launcher_exit`) copies Weather's `exit_app` → `^` link onto the picture app's launcher state, so the pack now carries the launcher too (4 files, `vicerpf mod check` 0 errors). **Result (probe84, pack `coop_menu5`):** Co-op opened **three times in one phone session**, closed by EXIT in between. Select on Host and Join reached the mod on the third opening, Settings opened afterwards, and all 7 test.ps1 steps passed.
 
 Next: live text (a binding the phone redraws), and joining from the phone.
+
+## Tests 78–79: the menu's words come from the mod
+
+- **Test 78:** Crypto's script object (`UiCryptoApp`, found through the handle table) holds no strings. Its numbers ("$0", "0 DCTY") are int fields run through the UI's converters (`CurrencyValueConversion`, `IntRoundedStringValueConversion`). Its other texts, like Settings', are label references: 0x38-byte objects [type image+0xabc3dc0, vtable, 0, label id, string table, …]. The stock apps don't build strings; they point at labels. The test code is removed.
+- **The route:** VISE's game-UI table has `text_set(hash, text)` (slot 74). It serves our UTF-8 words under a label hash we choose, through VISE's text lookup hook. So `phone_picture_app.py` gives the status line and the four rows a `Text` label each (`GTA6COOP_STATUS`, `GTA6COOP_HOST`, `GTA6COOP_JOIN`, `GTA6COOP_PLAYERS`, `GTA6COOP_INVITE`); the game hashes the name when it loads the screen. `phone.rs` (`serve_words`, `menu_words`) serves words from the session's short status whenever they change: "Not in a session" / "Hosting, waiting (UDP n)" / …, "Host a session" or "Hosting now", "Just you so far" or "You and your friend".
+- **Test 79 (probe86/87, pack `coop_menu6`):** the first opening read "Not in a session". The probe changed the status words while the screen was open: **the open screen kept its words** (the phone reads a label's words when it builds the screen). The next opening read "Live words test", and the third, after the words were put back, "Not in a session" again. Select still reached the mod, and all 7 steps passed.
+
+So the menu shows the session as it is each time it opens.
+
+## Test 80: the open menu takes new words
+
+`phone.rs` tracks whether the Co-op screen is up from the phone events it catches: the picture app's open event (0x12097872) opens it; EXIT (0x728e4b44), the home focus event after it (0xde4c1007) and putting the phone away close it (`coop_up_after`). When the words change while it's up, `refresh_tick` sends EXIT, then the picture app's open event 700 ms later, once the EXIT has gone out. The screen is rebuilt and reads the new words.
+
+**Result (probe88):** the probe changed the status line while the menu was open. The mod rebuilt it (EXIT at +60.59 s, open again at +61.36 s) and the menu read "Live words test". Select on the rebuilt menu reached the mod as Host. Putting the words back rebuilt it again ("Not in a session"), and a later normal reopen worked. All 7 steps passed. The cost: a rebuild takes about 0.8 s and puts the highlight back on the first row.
+
+Next: joining from the phone (picking an address without typing), and turning the research probes off.

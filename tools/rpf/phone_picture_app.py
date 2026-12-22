@@ -134,14 +134,18 @@ def coop_list_screen(wallpaper_root):
 # more rows. Each row's text is fixed raw text, as the dial pad's keys are
 # (`<RawText>1</RawText>`), and selecting it sends CELLPHONE with its own
 # event, as Settings' rows send WALLPAPER or RINGTONE.
-MENU_HEADER = ("Co-op", "Play with friends")
+# The header's name, and the label of its status line under it. Labels are
+# served by the mod through VISE (`text_set`, phone.rs MENU_LABELS): the
+# game hashes the name when it loads the screen and asks for the words when
+# it builds it, so the menu shows the session as it is each time it opens.
+MENU_HEADER = ("Co-op", "GTA6COOP_STATUS")
 MENU_SECTION = "Players"
 MENU_ROWS = {
-    # Settings' row: (our text, our event)
-    "PRE_Wallpaper_Option": ("Host a session", "COOP_HOST"),
-    "PRE_Ringtone_Option": ("Join a session", "COOP_JOIN"),
-    "PRE_Plugin_Scanner": ("Just you so far", "COOP_PLAYER_1"),
-    "PRE_Plugin_Cloner": ("Invite a friend", "COOP_INVITE"),
+    # Settings' row: (our label, our event)
+    "PRE_Wallpaper_Option": ("GTA6COOP_HOST", "COOP_HOST"),
+    "PRE_Ringtone_Option": ("GTA6COOP_JOIN", "COOP_JOIN"),
+    "PRE_Plugin_Scanner": ("GTA6COOP_PLAYERS", "COOP_PLAYER_1"),
+    "PRE_Plugin_Cloner": ("GTA6COOP_INVITE", "COOP_INVITE"),
 }
 
 
@@ -157,6 +161,13 @@ def set_raw_text(text_item, value):
     for old in text_item.findall("Text") + text_item.findall("RawText"):
         text_item.remove(old)
     text_child(text_item, "RawText", value)
+
+
+def set_label(text_item, label):
+    """A UIText showing a text label (`Text`): words the mod serves."""
+    for old in text_item.findall("Text") + text_item.findall("RawText"):
+        text_item.remove(old)
+    text_child(text_item, "Text", label)
 
 
 def named(root, name):
@@ -206,7 +217,7 @@ def coop_menu_screen(root):
     if left:
         raise SystemExit(f"Settings' main screen still binds {left}")
     set_raw_text(named(root, "TXT_Name"), MENU_HEADER[0])
-    set_raw_text(named(root, "TXT_OS"), MENU_HEADER[1])
+    set_label(named(root, "TXT_OS"), MENU_HEADER[1])
     picture = named(root, "IMG_Profile_Picture")
     for old in picture.findall("TiledTextureId"):
         picture.remove(old)
@@ -217,7 +228,7 @@ def coop_menu_screen(root):
         texts = [i for i in row.iter("Item") if i.get("type") == "UIText"]
         if len(texts) != 1:
             raise SystemExit(f"expected one text in {row_name}, found {len(texts)}")
-        set_raw_text(texts[0], text)
+        set_label(texts[0], text)
         # The row's select event; the Settings row is the panel whose Name
         # this is, with its behaviors beside the name.
         ops = [o for o in row.iter("ScriptEventOp")]

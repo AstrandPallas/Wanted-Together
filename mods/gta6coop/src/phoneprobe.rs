@@ -41,30 +41,31 @@ enum Act {
     Shot(&'static str),
     /// The mod must have seen this row selected since the last check.
     Saw(crate::phone::CoopChoice),
+    /// The menu's status line reads these words (None: the session's).
+    Words(Option<&'static str>),
 }
 
 /// The Co-op step: its menu, its rows' Select, then (Test 69) which way
 /// lets the app open a second time. Each action waits its milliseconds
 /// after the one before.
 const COOP_TIMELINE: &[(u64, Act)] = {
-    use crate::phone::CoopChoice::{Host, Join};
-    // Test 76: opened three times in one phone session, closed by EXIT in
-    // between (the picture app's controller patched not to hold it).
+    use crate::phone::CoopChoice::Host;
+    // Test 80: new words while the menu is open rebuild it (the mod closes
+    // and reopens it); Select must still work on the rebuilt menu.
     &[
         (2000, Act::Open(PICTURE_APP, "the Co-op screen (the picture app)")),
         (3000, Act::Shot("coop")),
-        (1500, Act::Open(EXIT, "EXIT")),
-        (3000, Act::Open(PICTURE_APP, "the Co-op screen a second time")),
-        (2500, Act::Shot("coop2")),
-        (1500, Act::Open(EXIT, "EXIT")),
-        (3000, Act::Open(PICTURE_APP, "the Co-op screen a third time")),
-        (2500, Act::Shot("coop3")),
-        (1000, Act::Press(Key::Enter)),
+        (2500, Act::Words(Some("Live words test"))),
+        (3000, Act::Shot("coop-live")),
+        (2500, Act::Press(Key::Enter)),
         (2000, Act::Saw(Host)),
         (0, Act::Press(Key::Down)),
-        (1000, Act::Press(Key::Enter)),
-        (2000, Act::Saw(Join)),
-        (0, Act::Open(EXIT, "EXIT")),
+        (1000, Act::Words(None)),
+        (3000, Act::Shot("coop-back")),
+        (2500, Act::Open(EXIT, "EXIT")),
+        (3000, Act::Open(PICTURE_APP, "the Co-op screen a second time")),
+        (2500, Act::Shot("coop-again")),
+        (2500, Act::Open(EXIT, "EXIT")),
         (2000, Act::Shot("end")),
     ]
 };
@@ -291,6 +292,11 @@ impl PhoneProbe {
                     }
                     Act::Saw(row) => {
                         self.said(row);
+                        true
+                    }
+                    Act::Words(w) => {
+                        *crate::phone::PROBE_STATUS.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = w.map(str::to_string);
+                        self.note(format!("ok the status line now asks for {w:?}"));
                         true
                     }
                 };

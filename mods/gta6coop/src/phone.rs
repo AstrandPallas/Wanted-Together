@@ -110,6 +110,8 @@ mod slot {
     pub const PHONE_SCREEN_STATE: usize = 76;
     pub const PHONE_APP_ADD_CLONE: usize = 47;
     pub const PHONE_OVERLAY_SET: usize = 77;
+    /// `text_set(hash, text)`: VISE serves our words under a label hash.
+    pub const TEXT_SET: usize = 74;
     /// Entries in the table this module knows (`phone_overlay_set` is the last).
     pub const COUNT: usize = 78;
 }
@@ -147,6 +149,7 @@ type PictureRgbaFn = extern "C" fn(*mut c_void, *const c_char, u32, u32, *const 
 type OverlaySetFn = extern "C" fn(*mut c_void, u32, i32, *const c_char) -> i32;
 type AppCloneFn = extern "C" fn(*mut c_void, *const c_char, *const c_char, u64, u32, *mut u32) -> i32;
 type ScreenStateFn = extern "C" fn(*mut c_void, *mut PhoneState) -> i32;
+type TextSetFn = extern "C" fn(*mut c_void, u32, *const c_char) -> i32;
 
 /// `vise_gameui_phone_state_v1` (VISE's `core/include/vise/game_ui.hpp`).
 #[repr(C)]
@@ -198,6 +201,8 @@ struct Vise {
     /// stock app.
     app_clone: Option<AppCloneFn>,
     screen_state: Option<ScreenStateFn>,
+    /// `text_set`, when this VISE has it: the Co-op menu's words.
+    text_set: Option<TextSetFn>,
     /// The table's size, for the log.
     size: u32,
 }
@@ -246,6 +251,7 @@ impl Vise {
                 overlay_set: t.entry(slot::PHONE_OVERLAY_SET).map(|a| std::mem::transmute::<usize, OverlaySetFn>(a)),
                 app_clone: t.entry(slot::PHONE_APP_ADD_CLONE).map(|a| std::mem::transmute::<usize, AppCloneFn>(a)),
                 screen_state: t.entry(slot::PHONE_SCREEN_STATE).map(|a| std::mem::transmute::<usize, ScreenStateFn>(a)),
+                text_set: t.entry(slot::TEXT_SET).map(|a| std::mem::transmute::<usize, TextSetFn>(a)),
                 size: t.size,
             })
         }
@@ -299,6 +305,16 @@ impl Vise {
         (f(self.ctx, &mut st) == VISE_OK).then_some(st)
     }
 
+    /// Serves `words` under the label `hash` (VISE's `text_set`).
+    fn set_text(&self, hash: u32, words: &str) -> Result<(), String> {
+        let f = self.text_set.ok_or("this VISE has no text_set")?;
+        let c = std::ffi::CString::new(words).map_err(|_| "the words hold a NUL".to_string())?;
+        match f(self.ctx, hash, c.as_ptr()) {
+            VISE_OK => Ok(()),
+            code => Err(format!("text_set said {code}")),
+        }
+    }
+
     fn overlay(&self, on: bool) {
         if let Some(f) = self.overlay_set {
             f(self.ctx, OVERLAY_TOKEN, i32::from(on), if on { TILE_LABEL.as_ptr() } else { std::ptr::null() });
@@ -333,6 +349,42 @@ const SIXTEEN_NINE: f32 = 16.0 / 9.0;
 const RETRY_TICKS: u64 = 150;
 /// Ticks the game's input stays held after the app is left (about 1/3 s).
 const HOLD_TICKS: u32 = 10;
+
+/// The Co-op menu's labels, as its screen file names them
+/// (`tools/rpf/phone_picture_app.py`): the game hashes a label's name when
+/// it loads the screen and asks for its words when it builds it, and VISE
+/// serves ours under that hash.
+pub const MENU_LABELS: [&str; 5] = ["GTA6COOP_STATUS", "GTA6COOP_HOST", "GTA6COOP_JOIN", "GTA6COOP_PLAYERS", "GTA6COOP_INVITE"];
+
+/// The menu's words for the session's short status (`status_short`), in
+/// `MENU_LABELS`' order.
+pub fn menu_words(status: &str) -> [String; 5] {
+    let hosting = status.starts_with("hosting");
+    let together = status == "hosting, connected" || status == "joined";
+    let line = if status == "not in one" { "Not in a session".to_string() } else { status.to_string() };
+    let mut first = line.chars();
+    let line: String = first.next().map(|c| c.to_uppercase().chain(first).collect()).unwrap_or_default();
+    [
+        clean(&line),
+        if hosting { "Hosting now".into() } else { "Host a session".into() },
+        "Join a session".into(),
+        if together { "You and your friend".into() } else { "Just you so far".into() },
+        "Invite a friend".into(),
+    ]
+}
+
+/// Words VISE takes: 1 to 255 bytes, no control characters.
+fn clean(words: &str) -> String {
+    let mut out: String = words.chars().filter(|c| !c.is_control()).collect();
+    while out.len() > 255 {
+        out.pop();
+    }
+    if out.is_empty() { "-".into() } else { out }
+}
+
+/// Words the probe puts in the status line instead of the session's, to
+/// see whether an open screen takes new words.
+pub static PROBE_STATUS: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
 
 /// The game's name hash of a control action (`INPUT_...`): Jenkins'
 /// one-at-a-time hash of the name in lower case.
@@ -451,11 +503,35 @@ impl CoopChoice {
     }
 }
 
+/// The phone event that opens the picture app, the Co-op app's host.
+const COOP_OPEN_EVENT: u32 = PICTURE_APP_ID;
+/// The phone's EXIT event, and the home screen's focus event after it.
+const EXIT_EVENT: u32 = joaat("exit");
+const HOME_EVENT: u32 = 0xde4c_1007;
+/// How long the screen stays closed while it is rebuilt for new words.
+const REFRESH_GAP_MS: u128 = 700;
+
+/// Whether the Co-op screen is up after the phone event `hash`.
+pub fn coop_up_after(up: bool, hash: u32) -> bool {
+    match hash {
+        COOP_OPEN_EVENT => true,
+        EXIT_EVENT | HOME_EVENT => false,
+        _ => up,
+    }
+}
+
 /// The co-op app on the phone, across ticks.
 #[derive(Default)]
 pub struct Phone {
+    /// The Co-op screen is up (its open event seen, no exit since).
+    coop_up: bool,
+    /// The screen is being rebuilt for new words: EXIT sent at this time;
+    /// it is opened again after `REFRESH_GAP_MS`.
+    refresh: Option<std::time::Instant>,
     /// Rows selected in the Co-op app's native menu, for the mod to act on.
     choices: Vec<CoopChoice>,
+    /// The menu's words as last served to VISE (`MENU_LABELS`' order).
+    served: Vec<String>,
     vise: Option<Vise>,
     next_try: u64,
     /// Why there is no app, as logged last (to log each reason once).
@@ -524,6 +600,59 @@ impl Phone {
 
     /// `free`: this player stands in the world, free roaming (for the
     /// unattended phone probe).
+    /// Serves the Co-op menu's words when they change. The phone reads a
+    /// label's words when it builds a screen, so the menu shows them the
+    /// next time it opens.
+    fn serve_words(&mut self, status: &str) -> bool {
+        let Some(v) = self.vise.as_ref() else { return false };
+        let probe = PROBE_STATUS.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
+        let mut words = menu_words(status);
+        if let Some(p) = probe {
+            words[0] = clean(&p);
+        }
+        if self.served.len() == words.len() && self.served.iter().zip(&words).all(|(a, b)| a == b) {
+            return false;
+        }
+        let mut said = Vec::new();
+        for (i, (label, w)) in MENU_LABELS.iter().zip(&words).enumerate() {
+            if self.served.get(i) == Some(w) {
+                continue;
+            }
+            match v.set_text(joaat(label), w) {
+                Ok(()) => said.push(format!("{label}={w:?}")),
+                Err(e) => said.push(format!("{label}: {e}")),
+            }
+        }
+        dlog!(Info, "phone", "Co-op menu words: {}", said.join(", "));
+        let first = self.served.is_empty();
+        self.served = words.to_vec();
+        !first
+    }
+
+    /// An open screen keeps the words it was built with, so when they
+    /// change it is closed and opened again (Test 79): EXIT, then the
+    /// picture app's open event once EXIT has gone out.
+    fn refresh_tick(&mut self, changed: bool) {
+        if changed && self.coop_up && self.refresh.is_none() {
+            match crate::uibind::send_phone_event(EXIT_EVENT) {
+                Ok(()) => {
+                    dlog!(Info, "phone", "Co-op menu: new words, rebuilding the open screen");
+                    self.refresh = Some(std::time::Instant::now());
+                }
+                Err(e) => dlog!(Warn, "phone", "Co-op menu: can't close the screen to rebuild it: {e}"),
+            }
+            return;
+        }
+        let Some(at) = self.refresh else { return };
+        if at.elapsed().as_millis() < REFRESH_GAP_MS || crate::uibind::phone_events().1 {
+            return;
+        }
+        self.refresh = None;
+        if let Err(e) = crate::uibind::send_phone_event(COOP_OPEN_EVENT) {
+            dlog!(Warn, "phone", "Co-op menu: can't open the screen again: {e}");
+        }
+    }
+
     pub fn tick(&mut self, m: &Mod, menu: &mut Menu, wanted: bool, custom: Option<[u16; 4]>, status: &str, free: bool) {
         if !vicehook::active() {
             return;
@@ -545,13 +674,20 @@ impl Phone {
         if self.vise.is_none() {
             return;
         }
+        let changed = self.serve_words(status);
         // The phone's own events (a row's select among them) while it is out.
         let out = self.vise.as_ref().is_some_and(Vise::is_open);
         if let Some(sender) = crate::uibind::phone_event_sender() {
             crate::evtrace::catch_events(out, sender);
         }
         let mut chosen = Vec::new();
-        for hash in crate::evtrace::take_caught() {
+        let caught = crate::evtrace::take_caught();
+        self.coop_up = out && caught.iter().fold(self.coop_up, |up, &h| coop_up_after(up, h));
+        if !out {
+            self.refresh = None;
+        }
+        self.refresh_tick(changed);
+        for hash in caught {
             match CoopChoice::of_event(hash) {
                 Some(c) => {
                     dlog!(Info, "phone", "Co-op menu: {c:?} was selected (CELLPHONE {hash:#x})");
@@ -1232,6 +1368,29 @@ pub fn rect_text(r: [u16; 4]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_coop_screen_is_up_from_its_open_to_an_exit() {
+        assert!(coop_up_after(false, PICTURE_APP_ID));
+        assert!(coop_up_after(true, joaat("COOP_HOST")));
+        assert!(!coop_up_after(true, joaat("EXIT")));
+        assert!(!coop_up_after(true, 0xde4c_1007));
+        assert!(!coop_up_after(false, 2_768_156_407));
+    }
+
+    #[test]
+    fn menu_words_follow_the_session() {
+        let w = menu_words("not in one");
+        assert_eq!(w[0], "Not in a session");
+        assert_eq!(w[1], "Host a session");
+        let w = menu_words("hosting, connected");
+        assert_eq!(w[0], "Hosting, connected");
+        assert_eq!(w[1], "Hosting now");
+        assert_eq!(w[3], "You and your friend");
+        assert_eq!(menu_words("joined")[3], "You and your friend");
+        assert_eq!(clean("a\nb"), "ab");
+        assert_eq!(clean(""), "-");
+    }
 
     fn pixel(p: &[u8], size: u32, x: u32, y: u32) -> [u8; 4] {
         let i = ((y * size + x) * 4) as usize;
