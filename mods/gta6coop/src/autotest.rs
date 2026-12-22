@@ -25,6 +25,12 @@
 //! the experimental switches are off otherwise. They are kept in
 //! `extras.txt` like any switch; the script puts that file back.
 //!
+//! With `join ADDRESS` in the file the test is the guest's instead
+//! (`tools/test.ps1 -AutoGuest`): the bot hosts, this game joins it, and the
+//! bot's tour is its street, mission, fire, door and weather steps
+//! ([`GUEST_EXPECTED`]). Those are judged by [`judge_world`], from what this
+//! game has in its world and reads back ([`World`]), not from what arrived.
+//!
 //! Some steps need a player who moves (riding along needs a car); those are
 //! skipped, and say so. The judging is [`judge`], which knows nothing of the
 //! game and is tested below.
@@ -32,7 +38,7 @@
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-use coop_net::{Event, PlayerState, activity, flags};
+use coop_net::{Event, Outcome, PlayerState, activity, flags};
 use larp_mod_api::{Guid, Mod, Vector3};
 
 use crate::debug::{self, dlog};
@@ -63,11 +69,13 @@ pub struct Plan {
     pub total: Duration,
     /// Commands run once the bot is here, as typed after `mod coop`.
     pub runs: Vec<Vec<String>>,
+    /// The bot hosts here and this game joins it; `None`: this game hosts.
+    pub join: Option<String>,
 }
 
 impl Default for Plan {
     fn default() -> Plan {
-        Plan { world_wait: Duration::from_secs(600), join_wait: Duration::from_secs(600), total: Duration::from_secs(1800), runs: Vec::new() }
+        Plan { world_wait: Duration::from_secs(600), join_wait: Duration::from_secs(600), total: Duration::from_secs(1800), runs: Vec::new(), join: None }
     }
 }
 
@@ -82,6 +90,7 @@ pub fn parse_plan(text: &str) -> Plan {
             "world_minutes" => p.world_wait = mins().unwrap_or(p.world_wait),
             "join_minutes" => p.join_wait = mins().unwrap_or(p.join_wait),
             "minutes" => p.total = mins().unwrap_or(p.total),
+            "join" => p.join = Some(value.to_owned()),
             "run" => p.runs.push(line.split_whitespace().skip(1).map(str::to_owned).collect()),
             _ => {}
         }
@@ -102,6 +111,8 @@ pub fn step_of_mark(note: &str) -> Option<&str> {
 pub enum Want {
     /// Host, as the settings say.
     Host,
+    /// Join the bot at this address.
+    Join(String),
     /// The interact key, as if pressed.
     Press,
     /// A feature's command, as if typed after `mod coop`.
@@ -125,6 +136,36 @@ pub struct Look<'a> {
     /// Explosions and fires made here for the guest, this game run.
     pub booms_made: u64,
     pub fires_made: u64,
+    /// The host's world here, in the guest's test.
+    pub world: Option<World>,
+}
+
+/// The host's world as this game, the guest, has it now. The first five are
+/// how many there are; the next ones count up over the game run.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct World {
+    pub peds: usize,
+    pub cars: usize,
+    /// Copies whose siren the game says is on.
+    pub sirens: usize,
+    /// Copies of the host's fires.
+    pub fires: usize,
+    /// Blips on mission copies.
+    pub blips: usize,
+    pub deaths: u64,
+    pub faced: u64,
+    pub tasks: u64,
+    pub car_changes: u64,
+    pub booms_shown: u64,
+    /// Fires started here that the game counted burning a moment later.
+    pub fires_burning: u64,
+    pub doors_heard: u64,
+    pub doors_matched: u64,
+    pub props_matched: u64,
+    pub props_not_found: u64,
+    /// What the game reads: rain 0 to 1, wind in m/s.
+    pub rain: Option<f32>,
+    pub wind: Option<f32>,
 }
 
 /// What one step of the tour showed.
@@ -165,6 +206,13 @@ pub struct Tally {
     pub fires_made: Option<u64>,
     /// The two counters at the step's first frame.
     made_start: Option<(u64, u64)>,
+    /// The host's world at the step's first and last frames, and the most
+    /// peds, cars, sirens, fires and blips there were at once.
+    pub world_start: Option<World>,
+    pub world_end: World,
+    pub world_most: World,
+    pub missions_started: u32,
+    pub missions_ended: Vec<Outcome>,
     pub counts_start: Counts,
     pub counts_end: Counts,
     pub ped_start: Option<Guid>,
@@ -183,6 +231,16 @@ impl Tally {
         let (booms, fires) = *self.made_start.get_or_insert((look.booms_made, look.fires_made));
         self.booms_made = Some(look.booms_made.saturating_sub(booms));
         self.fires_made = Some(look.fires_made.saturating_sub(fires));
+        if let Some(w) = look.world {
+            self.world_start.get_or_insert(w);
+            self.world_end = w;
+            let most = &mut self.world_most;
+            most.peds = most.peds.max(w.peds);
+            most.cars = most.cars.max(w.cars);
+            most.sirens = most.sirens.max(w.sirens);
+            most.fires = most.fires.max(w.fires);
+            most.blips = most.blips.max(w.blips);
+        }
         if look.them_age.is_some_and(|a| a < Duration::from_secs(1)) {
             self.fresh += 1;
         }
@@ -220,6 +278,11 @@ impl Tally {
             let d = (pos[0] - me.pos[0]).hypot(pos[1] - me.pos[1]);
             self.ask_near = Some(self.ask_near.map_or(d, |n| n.min(d)));
         }
+    }
+
+    /// How far one of the world's counters went up in this step.
+    fn world_delta(&self, f: impl Fn(&World) -> u64) -> u64 {
+        self.world_start.map_or(0, |s| f(&self.world_end).saturating_sub(f(&s)))
     }
 
     fn delta(&self, f: impl Fn(&Counts) -> u64) -> u64 {
@@ -280,6 +343,98 @@ pub const EXPECTED: &[&str] = &[
     "swimming", "diving", "melee", "mission", "free roam", "boom ask", "fire ask", "done",
 ];
 
+/// The steps of the bot's tour when it hosts with nobody at the keyboard.
+pub const GUEST_EXPECTED: &[&str] = &[
+    "crowd", "crowd dead", "crowd police", "mission start", "mission passed", "mission again", "mission failed", "explosion", "pickup", "crowd shooting", "car detail", "phoning", "fire", "door", "weather",
+    "crowd off", "done",
+];
+
+/// The bot's crowd of 12: walkers and drivers, and their cars.
+const CROWD_PEDS: usize = 12;
+const CROWD_CARS: usize = 6;
+/// The bot's `weather` step, and how near this game's reading has to be.
+const RAIN_SENT: f32 = 0.8;
+const WIND_SENT: f32 = 12.0;
+
+/// One step of the guest's test. `None`: nothing to judge (`done`).
+fn judge_world(t: &Tally) -> Option<Check> {
+    let name = t.name.as_str();
+    let most = &t.world_most;
+    let end = &t.world_end;
+    if t.world_start.is_none() && name != LAST_STEP {
+        return Some(check(name, Verdict::Fail, "this game's world was never looked at in the step"));
+    }
+    Some(match name {
+        "crowd" => {
+            let seen = format!("{} of {CROWD_PEDS} people and {} of {CROWD_CARS} cars were there at once", most.peds, most.cars);
+            let v = match (most.peds, most.cars) {
+                (0, _) => Verdict::Fail,
+                (p, c) if p >= CROWD_PEDS && c >= CROWD_CARS => Verdict::Pass,
+                _ => Verdict::Warn,
+            };
+            check(name, v, seen)
+        }
+        "crowd dead" => pass_if(name, t.world_delta(|w| w.deaths) > 0, "a copy died with the host's", "no copy died"),
+        "crowd police" => pass_if(name, most.sirens > 0, "the game says a copy's siren is on", "no copy's siren is on"),
+        "mission start" | "mission again" => match (t.missions_started, most.blips) {
+            (0, _) => check(name, Verdict::Fail, "the host's mission start never arrived"),
+            (_, 0) => check(name, Verdict::Fail, "the mission start arrived, but no copy got a blip"),
+            (_, n) => check(name, Verdict::Pass, format!("the mission start arrived, and {n} copies had a blip")),
+        },
+        "mission passed" | "mission failed" => {
+            let want = if name == "mission passed" { Outcome::Passed } else { Outcome::Failed };
+            match t.missions_ended.as_slice() {
+                [] => check(name, Verdict::Fail, "the mission's end never arrived"),
+                [o] if *o == want && end.blips == 0 => check(name, Verdict::Pass, "the outcome arrived and the blips went"),
+                [o] if *o == want => check(name, Verdict::Fail, format!("the outcome arrived, but {} blip(s) stayed", end.blips)),
+                other => check(name, Verdict::Fail, format!("heard {other:?}, not one {want:?}")),
+            }
+        }
+        "explosion" => match t.world_delta(|w| w.booms_shown) {
+            0 => check(name, Verdict::Fail, "the host's explosion was not shown"),
+            1 => check(name, Verdict::Pass, "the host's explosion was shown once"),
+            n => check(name, Verdict::Warn, format!("the host's one explosion was shown {n} times")),
+        },
+        // The bot's pickup and door are of made-up models: this game can only
+        // look for them.
+        "pickup" => match (t.world_delta(|w| w.props_matched), t.world_delta(|w| w.props_not_found)) {
+            (0, 0) => check(name, Verdict::Fail, "this game never looked for the host's pickup"),
+            (0, _) => check(name, Verdict::Pass, "this game looked for the host's pickup (a made-up model: none to find)"),
+            _ => check(name, Verdict::Warn, "this game matched a made-up model to something"),
+        },
+        "crowd shooting" => pass_if(name, t.world_delta(|w| w.faced) > 0, "the shooter's copy turned to its target (drawn shots are off)", "no copy turned to its target"),
+        "car detail" => pass_if(name, t.world_delta(|w| w.car_changes) > 0, "a car copy's doors, tyres, windows or lights were set", "no car copy was changed"),
+        "phoning" => pass_if(name, t.world_delta(|w| w.tasks) > 0, "a copy was given the host's task", "no copy was given a task"),
+        "fire" => match (most.fires, t.world_delta(|w| w.fires_burning)) {
+            (0, _) => check(name, Verdict::Fail, "the host's fire was not copied"),
+            (_, 0) => check(name, Verdict::Fail, "a copy was started, but the game counted no fire there"),
+            _ => check(name, Verdict::Pass, "the host's fire was copied, and the game counted it burning"),
+        },
+        "door" => match (t.world_delta(|w| w.doors_heard), t.world_delta(|w| w.doors_matched)) {
+            (0, _) => check(name, Verdict::Fail, "the host's door never arrived"),
+            (_, 0) => check(name, Verdict::Pass, "the host's door arrived (a made-up model: no door here to move)"),
+            _ => check(name, Verdict::Warn, "this game matched a made-up door to something"),
+        },
+        "weather" => {
+            let says = format!("this game reads rain {:?} and wind {:?}, the host's are {RAIN_SENT} and {WIND_SENT}", end.rain, end.wind);
+            let rain = end.rain.is_some_and(|r| (r - RAIN_SENT).abs() <= 0.25);
+            let wind = end.wind.is_some_and(|w| (w - WIND_SENT).abs() <= 4.0);
+            check(name, if rain && wind { Verdict::Pass } else if rain || wind { Verdict::Warn } else { Verdict::Fail }, says)
+        }
+        "crowd off" => {
+            let left = format!("{} people, {} cars, {} fires and rain {:?} are left", end.peds, end.cars, end.fires, end.rain);
+            if end.peds + end.cars + end.fires > 0 {
+                check(name, Verdict::Fail, left)
+            } else if end.rain.is_some_and(|r| r > 0.25) {
+                check(name, Verdict::Warn, left)
+            } else {
+                check(name, Verdict::Pass, "the copies and the fire are gone, and the rain stopped")
+            }
+        }
+        _ => return None,
+    })
+}
+
 /// `boom ask` / `fire ask`: the bot (the guest) sent exactly one ask in the
 /// step. PASS proves the guest's ask crossed the link, was taken once (three
 /// copies are sent) and was handed to the features; with `made` (once a
@@ -298,10 +453,10 @@ fn judge_ask(name: &str, what: &str, asked: u32, near: Option<f32>, made: Option
 }
 
 /// Every check, from the steps as they ran.
-pub fn judge(steps: &[Tally]) -> Vec<Check> {
+pub fn judge(steps: &[Tally], guest: bool) -> Vec<Check> {
     let mut out = Vec::new();
     let find = |name: &str| steps.iter().find(|t| t.name == name);
-    for name in EXPECTED {
+    for name in if guest { GUEST_EXPECTED } else { EXPECTED } {
         if find(name).is_none() {
             out.push(check(name, Verdict::Fail, "the step never ran (the tour stopped before it, or the bot's tour changed)"));
         }
@@ -325,6 +480,11 @@ pub fn judge(steps: &[Tally]) -> Vec<Check> {
     let failures: u64 = steps.iter().map(|t| t.delta(|c| c.ped_spawn_failures) + t.delta(|c| c.car_spawn_failures)).sum();
     if failures > 0 {
         out.push(check("spawns", Verdict::Warn, format!("{failures} stand-in or car spawn(s) failed")));
+    }
+
+    if guest {
+        out.extend(steps.iter().filter_map(judge_world));
+        return out;
     }
 
     for t in steps {
@@ -458,6 +618,11 @@ impl AutoTest {
         !matches!(self.phase, Phase::Off | Phase::Done)
     }
 
+    /// This game is the guest in the test.
+    pub fn is_guest(&self) -> bool {
+        self.plan.join.is_some()
+    }
+
     /// A mark from the partner: the bot's tour marks each step.
     pub fn on_mark(&mut self, note: &str, counts: &Counts, stand_in: Option<Guid>) {
         if !matches!(self.phase, Phase::Running) {
@@ -483,11 +648,16 @@ impl AutoTest {
                     (_, false) => *stable_since = None,
                     (None, true) => {
                         *stable_since = Some(now);
-                        dlog!(Info, "autotest", "this player stands in the world: hosting in {} s if it stays so", SETTLE.as_secs());
+                        dlog!(Info, "autotest", "this player stands in the world: {} in {} s if it stays so", if self.plan.join.is_some() { "joining" } else { "hosting" }, SETTLE.as_secs());
                     }
                     (Some(at), true) if now.duration_since(at) >= SETTLE => {
-                        dlog!(Info, "autotest", "hosting for the bot");
-                        want.push(Want::Host);
+                        if let Some(at) = &self.plan.join {
+                            dlog!(Info, "autotest", "joining the bot at {at}");
+                            want.push(Want::Join(at.clone()));
+                        } else {
+                            dlog!(Info, "autotest", "hosting for the bot");
+                            want.push(Want::Host);
+                        }
                         self.phase = Phase::Hosting { since: now };
                     }
                     _ => {}
@@ -503,7 +673,7 @@ impl AutoTest {
                     want.extend(self.plan.runs.iter().cloned().map(Want::Command));
                     self.phase = Phase::Running;
                 } else if now.duration_since(*since) >= self.plan.join_wait {
-                    let why = format!("the bot never joined in {} min", self.plan.join_wait.as_secs() / 60);
+                    let why = format!("the bot was never there in {} min", self.plan.join_wait.as_secs() / 60);
                     self.finish(m, Some(&why), &mut want);
                 }
             }
@@ -531,6 +701,8 @@ impl AutoTest {
                         t.boom_asks += 1;
                         t.ask_from(look.me, b.pos);
                     }
+                    Event::MissionStarted { .. } => t.missions_started += 1,
+                    Event::MissionEnded { outcome, .. } => t.missions_ended.push(*outcome),
                     Event::HazardAsked(h) => {
                         t.fire_asks += 1;
                         t.ask_from(look.me, h.pos);
@@ -560,7 +732,7 @@ impl AutoTest {
             checks.push(check("run", Verdict::Fail, why));
         }
         if !self.steps.is_empty() || broke.is_none() {
-            checks.extend(judge(&self.steps));
+            checks.extend(judge(&self.steps, self.plan.join.is_some()));
         }
         let worst = checks.iter().map(|c| c.verdict).max().unwrap_or(Verdict::Fail);
         let result = if worst == Verdict::Fail { "FAIL" } else { "PASS" };
@@ -654,7 +826,7 @@ mod tests {
 
     #[test]
     fn a_good_tour_passes() {
-        let checks = judge(&all_good());
+        let checks = judge(&all_good(), false);
         let bad: Vec<_> = checks.iter().filter(|c| c.verdict >= Verdict::Warn).collect();
         assert!(bad.is_empty(), "{bad:?}");
         assert_eq!(verdict_of(&checks, "riding"), Verdict::Skip);
@@ -663,7 +835,7 @@ mod tests {
     #[test]
     fn a_missing_step_fails() {
         let steps: Vec<Tally> = all_good().into_iter().filter(|t| t.name != "gift").collect();
-        assert_eq!(verdict_of(&judge(&steps), "gift"), Verdict::Fail);
+        assert_eq!(verdict_of(&judge(&steps, false), "gift"), Verdict::Fail);
     }
 
     #[test]
@@ -671,35 +843,35 @@ mod tests {
         let mut steps = all_good();
         let t = steps.iter_mut().find(|t| t.name == "loading screen").unwrap();
         t.counts_end.ped_spawns = 1;
-        assert_eq!(verdict_of(&judge(&steps), "loading screen"), Verdict::Fail);
+        assert_eq!(verdict_of(&judge(&steps, false), "loading screen"), Verdict::Fail);
     }
 
     #[test]
     fn a_car_copy_let_go_in_silence_is_fine() {
         let mut steps = all_good();
         steps.iter_mut().find(|t| t.name == "loading screen").unwrap().counts_end.deletes = 1;
-        assert_eq!(verdict_of(&judge(&steps), "loading screen"), Verdict::Pass);
+        assert_eq!(verdict_of(&judge(&steps, false), "loading screen"), Verdict::Pass);
     }
 
     #[test]
     fn a_jumping_car_copy_fails_and_no_car_skips() {
         let mut steps = all_good();
         steps.iter_mut().find(|t| t.name == "fast car").unwrap().counts_end.car_snaps = 40;
-        assert_eq!(verdict_of(&judge(&steps), "fast car"), Verdict::Fail);
+        assert_eq!(verdict_of(&judge(&steps, false), "fast car"), Verdict::Fail);
         let mut steps = all_good();
         let t = steps.iter_mut().find(|t| t.name == "fast car").unwrap();
         t.their_car = 0;
         t.car_dist.clear();
-        assert_eq!(verdict_of(&judge(&steps), "fast car"), Verdict::Skip);
+        assert_eq!(verdict_of(&judge(&steps, false), "fast car"), Verdict::Skip);
     }
 
     #[test]
     fn a_lagging_stand_in_warns_then_fails() {
         let mut steps = all_good();
         steps[0].dist = vec![4.0; 10];
-        assert_eq!(verdict_of(&judge(&steps), "walking"), Verdict::Warn);
+        assert_eq!(verdict_of(&judge(&steps, false), "walking"), Verdict::Warn);
         steps[0].dist = vec![9.0; 10];
-        assert_eq!(verdict_of(&judge(&steps), "walking"), Verdict::Fail);
+        assert_eq!(verdict_of(&judge(&steps, false), "walking"), Verdict::Fail);
     }
 
     #[test]
@@ -708,7 +880,7 @@ mod tests {
         for t in &mut steps {
             t.fresh = 50;
         }
-        assert_eq!(verdict_of(&judge(&steps), "link"), Verdict::Fail);
+        assert_eq!(verdict_of(&judge(&steps, false), "link"), Verdict::Fail);
     }
 
     #[test]
@@ -726,6 +898,8 @@ mod tests {
         assert_eq!(p.join_wait, Duration::from_secs(120));
         assert_eq!(p.total, Plan::default().total, "0 is not a length");
         assert_eq!(parse_plan(""), Plan::default());
+        assert_eq!(p.join, None, "this game hosts unless told");
+        assert_eq!(parse_plan("join 127.0.0.1:30141").join.as_deref(), Some("127.0.0.1:30141"));
         let p = parse_plan("run objects booms on\nrun\nrun objects fires on");
         assert_eq!(p.runs, vec![vec!["objects", "booms", "on"], vec!["objects", "fires", "on"]], "an empty run is no command");
     }
@@ -740,7 +914,7 @@ mod tests {
 
     #[test]
     fn the_guests_asks_are_judged_on_arrival_and_later_on_what_was_made() {
-        let at = |name: &str, steps: &[Tally]| verdict_of(&judge(steps), name);
+        let at = |name: &str, steps: &[Tally]| verdict_of(&judge(steps, false), name);
         let mut steps = all_good();
         assert_eq!(at("boom ask", &steps), Verdict::Pass);
         let t = steps.iter_mut().find(|t| t.name == "boom ask").unwrap();
@@ -781,12 +955,75 @@ mod tests {
             counts: &counts,
             booms_made,
             fires_made,
+            world: None,
         };
         let mut t = tally("boom ask");
         t.sample(&look(4, 7));
         assert_eq!((t.booms_made, t.fires_made), (Some(0), Some(0)), "made before the step");
         t.sample(&look(5, 7));
         assert_eq!((t.booms_made, t.fires_made), (Some(1), Some(0)));
+    }
+
+    /// A guest's tour where every step showed what it should.
+    fn good_guest() -> Vec<Tally> {
+        GUEST_EXPECTED
+            .iter()
+            .map(|n| {
+                let mut t = Tally { world_start: Some(World::default()), ..tally(n) };
+                match *n {
+                    "crowd" => (t.world_most.peds, t.world_most.cars) = (12, 6),
+                    "crowd dead" => t.world_end.deaths = 1,
+                    "crowd police" => t.world_most.sirens = 1,
+                    "mission start" | "mission again" => (t.missions_started, t.world_most.blips) = (1, 3),
+                    "mission passed" => t.missions_ended = vec![Outcome::Passed],
+                    "mission failed" => t.missions_ended = vec![Outcome::Failed],
+                    "explosion" => t.world_end.booms_shown = 1,
+                    "pickup" => t.world_end.props_not_found = 1,
+                    "crowd shooting" => t.world_end.faced = 3,
+                    "car detail" => t.world_end.car_changes = 1,
+                    "phoning" => t.world_end.tasks = 1,
+                    "fire" => (t.world_most.fires, t.world_end.fires_burning) = (1, 1),
+                    "door" => t.world_end.doors_heard = 4,
+                    "weather" => (t.world_end.rain, t.world_end.wind) = (Some(0.8), Some(11.5)),
+                    "crowd off" => t.world_end.rain = Some(0.0),
+                    _ => {}
+                }
+                t
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_good_guest_tour_passes_and_an_empty_one_fails_every_step() {
+        let checks = judge(&good_guest(), true);
+        assert!(checks.iter().all(|c| c.verdict == Verdict::Pass), "{checks:?}");
+        // Nothing done in the world: no step may pass on arrival alone.
+        let bare: Vec<Tally> = GUEST_EXPECTED.iter().map(|n| Tally { world_start: Some(World::default()), ..tally(n) }).collect();
+        let checks = judge(&bare, true);
+        for name in GUEST_EXPECTED.iter().filter(|n| !matches!(**n, "crowd off" | "done")) {
+            assert_eq!(verdict_of(&checks, name), Verdict::Fail, "{name}");
+        }
+        let missing: Vec<Tally> = good_guest().into_iter().filter(|t| t.name != "fire").collect();
+        assert_eq!(verdict_of(&judge(&missing, true), "fire"), Verdict::Fail);
+    }
+
+    #[test]
+    fn the_guests_half_done_steps_are_told_apart() {
+        let with = |name: &str, change: &dyn Fn(&mut Tally)| {
+            let mut steps = good_guest();
+            change(steps.iter_mut().find(|t| t.name == name).unwrap());
+            verdict_of(&judge(&steps, true), name)
+        };
+        assert_eq!(with("crowd", &|t| t.world_most.cars = 0), Verdict::Warn, "people, no cars");
+        assert_eq!(with("fire", &|t| t.world_end.fires_burning = 0), Verdict::Fail, "started, not burning");
+        assert_eq!(with("explosion", &|t| t.world_end.booms_shown = 2), Verdict::Warn, "twice");
+        assert_eq!(with("mission passed", &|t| t.world_end.blips = 1), Verdict::Fail, "a blip stayed");
+        assert_eq!(with("mission passed", &|t| t.missions_ended = vec![Outcome::Failed]), Verdict::Fail);
+        assert_eq!(with("weather", &|t| t.world_end.wind = Some(1.0)), Verdict::Warn, "rain only");
+        assert_eq!(with("crowd off", &|t| t.world_end.peds = 1), Verdict::Fail, "a copy stayed");
+        assert_eq!(with("crowd off", &|t| t.world_end.rain = Some(0.8)), Verdict::Warn, "still raining");
+        // A counter that was up before the step is not this step's.
+        assert_eq!(with("crowd dead", &|t| t.world_start = Some(World { deaths: 1, ..World::default() })), Verdict::Fail);
     }
 
     #[test]

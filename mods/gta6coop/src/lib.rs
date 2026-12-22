@@ -352,11 +352,18 @@ fn tick(m: &Mod, menu: &mut Menu, typing: &mut Option<Typing>) {
         for want in std::mem::take(&mut c.auto_wants) {
             match want {
                 autotest::Want::Host => actions.push(Action::Host { port: None, code: None }),
+                autotest::Want::Join(address) => actions.push(Action::Join { address, code: None }),
                 autotest::Want::Leave => actions.push(Action::Leave),
                 autotest::Want::Press => c.press_interact = true,
                 autotest::Want::Command(words) => {
                     let w: Vec<&str> = words.iter().map(String::as_str).collect();
-                    let r = c.features.all().into_iter().find_map(|f| f.command(&w)).unwrap_or_else(|| Err("no feature knows it".into()));
+                    // A feature's own command, or one of the mod's (`sync air on`).
+                    let r = c.features.all().into_iter().find_map(|f| f.command(&w)).unwrap_or_else(|| {
+                        commands::parse_command(&words.join(" ")).map(|a| {
+                            actions.push(a);
+                            "queued".into()
+                        })
+                    });
                     dlog!(Info, "autotest", "ran `{}`: {r:?}", words.join(" "));
                 }
             }
@@ -471,6 +478,14 @@ fn auto_frame(m: &Mod, c: &mut Coop) {
         counts: &c.partner.counts,
         booms_made: c.features.objects.booms_made(),
         fires_made: c.features.objects.fires_made(),
+        world: c.auto.is_guest().then(|| {
+            let (rain, wind) = sync::air_now(m);
+            let mut w = autotest::World { rain, wind, blips: c.features.mission_sync.shown(), ..Default::default() };
+            c.features.crowd.world_seen(m, &mut w);
+            c.features.objects.world_seen(&mut w);
+            c.features.doors.world_seen(&mut w);
+            w
+        }),
     };
     let events = std::mem::take(&mut c.auto_events);
     let wants = c.auto.step(m, &look, &events);

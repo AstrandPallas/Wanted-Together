@@ -859,6 +859,14 @@ impl Objects {
         self.counts.booms_made
     }
 
+    /// What the guest did with the host's things, for `autotest.rs`.
+    pub fn world_seen(&self, w: &mut crate::autotest::World) {
+        w.booms_shown = self.counts.booms_shown;
+        w.props_matched = self.counts.adopted;
+        w.props_not_found = self.counts.not_found;
+        (w.fires, w.fires_burning) = self.hazards.copied();
+    }
+
     pub fn fires_made(&self) -> u64 {
         self.hazards.made()
     }

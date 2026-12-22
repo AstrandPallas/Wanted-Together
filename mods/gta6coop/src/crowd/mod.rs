@@ -719,6 +719,22 @@ impl Crowd {
         self.on
     }
 
+    /// The guest's copies and what was done to them, for `autotest.rs`.
+    pub fn world_seen(&self, m: &Mod, w: &mut crate::autotest::World) {
+        for (c, g) in self.copies.values().filter_map(|c| c.have().map(|g| (c, g))) {
+            if c.vehicle() {
+                w.cars += 1;
+                w.sirens += usize::from(c.ent.has(ent::SIREN) && crate::world::siren_on(m, g));
+            } else {
+                w.peds += 1;
+            }
+        }
+        w.deaths = self.counts.deaths;
+        w.faced = self.counts.faced;
+        w.tasks = self.counts.tasks_given;
+        w.car_changes = self.counts.car_changes;
+    }
+
     /// The mission entities ([`ent::MISSION`]) by their ids, for
     /// `mission_sync.rs`: on the host the ones sent last round, on the guest
     /// the copies made of them.

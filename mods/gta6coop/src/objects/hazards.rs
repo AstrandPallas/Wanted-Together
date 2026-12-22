@@ -497,6 +497,8 @@ struct Counts {
     made: u64,
     refused: u64,
     made_out: u64,
+    /// Fires started here that the game counted a moment later.
+    burning: u64,
 }
 
 #[derive(Default)]
@@ -710,6 +712,7 @@ impl Hazards {
         for pos in self.checks.due(now) {
             let Some(n) = self.count(m, pos, FIRE_PATCH_M) else { continue };
             dlog!(Debug, "objects", "a fire started at {}: {n} burning there a moment later", crate::debug::a3(pos));
+            self.counts.burning += u64::from(n > 0);
             if self.checks.result(n > 0) {
                 self.break_starter(m, format!("START_SCRIPT_FIRE made no fire {NEVER_STARTED} times"));
                 return;
@@ -933,6 +936,12 @@ impl Hazards {
         if ui.toggle("Share fires and projectiles (experimental)", &mut self.on) {
             dlog!(Info, "objects", "fires and projectiles switched {} from the menu", if self.on { "on" } else { "off" });
         }
+    }
+
+    /// On the guest: copies of the host's fires now, and how many fires
+    /// started here were counted burning a moment later.
+    pub fn copied(&self) -> (usize, u64) {
+        (self.copies.len(), self.counts.burning)
     }
 
     /// The guest's fires started here, this game run.

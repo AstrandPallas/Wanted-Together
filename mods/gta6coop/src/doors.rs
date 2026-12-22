@@ -630,6 +630,12 @@ const NO_OBJECTS: u32 = 30;
 const LOCK_FLAG: i32 = 15;
 
 impl Doors {
+    /// What the guest heard of the host's doors, for `autotest.rs`.
+    pub fn world_seen(&self, w: &mut crate::autotest::World) {
+        w.doors_heard = self.counts.taken;
+        w.doors_matched = self.counts.matched;
+    }
+
     fn active(&self) -> bool {
         self.on && self.broken.is_none()
     }

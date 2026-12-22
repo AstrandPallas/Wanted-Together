@@ -310,6 +310,11 @@ fn outcome_index(o: Outcome) -> usize {
 }
 
 impl MissionSync {
+    /// On the guest: how many blips are on mission copies now.
+    pub fn shown(&self) -> usize {
+        self.shown.len()
+    }
+
     /// From `lib.rs` each frame: the crowd's mission entities (on the host
     /// the ones it sends, on the guest its copies of them).
     pub fn feed(&mut self, hosting: bool, ents: Vec<(u16, Guid)>) {

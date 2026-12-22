@@ -148,9 +148,12 @@ const GUEST_TOUR: &[Step] = &[
 
 /// The tour's steps: with the crowd ones when the bot hosts, the guest's
 /// asks when it joins.
-fn tour_steps(hosting: bool) -> Vec<&'static Step> {
+///
+/// Unattended (`--auto`) a hosting bot runs only the crowd ones: the rest is
+/// the same as when it joins, and has its own run.
+fn tour_steps(hosting: bool, auto: bool) -> Vec<&'static Step> {
     let (last, rest) = TOUR.split_last().expect("the tour has steps");
-    let mut steps: Vec<&Step> = rest.iter().collect();
+    let mut steps: Vec<&Step> = if hosting && auto { Vec::new() } else { rest.iter().collect() };
     steps.extend(if hosting { CROWD_TOUR } else { GUEST_TOUR });
     steps.push(last);
     steps
@@ -1776,7 +1779,7 @@ impl Bot {
             }
             Cmd::Tour(on) => {
                 if on {
-                    let steps = tour_steps(self.set.host_port.is_some());
+                    let steps = tour_steps(self.set.host_port.is_some(), self.set.auto.is_some());
                     let total: u64 = steps.iter().map(|s| s.secs).sum();
                     self.tour = Some((0, now));
                     self.log.say("tour", &format!("starting: {} steps, about {} s. Watch the bot; press the mark key (Home on VODKA) when something looks wrong", steps.len(), total));
@@ -2070,7 +2073,7 @@ impl Bot {
         if now < due {
             return;
         }
-        let steps = tour_steps(self.set.host_port.is_some());
+        let steps = tour_steps(self.set.host_port.is_some(), self.set.auto.is_some());
         let Some(step) = steps.get(i) else {
             self.tour = None;
             self.log.say("tour", "over");
@@ -2528,7 +2531,7 @@ mod tests {
         bot.tour_tick(now);
         assert_eq!(bot.tour.map(|(i, _)| i), Some(1), "not due yet");
         let mut t = now;
-        for _ in 1..tour_steps(false).len() {
+        for _ in 1..tour_steps(false, false).len() {
             t += Duration::from_secs(60);
             bot.tour_tick(t);
         }
@@ -2610,12 +2613,21 @@ mod tests {
     #[test]
     fn the_tour_is_what_the_mods_autotest_expects() {
         // mods/gta6coop/src/autotest.rs `EXPECTED`: change both together.
-        let names: Vec<&str> = tour_steps(false).iter().map(|s| s.name).collect();
+        let names: Vec<&str> = tour_steps(false, true).iter().map(|s| s.name).collect();
         assert_eq!(
             names,
             [
                 "walking", "running", "jumping", "aiming", "shooting", "hurt", "wanted", "wanted gone", "waypoint", "down", "riding", "quick line", "ping", "gift", "bring", "fast car",
                 "loading screen", "swimming", "diving", "melee", "mission", "free roam", "boom ask", "fire ask", "done",
+            ]
+        );
+        // And `GUEST_EXPECTED`, when the bot hosts.
+        let names: Vec<&str> = tour_steps(true, true).iter().map(|s| s.name).collect();
+        assert_eq!(
+            names,
+            [
+                "crowd", "crowd dead", "crowd police", "mission start", "mission passed", "mission again", "mission failed", "explosion", "pickup", "crowd shooting", "car detail", "phoning", "fire", "door",
+                "weather", "crowd off", "done",
             ]
         );
     }
@@ -2933,8 +2945,8 @@ mod tests {
 
     #[test]
     fn the_hosting_tour_shows_the_crowd() {
-        let join = tour_steps(false);
-        let host = tour_steps(true);
+        let join = tour_steps(false, false);
+        let host = tour_steps(true, false);
         assert_eq!(join.len(), TOUR.len() + GUEST_TOUR.len());
         assert!(join.iter().any(|s| s.name == "boom ask") && join.iter().any(|s| s.name == "fire ask"));
         assert!(!host.iter().any(|s| s.name == "boom ask"), "a host asks nobody");

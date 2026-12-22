@@ -510,6 +510,11 @@ fn wind_speed(m: &Mod) -> Option<f32> {
     nat!(m, GET_WIND_SPEED, &Args::new()).map(|r| r.float())
 }
 
+/// This game's rain (0 to 1) and wind (m/s) as it reads them now.
+pub fn air_now(m: &Mod) -> (Option<f32>, Option<f32>) {
+    (rain_level(m), wind_speed(m))
+}
+
 impl Air {
     /// On the host: this game's rain and wind to send.
     fn host(&mut self, m: &Mod) -> (Option<f32>, Option<f32>) {

@@ -25,6 +25,9 @@ Steps:
                 the mod's verdict (autotest-result.txt), closes the game,
                 then checks the game's log and merges it with the bot's.
                 With -CloseGame it first closes a game left running.
+  autoguest     (-AutoGuest) the same, the other way round: coop-bot hosts and
+                the game joins it, for what the guest shows of the host's
+                world (street, missions, fires, doors, weather)
   phoneprobe    (-PhoneProbe) the unattended phone probe: installs, asks the
                 mod for it (phoneprobe.txt), starts the game, waits until the
                 mod has taken the phone out, opened Settings and moved
@@ -39,6 +42,7 @@ tools\test.ps1 -LatestLog
 tools\test.ps1 -Log "E:\Gta6lol\New folder\VODKA\mods\gta6coop\logs\coop-20261217-142648.log"
 tools\test.ps1 -Install -Bot
 tools\test.ps1 -Auto -CloseGame
+tools\test.ps1 -AutoGuest
 tools\test.ps1 -PhoneProbe -CloseGame
 #>
 param(
@@ -60,6 +64,8 @@ param(
     [int]$Crowd = 12,
     # The unattended test (implies -Install).
     [switch]$Auto,
+    # The unattended test with the bot hosting and the game joining.
+    [switch]$AutoGuest,
     # With -Auto: close a game that is running first (unsaved progress is lost).
     [switch]$CloseGame,
     # With -Auto: the most the whole test may take, in minutes.
@@ -78,6 +84,7 @@ param(
 )
 
 $ErrorActionPreference = "Continue"
+if ($AutoGuest) { $Auto = $true }
 $root = Split-Path -Parent $PSScriptRoot
 Set-Location $root
 
@@ -366,19 +373,26 @@ if ($Auto) {
         $askFile = Join-Path $dataDir "autotest.txt"
         $resultFile = Join-Path $dataDir "autotest-result.txt"
         Remove-Item -Path $resultFile -ErrorAction SilentlyContinue
-        Set-Content -Path $askFile -Value @("world_minutes $WorldMinutes", "join_minutes $WorldMinutes", "minutes $AutoMinutes", "run objects booms on", "run objects fires on") -Encoding ascii
-        # The test turns experimental switches on, and the mod keeps switches in
-        # extras.txt: that file is put back (or removed, if there was none)
-        # once the game is closed.
-        $extras = Join-Path $dataDir "extras.txt"
-        $extrasWas = if (Test-Path $extras) { [IO.File]::ReadAllBytes($extras) } else { $null }
+        $ask = @("world_minutes $WorldMinutes", "join_minutes $WorldMinutes", "minutes $AutoMinutes", "run objects booms on", "run objects fires on")
+        if ($AutoGuest) { $ask += @("join 127.0.0.1:$port", "run crowd on", "run objects on", "run doors on", "run sync air on") }
+        Set-Content -Path $askFile -Value $ask -Encoding ascii
+        # The test turns switches on and may join an address, and the mod keeps
+        # both (extras.txt, settings.txt): the files are put back (or removed,
+        # if there were none) once the game is closed.
+        $kept = @{}
+        foreach ($f in @("extras.txt", "settings.txt")) {
+            $p = Join-Path $dataDir $f
+            $kept[$p] = if (Test-Path $p) { [IO.File]::ReadAllBytes($p) } else { $null }
+        }
 
-        # The bot: keeps trying to join until the game hosts.
+        # The bot: keeps trying to join until the game hosts, or hosts and
+        # waits for the game.
         $botLogs = Join-Path $root "bot-logs"
         New-Item -ItemType Directory -Force -Path $botLogs | Out-Null
         $noInput = Join-Path $botLogs "auto-no-input.txt"
         Set-Content -Path $noInput -Value "" -Encoding ascii
-        $botArgs = @("join", "127.0.0.1:$port", "--auto", "$AutoMinutes", "--log", "`"$botLogs`"")
+        $verb = if ($AutoGuest) { @("host", $port) } else { @("join", "127.0.0.1:$port") }
+        $botArgs = $verb + @("--auto", "$AutoMinutes", "--log", "`"$botLogs`"")
         if ($set["code"]) { $botArgs += @("--code", "`"$($set["code"])`"") }
         if ($car) { $botArgs += @("--car", $car) }
         $started = Get-Date
@@ -413,7 +427,7 @@ if ($Auto) {
         # Wait for the mod's verdict, a crash, or the time to run out.
         $deadline = $started.AddMinutes($AutoMinutes + 5)
         $outcome = "timeout"
-        Write-Host "waiting for the unattended test (up to $($AutoMinutes + 5) min): the game loads, hosts, the bot joins and runs its tour" -ForegroundColor Cyan
+        Write-Host "waiting for the unattended test (up to $($AutoMinutes + 5) min): the game loads, $(if ($AutoGuest) { "joins the bot, which" } else { "hosts, the bot joins and" }) runs its tour" -ForegroundColor Cyan
         $lastSay = Get-Date
         # The game stops on a screen (ACCOUNT PICKER / PLAYER) until Enter
         # is pressed: Enter goes to its window every few seconds, until the
@@ -449,7 +463,9 @@ if ($Auto) {
         if (-not $botProc.HasExited) { Stop-Process -Id $botProc.Id -Force -ErrorAction SilentlyContinue }
         Remove-Item -Path $askFile -ErrorAction SilentlyContinue
         Start-Sleep -Seconds 3
-        if ($null -ne $extrasWas) { [IO.File]::WriteAllBytes($extras, $extrasWas) } else { Remove-Item -Path $extras -ErrorAction SilentlyContinue }
+        foreach ($p in $kept.Keys) {
+            if ($null -ne $kept[$p]) { [IO.File]::WriteAllBytes($p, $kept[$p]) } else { Remove-Item -Path $p -ErrorAction SilentlyContinue }
+        }
 
         $autoBotLog = Get-ChildItem -Path $botLogs -Filter "coop-bot-*.log" -ErrorAction SilentlyContinue | Where-Object { $_.LastWriteTime -ge $started } | Sort-Object LastWriteTime -Descending | Select-Object -First 1
         $botCode = if ($botProc.HasExited) { $botProc.ExitCode } else { "killed" }
