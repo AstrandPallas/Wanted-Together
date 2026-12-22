@@ -16,6 +16,7 @@
 
 mod asked;
 mod autotest;
+mod phoneprobe;
 mod commands;
 mod companion;
 mod crowd;
@@ -32,8 +33,12 @@ mod mission_sync;
 mod missions;
 mod moves;
 mod objects;
+mod glass;
+mod uibind;
+mod evtrace;
 mod phone;
 mod probe;
+mod raster;
 mod report;
 mod savesync;
 mod script_names;
@@ -229,6 +234,7 @@ fn main(m: Mod) {
     c.kept = feature::load_kept(&m, &mut c.features);
     header(&m, &c);
     c.auto = autotest::AutoTest::load(&m);
+    c.phone.set_auto(phoneprobe::PhoneProbe::load(&m));
     dlog!(Info, "mod", "experimental switches (off unless kept on): {:?}", c.kept);
     let menu_key = c.settings.menu_key;
     *coop() = Some(c);
@@ -264,7 +270,7 @@ fn main(m: Mod) {
     m.on_unload(move || {
         dlog!(Info, "mod", "unloading (the game is closing, or a new build was copied in)");
         if let Some(mut c) = coop().take() {
-            c.phone.unload();
+            c.phone.unload(&u);
             end_session(&u, &mut c, "the mod unloaded");
         }
         debug::close("the mod unloaded");
@@ -403,7 +409,18 @@ fn tick(m: &Mod, menu: &mut Menu, typing: &mut Option<Typing>) {
             }
         }
         let status = status_short(c);
-        c.phone.tick(m, menu, c.settings.phone_app, c.settings.phone_screen, &status);
+        let free = c.me_state.as_ref().is_some_and(|s| s.activity == coop_net::activity::FREE && !s.scene && !s.dead);
+        c.phone.tick(m, menu, c.settings.phone_app, c.settings.phone_screen, &status, free);
+        for choice in c.phone.take_choices() {
+            let result = match choice {
+                phone::CoopChoice::Host => run(m, Action::Host { port: None, code: None }),
+                phone::CoopChoice::Players | phone::CoopChoice::Invite => run(m, Action::Status),
+                phone::CoopChoice::Join => Err("Joining from the phone needs your partner's address, which the phone can't type yet: join from the Co-op menu".into()),
+            };
+            let text = result.unwrap_or_else(|e| e);
+            dlog!(Info, "phone", "Co-op menu {choice:?} -> {}", text.lines().next().unwrap_or(""));
+            m.notify(text.lines().next().unwrap_or(""), 8_000);
+        }
     }
     for action in actions {
         dlog!(Info, "menu", "{action:?}");
@@ -465,6 +482,7 @@ fn check_natives(m: &Mod, c: &Coop) {
     let mut all: Vec<(&str, u64)> = world::NATIVES.to_vec();
     all.extend_from_slice(sync::NATIVES);
     all.extend_from_slice(phone::NATIVES);
+    all.extend_from_slice(glass::NATIVES);
     all.extend_from_slice(moves::NATIVES);
     for f in c.features.all_ref() {
         all.extend_from_slice(f.natives());

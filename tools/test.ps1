@@ -25,6 +25,12 @@ Steps:
                 the mod's verdict (autotest-result.txt), closes the game,
                 then checks the game's log and merges it with the bot's.
                 With -CloseGame it first closes a game left running.
+  phoneprobe    (-PhoneProbe) the unattended phone probe: installs, asks the
+                mod for it (phoneprobe.txt), starts the game, waits until the
+                mod has taken the phone out, opened Settings and moved
+                through its rows (phoneprobe-result.txt), closes the game,
+                and prints the probe's notes and the research lines logged.
+                With -CloseGame it first closes a game left running.
 
 .EXAMPLE
 tools\test.ps1
@@ -33,6 +39,7 @@ tools\test.ps1 -LatestLog
 tools\test.ps1 -Log "E:\Gta6lol\New folder\VODKA\mods\gta6coop\logs\coop-20261217-142648.log"
 tools\test.ps1 -Install -Bot
 tools\test.ps1 -Auto -CloseGame
+tools\test.ps1 -PhoneProbe -CloseGame
 #>
 param(
     # Copy the release build into the game folders.
@@ -63,7 +70,11 @@ param(
     # Default: test_car, else test_police, from the mod's settings.
     [string]$BotCar = "",
     # With -Auto: don't press Enter in the game's window while it loads.
-    [switch]$NoEnter
+    [switch]$NoEnter,
+    # The unattended phone probe (implies -Install).
+    [switch]$PhoneProbe,
+    # With -PhoneProbe: the log lines to print (a regular expression).
+    [string]$ProbeLines = "Test 4[0-9]|phoneprobe"
 )
 
 $ErrorActionPreference = "Continue"
@@ -206,7 +217,7 @@ if ($r.Code -eq 0) { Add-Result "check_log" "PASS" "self-test" } else { Add-Resu
 
 # ---------------------------------------------------------------- install
 
-if ($Auto) {
+if ($Auto -or $PhoneProbe) {
     $Install = $true
     $running = Test-GameRunning
     if ($running.Count -gt 0 -and $CloseGame) {
@@ -295,6 +306,31 @@ public static class CoopKeys {
         keybd_event(VK_RETURN, 0x1C, 0, UIntPtr.Zero);
         Thread.Sleep(80);
         keybd_event(VK_RETURN, 0x1C, KEYUP, UIntPtr.Zero);
+    }
+}
+"@ -ErrorAction SilentlyContinue
+
+# Saves what the game window shows (copied from the screen, so the window
+# has to be in front) as a PNG: the phone probe's eyes.
+Add-Type -ReferencedAssemblies System.Drawing -TypeDefinition @"
+using System;
+using System.Drawing;
+using System.Drawing.Imaging;
+using System.Runtime.InteropServices;
+public static class CoopShot {
+    [StructLayout(LayoutKind.Sequential)] struct Rect { public int L, T, R, B; }
+    [DllImport("user32.dll")] static extern bool GetWindowRect(IntPtr h, out Rect r);
+    [DllImport("user32.dll")] static extern bool SetForegroundWindow(IntPtr h);
+    public static string Save(IntPtr h, string path) {
+        Rect r;
+        if (!GetWindowRect(h, out r) || r.R - r.L < 16 || r.B - r.T < 16) return "no window rectangle";
+        SetForegroundWindow(h);
+        using (var bmp = new Bitmap(r.R - r.L, r.B - r.T))
+        using (var g = Graphics.FromImage(bmp)) {
+            g.CopyFromScreen(r.L, r.T, 0, 0, bmp.Size);
+            bmp.Save(path, ImageFormat.Png);
+        }
+        return "ok";
     }
 }
 "@ -ErrorAction SilentlyContinue
@@ -442,6 +478,127 @@ if ($Auto) {
                 Add-Result "auto" "FAIL" "no verdict in $($AutoMinutes + 5) min (did the mod load? see bot-logs\auto-game-console.txt); bot exit $botCode"
                 $LatestLog = $true
             }
+        }
+    }
+}
+
+# ---------------------------------------------------------------- phoneprobe
+
+if ($PhoneProbe) {
+    $cfgPath = Join-Path $env:APPDATA "app.skuza.vodka\launcher-config.json"
+    $vodkaExe = Join-Path $vodkaRoot "vodka.exe"
+    $installed = @($results | Where-Object { $_.Step -eq "install" -and $_.Result -eq "PASS" }).Count -gt 0
+    $cfg = $null
+    if (Test-Path $cfgPath) { $cfg = Get-Content -Path $cfgPath -Raw | ConvertFrom-Json }
+    if (-not $installed) {
+        Add-Result "phoneprobe" "FAIL" "the build is not installed (see install)"
+    } elseif ((Test-GameRunning).Count -gt 0) {
+        Add-Result "phoneprobe" "FAIL" "the game is running: close it, or pass -CloseGame"
+    } elseif (-not $cfg) {
+        Add-Result "phoneprobe" "FAIL" "no VODKA launcher settings at $cfgPath (start the game once from the launcher)"
+    } else {
+        New-Item -ItemType Directory -Force -Path $dataDir | Out-Null
+        $askFile = Join-Path $dataDir "phoneprobe.txt"
+        $resultFile = Join-Path $dataDir "phoneprobe-result.txt"
+        Remove-Item -Path $resultFile -ErrorAction SilentlyContinue
+        Set-Content -Path $askFile -Value "probe" -Encoding ascii
+        $botLogs = Join-Path $root "bot-logs"
+        New-Item -ItemType Directory -Force -Path $botLogs | Out-Null
+
+        # The game, as the launcher starts it (as -Auto does).
+        $envs = @{}
+        foreach ($p in @(@("LARP_GAME_DIR", $cfg.paths.gameDir), @("LARP_DATA_DIR", $cfg.paths.dataDir), @("LARP_CACHE_DIR", $cfg.paths.cacheDir), @("LARP_MODS_DIR", $cfg.paths.modsDir), @("LARP_RESOLUTION", $cfg.launch.resolution))) {
+            if ($p[1]) { $envs[$p[0]] = [string]$p[1] }
+        }
+        if ($cfg.launch.disableNativeMods) { $envs["LARP_NO_MODS"] = "1" }
+        foreach ($p in @(@("LARP_DLSS_PATH", "dlss"), @("LARP_STREAMLINE_DIR", "streamline"), @("LARP_FSR_PATH", "fsr"))) {
+            $d = Join-Path $vodkaRoot $p[1]
+            if (Test-Path $d) { $envs[$p[0]] = $d }
+        }
+        $mfg = Join-Path $vodkaRoot "mfg\MFGUnlocker.dll"
+        if ($cfg.launch.useMfgUnlocker -and (Test-Path $mfg)) { $envs["LARP_MFG_UNLOCKER"] = $mfg }
+        $before = @{}
+        foreach ($k in $envs.Keys) {
+            $before[$k] = [Environment]::GetEnvironmentVariable($k)
+            [Environment]::SetEnvironmentVariable($k, $envs[$k])
+        }
+        $console = if ($cfg.launch.console) { $cfg.launch.console } else { "series-x" }
+        $gameExe = Join-Path $cfg.paths.gameDir "game_scarlett_master.exe"
+        $started = Get-Date
+        Write-Host ""
+        Write-Host "> $vodkaExe run `"$gameExe`" --execute --console $console" -ForegroundColor Cyan
+        $game = Start-Process -FilePath $vodkaExe -ArgumentList @("run", "`"$gameExe`"", "--execute", "--console", $console) -WorkingDirectory $vodkaRoot -PassThru `
+            -RedirectStandardOutput (Join-Path $botLogs "probe-game-console.txt") -RedirectStandardError (Join-Path $botLogs "probe-game-errors.txt")
+        foreach ($k in $before.Keys) { [Environment]::SetEnvironmentVariable($k, $before[$k]) }
+
+        $deadline = $started.AddMinutes(15)
+        $outcome = "timeout"
+        $inWorld = $false
+        $modLogs = Join-Path $dataDir "logs"
+        $modLog = $null
+        Write-Host "waiting for the phone probe (up to 15 min): the game loads, the mod takes the phone out and opens Settings" -ForegroundColor Cyan
+        $shotsTaken = @{}
+        Get-ChildItem -Path $botLogs -Filter "probe-shot-*.png" -ErrorAction SilentlyContinue | Remove-Item -ErrorAction SilentlyContinue
+        while ((Get-Date) -lt $deadline) {
+            Start-Sleep -Seconds $(if ($inWorld) { 1 } else { 5 })
+            if (Test-Path $resultFile) { $outcome = "result"; break }
+            if ($game.HasExited) { $outcome = "game"; break }
+            # The mod asks for a picture with a "phoneprobe shot <name>" line.
+            if ($inWorld -and $modLog) {
+                foreach ($m in @(Select-String -Path $modLog.FullName -Pattern "phoneprobe +shot (\S+)")) {
+                    $name = $m.Matches[0].Groups[1].Value
+                    if ($shotsTaken.ContainsKey($name)) { continue }
+                    $shotsTaken[$name] = $true
+                    $game.Refresh()
+                    $png = Join-Path $botLogs "probe-shot-$name.png"
+                    $r = try { [CoopShot]::Save($game.MainWindowHandle, $png) } catch { $_.Exception.Message }
+                    Write-Host "  picture '$name': $r ($png)"
+                }
+            }
+            if (-not $inWorld) {
+                $modLog = Get-ChildItem -Path $modLogs -Filter "coop-*.log" -ErrorAction SilentlyContinue | Where-Object { $_.LastWriteTime -ge $started } | Sort-Object LastWriteTime -Descending | Select-Object -First 1
+                if ($modLog -and (Select-String -Path $modLog.FullName -Quiet -Pattern "phoneprobe +ok the player stood in the world")) {
+                    $inWorld = $true
+                    Write-Host "  the player stands in the world: the probe is running"
+                } elseif ($modLog -and (Select-String -Path $modLog.FullName -Quiet -Pattern "phoneprobe +the player is in the world")) {
+                    # In the world, settling: no more Enter presses.
+                } elseif (-not $NoEnter) {
+                    $game.Refresh()
+                    if ($game.MainWindowHandle -ne [IntPtr]::Zero) { [CoopKeys]::Enter($game.MainWindowHandle) }
+                }
+            }
+        }
+        if (-not $game.HasExited) { Stop-Process -Id $game.Id -Force -ErrorAction SilentlyContinue }
+        Remove-Item -Path $askFile -ErrorAction SilentlyContinue
+        Start-Sleep -Seconds 3
+
+        $logPath = $null
+        if ($outcome -eq "result") {
+            $lines = Get-Content -Path $resultFile
+            Write-Host ""
+            Write-Host "phone probe, step by step:" -ForegroundColor Cyan
+            foreach ($l in $lines) { if ($l -match '^note (.*)$') { Write-Host "  $($Matches[1])" } }
+            $failed = @($lines | Where-Object { $_ -match '^note FAIL' }).Count -gt 0
+            $logLine = $lines | Where-Object { $_ -match '^log (.+)$' } | Select-Object -First 1
+            if ($logLine -and $logLine -match '^log (.+)$') { $logPath = $Matches[1] }
+            Add-Result "phoneprobe" $(if ($failed) { "FAIL" } else { "PASS" }) ("{0} steps noted" -f @($lines | Where-Object { $_ -match '^note ' }).Count)
+        } elseif ($outcome -eq "game") {
+            $crash = Select-String -Path (Join-Path $botLogs "probe-game-errors.txt") -Pattern "unhandled exception" -ErrorAction SilentlyContinue | Select-Object -Last 1
+            $why = if ($crash) { "the game CRASHED ($($crash.Line.Trim()))" } else { "the game closed before the probe ended" }
+            Add-Result "phoneprobe" "FAIL" $why
+        } else {
+            Add-Result "phoneprobe" "FAIL" "no result in 15 min (see bot-logs\probe-game-console.txt)"
+        }
+        if (-not $logPath -and $modLog) { $logPath = $modLog.FullName }
+        if (-not $logPath) {
+            $newest = Get-ChildItem -Path $modLogs -Filter "coop-*.log" -ErrorAction SilentlyContinue | Where-Object { $_.LastWriteTime -ge $started } | Sort-Object LastWriteTime -Descending | Select-Object -First 1
+            if ($newest) { $logPath = $newest.FullName }
+        }
+        if ($logPath -and (Test-Path $logPath)) {
+            $hits = Select-String -Path $logPath -Pattern $ProbeLines
+            Write-Host ""
+            Write-Host ("{0}: {1} lines match '{2}'" -f $logPath, @($hits).Count, $ProbeLines) -ForegroundColor Cyan
+            $hits | Select-Object -First 60 | ForEach-Object { Write-Host ("  " + ($_.Line -replace '^\S+ ', '')) }
         }
     }
 }
