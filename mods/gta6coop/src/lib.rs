@@ -19,6 +19,7 @@ mod commands;
 mod companion;
 mod crowd;
 mod debug;
+mod doors;
 mod feature;
 mod fieldtest;
 mod follow;
