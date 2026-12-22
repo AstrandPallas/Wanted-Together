@@ -1,8 +1,8 @@
 //! The unattended phone probe: `tools\test.ps1 -PhoneProbe` writes
 //! `phoneprobe.txt` into the mod's data folder and starts the game. Once
 //! this player has stood in the world for a while, the mod takes the phone
-//! out, opens Settings and its Wallpaper grid (changing a tile), then the
-//! Co-op app's own screen, takes pictures on the way, and writes
+//! out, opens the Co-op app's own screen (filled by the mod), then Settings
+//! and its Wallpaper grid, takes pictures on the way, and writes
 //! `phoneprobe-result.txt` (each step and the log's path); the script then
 //! closes the game. Whatever the UI research probes log (`uibind.rs`) is
 //! logged on the way, as when a person does it by hand.
@@ -37,13 +37,15 @@ enum Step {
     World(Option<Instant>),
     /// Holding the phone control; tries so far.
     PhoneOut(u32),
-    /// The phone is out: Settings is asked for.
+    /// The phone is out: the Co-op app's own screen, filled by the mod
+    /// with no other app open first.
+    Coop,
+    /// After Co-op: Settings is asked for (it registers again only if
+    /// Co-op let its name go).
     OpenSettings,
     /// Settings is up: Ringtone is asked for by the event its row sends
     /// (`CELLPHONE`, HashParameter `RINGTONE`), so its list fills.
     Ringtone,
-    /// Out of Settings and into the Co-op app's own screen.
-    Coop,
     /// Waiting a little so the last changes are logged.
     Linger,
     Done,
@@ -56,6 +58,11 @@ pub struct Want {
     pub hold: Vec<u32>,
     /// Send this CELLPHONE event (an app id).
     pub open_app: Option<u32>,
+    /// Build and register the Co-op screen's object (true) or let it go
+    /// (false).
+    pub coop: Option<bool>,
+    /// Announce the Co-op list to the open screen.
+    pub coop_announce: bool,
 }
 
 pub struct PhoneProbe {
@@ -69,12 +76,14 @@ pub struct PhoneProbe {
     result: PathBuf,
     /// Pictures asked for so far.
     shots: u32,
+    /// How far the current step has got.
+    marks: u32,
 }
 
 impl Default for PhoneProbe {
     fn default() -> Self {
         let now = Instant::now();
-        PhoneProbe { step: Step::Off, started: now, since: now, asked: false, notes: Vec::new(), result: PathBuf::new(), shots: 0 }
+        PhoneProbe { step: Step::Off, started: now, since: now, asked: false, notes: Vec::new(), result: PathBuf::new(), shots: 0, marks: 0 }
     }
 }
 
@@ -105,6 +114,7 @@ impl PhoneProbe {
         self.step = step;
         self.since = Instant::now();
         self.asked = false;
+        self.marks = 0;
     }
 
     /// Asks test.ps1 for a picture of the game window, named `name`.
@@ -148,7 +158,7 @@ impl PhoneProbe {
             Step::PhoneOut(tries) => {
                 if phone_open {
                     self.note(format!("ok the phone came out (try {tries})"));
-                    self.go(Step::OpenSettings);
+                    self.go(Step::Coop);
                 } else if held < Duration::from_millis(400) {
                     want.hold.push(joaat("INPUT_PHONE"));
                 } else if held >= Duration::from_secs(4) {
@@ -176,40 +186,50 @@ impl PhoneProbe {
                 // Pictures (taken by test.ps1 on these log lines): Settings,
                 // Ringtone, and Ringtone after Test 51 changes row 0 (6 s
                 // after the rows came).
-                if held >= Duration::from_secs(2) && self.shots == 0 {
+                if held >= Duration::from_secs(2) && self.shots == 1 {
                     self.shot("settings");
                 }
                 if held >= Duration::from_secs(3) && !self.asked {
                     self.asked = true;
-                    self.note("ok asked for Ringtone (its row's CELLPHONE event)".into());
+                    self.note("ok asked for Wallpaper (the row event called RINGTONE)".into());
                     want.open_app = Some(joaat("RINGTONE"));
-                } else if held >= Duration::from_secs(7) && self.shots == 1 {
-                    self.shot("ringtone");
-                } else if held >= Duration::from_secs(13) && self.shots == 2 {
-                    self.shot("swapped");
-                } else if held >= Duration::from_secs(16) {
-                    self.go(Step::Coop);
+                } else if held >= Duration::from_secs(7) && self.shots == 2 {
+                    self.shot("wallpaper");
+                } else if held >= Duration::from_secs(8) && self.marks == 0 {
+                    // Back out of Settings before Co-op (Test 63: does
+                    // Co-op fill only once Settings has been opened?).
+                    self.marks = 1;
+                    want.open_app = Some(joaat("EXIT"));
+                } else if held >= Duration::from_secs(12) {
+                    self.go(Step::Linger);
                 }
             }
             Step::Coop => {
-                // Back out of Wallpaper and Settings (their Back sends
-                // CELLPHONE EXIT), then open the Co-op app's screen (the
-                // picture app), which reads our UiCoopApp object.
+                // The mod builds its object and takes UiSettingsApp's name,
+                // the Co-op screen (the picture app) opens and is pictured,
+                // Back closes it, and the mod lets the name go again.
                 let at = held.as_millis();
-                if at >= 500 && self.shots == 3 {
-                    self.shots = 4;
-                    want.open_app = Some(joaat("EXIT"));
-                } else if at >= 2500 && self.shots == 4 {
-                    self.shots = 5;
-                    want.open_app = Some(joaat("EXIT"));
-                } else if at >= 6500 && self.shots == 5 {
-                    self.shots = 6;
+                if at >= 500 && self.marks == 0 {
+                    self.marks = 1;
+                    want.coop = Some(true);
+                } else if at >= 2500 && self.marks == 1 {
+                    self.marks = 2;
                     self.note("ok asked for the Co-op screen (the picture app)".into());
                     want.open_app = Some(PICTURE_APP);
-                } else if at >= 11000 && self.shots == 6 {
+                } else if at >= 5000 && self.marks == 2 {
+                    self.marks = 10;
+                    want.coop_announce = true;
+                } else if at >= 7500 && self.marks == 10 {
+                    self.marks = 3;
                     self.shot("coop");
-                } else if at >= 13000 {
-                    self.go(Step::Linger);
+                } else if at >= 8000 && self.marks == 3 {
+                    self.marks = 4;
+                    want.open_app = Some(joaat("EXIT"));
+                } else if at >= 9500 && self.marks == 4 {
+                    self.marks = 5;
+                    want.coop = Some(false);
+                } else if at >= 11000 && self.marks == 5 {
+                    self.go(Step::OpenSettings);
                 }
             }
             Step::Linger => {
@@ -268,15 +288,19 @@ mod tests {
     }
 
     #[test]
-    fn the_phone_control_is_held_then_settings_is_asked_for() {
+    fn the_phone_control_is_held_then_coop_then_settings() {
         let mut p = PhoneProbe { step: Step::PhoneOut(1), ..PhoneProbe::default() };
         let w = p.step(true, false, false);
         assert_eq!(w.hold, vec![joaat("INPUT_PHONE")]);
         p.step(true, true, false);
-        assert_eq!(p.step, Step::OpenSettings);
+        assert_eq!(p.step, Step::Coop);
+        // Nothing is asked of Co-op in its first half second.
+        let w = p.step(true, true, false);
+        assert!(w.open_app.is_none() && w.coop.is_none());
+        p.go(Step::OpenSettings);
         p.step(true, true, true);
         assert_eq!(p.step, Step::Ringtone);
-        // Ringtone is asked for only after Settings has had 3 s.
+        // Wallpaper is asked for only after Settings has had 3 s.
         let w = p.step(true, true, true);
         assert!(w.open_app.is_none());
     }

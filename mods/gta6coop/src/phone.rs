@@ -520,6 +520,12 @@ impl Phone {
             for control in want.hold {
                 crate::phoneprobe::hold(m, control);
             }
+            if let Some(open) = want.coop {
+                crate::uibind::coop_screen(open);
+            }
+            if want.coop_announce {
+                crate::uibind::coop_announce();
+            }
             if let Some(app) = want.open_app {
                 match crate::uibind::send_phone_event(app) {
                     Ok(()) => dlog!(Info, "phoneprobe", "asked the phone to open app {app}"),

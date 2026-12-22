@@ -76,6 +76,8 @@ extern "C" fn on_timer(_id: u64, _args: *const u64, _argc: i32, _ret: *const u64
     swap_from_here();
     register_as_settings_from_here();
     announce_ours_from_here();
+    coop_from_here();
+    app_known_from_here();
     // Test 56: the script a registration made from here belongs to.
     let script = game_tls_field(QUEUE_FIELD)
         .and_then(|t| word(t as usize + 8))
@@ -1571,6 +1573,10 @@ pub struct UiBind {
     swap_asked: bool,
     /// Test 55: ours was registered under UiSettingsApp's name.
     registered_as_settings: bool,
+    /// Test 61: the class search was started.
+    classes_asked: bool,
+    /// Test 62: what was last said of APP_KNOWN.
+    app_known_said: usize,
     /// Test 56: binding map logs so far, and when the last was.
     map_logs: u32,
     map_logged_at: u64,
@@ -1647,6 +1653,24 @@ impl UiBind {
         let note = std::mem::take(&mut *ANNOUNCE_NOTE.lock().unwrap_or_else(PoisonError::into_inner));
         if !note.is_empty() {
             dlog!(Info, "uibind", "Test 54: {note}");
+        }
+        // Test 61: the class search (started once VISE's picture is in)
+        // and the Co-op screen's outcome.
+        if OUR_PICTURE.load(Ordering::Acquire) != 0 && !self.classes_asked {
+            self.classes_asked = true;
+            start_class_search();
+        }
+        let known = APP_KNOWN.load(Ordering::Relaxed);
+        if known != 0 && known != self.app_known_said {
+            self.app_known_said = known;
+            dlog!(Info, "uibind", "Test 62: the UI {} the app class now", if known == 2 { "knows" } else { "doesn't know" });
+        }
+        if let Some(text) = CLASS_SEARCH.lock().unwrap_or_else(PoisonError::into_inner).take() {
+            dlog!(Info, "uibind", "Test 61: classes: {text}");
+        }
+        let note = std::mem::take(&mut *COOP_NOTE.lock().unwrap_or_else(PoisonError::into_inner));
+        if !note.is_empty() {
+            dlog!(Info, "uibind", "Test 61: {note}");
         }
         // Test 51: the swap's outcome, once.
         let swap = std::mem::take(&mut *SWAP_NOTE.lock().unwrap_or_else(PoisonError::into_inner));
@@ -1862,6 +1886,9 @@ impl UiBind {
                 if self.types_seen == 1 || self.types_seen.is_multiple_of(25) {
                     dlog!(Info, "uibind", "Test 41: type record {} at {:#x}:\n{}", self.types_seen, s.args[0], deep_dump(s.args[0], 0x18, 2));
                 }
+                if now_ms() > 30_000 {
+                    dlog!(Info, "uibind", "Test 62: a type registered late ({}): {:#x}:\n{}", self.types_seen, s.args[0], deep_dump(s.args[0], 0x18, 2));
+                }
                 if self.notes < 40 {
                     self.notes += 1;
                     dlog!(Debug, "uibind", "register type: {:#x} (reads {:?})", s.args[0], read_i32(s.args[0]).map(|t| format!("{t:#x}")));
@@ -2071,6 +2098,386 @@ impl UiBind {
         }
     }
 
+}
+
+// ---------------------------------------------------------------------------
+// Test 61: the Co-op screen's own list, built with no other app open.
+//
+// The Co-op app's screen is Settings' Wallpaper screen (the vicerpf pack),
+// bound to `UiSettingsApp._wallpapers`. While the Co-op app is open the mod
+// registers an object of its own under `UiSettingsApp`, holding a list it
+// built itself: rows [class, index<<32 | ROW_TAG, picture id, flags], items
+// [class, row, ROW_TAG], a list of items, and a wrapper [class, list,
+// count | version<<32, 0] (Tests 49-60). The classes are found by the 64-bit
+// name hash each class object holds at +0x10.
+
+/// The 64-bit name hashes (class object +0x10) of the classes the list is
+/// made of, as Test 50 read them: the app, the list wrapper, the item, the
+/// row.
+const CLASS_HASHES: [u64; 4] = [0x05ab_496e_7cfa_5db1, 0x55df_1ebc_096f_a077, 0xf01b_b5a6_24d7_087a, 0x6422_23b8_f79d_8930];
+const CLASS_NAMES: [&str; 4] = ["app", "wrapper", "item", "row"];
+/// Every class object points at the runtime's common type at +0x20.
+const COMMON_TYPE: usize = 0xabc_3cb0;
+/// The word every wallpaper item and row carried (Tests 48-50).
+const ROW_TAG: u64 = 0x3c92_fe07;
+/// Rows' flags word: byte +0x1a = 1 (enabled), as every row read.
+const ROW_FLAGS: u64 = 0x1_0000;
+/// Register and unregister run under the UI's lock (`UI_LOCK_RVA`, taken
+/// by `LOCK_RVA` and let go by `UNLOCK_RVA`) as the natives do; unregister
+/// itself is `0x1a1b1c0(&object)`, which drops the binding holding it.
+const UNREGISTER_RVA: usize = 0x01a1_b1c0;
+const UNREGISTER_START: [u8; 10] = [0x41, 0x57, 0x41, 0x56, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53];
+type LockFn = unsafe extern "win64" fn(usize);
+type UnregisterFn = unsafe extern "win64" fn(*const usize);
+
+/// The class objects, once found (0 = not yet).
+static CLASSES: [AtomicU64; 4] = [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)];
+/// Every class object found with each name hash: the same name can be on
+/// more than one (Test 61), and only one is the UI's.
+static CLASS_CANDIDATES: Mutex<[Vec<u64>; 4]> = Mutex::new([Vec::new(), Vec::new(), Vec::new(), Vec::new()]);
+/// The UI type manager registration asks about a class (`0x59d44a0`
+/// returns the word here; its vtable +0x18 takes the class id, +0x18 of
+/// the class object, and answers 0 for a class the UI doesn't know).
+const UI_TYPES: usize = 0x9e2_4db0;
+type KnowsFn = unsafe extern "win64" fn(usize, u32) -> usize;
+/// What `_REGISTER_TYPE` does under the UI lock (Test 62): `0x20f41d0(x)`
+/// registers with the UI type manager the class of `x`, a runtime type
+/// object or (through `0x133bd70`) any object, so ours stands in for the
+/// `typeof(UiSettingsApp)` Settings passes when it starts.
+const REGISTER_CLASS_RVA: usize = 0x020f_41d0;
+const REGISTER_CLASS_START: [u8; 10] = [0x56, 0x57, 0x48, 0x83, 0xEC, 0x28, 0x48, 0x89, 0xCF, 0xE8];
+type RegisterClassFn = unsafe extern "win64" fn(usize) -> u8;
+static CLASS_SEARCH: Mutex<Option<String>> = Mutex::new(None);
+static CLASS_SEARCHING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// What the script thread is asked: 1 build and register, 2 let go.
+static COOP_ASK: AtomicUsize = AtomicUsize::new(0);
+/// Our object's handle slot + 1 while it is registered (0 = none).
+static COOP_SLOT: AtomicUsize = AtomicUsize::new(0);
+static COOP_NOTE: Mutex<String> = Mutex::new(String::new());
+/// Rows in the Co-op list.
+const COOP_ROWS: usize = 4;
+
+/// Asks for the Co-op screen's object: built and registered (`open`), or
+/// unregistered so the name is Settings' again.
+pub fn coop_screen(open: bool) {
+    if open {
+        fill_pieces();
+    }
+    COOP_ASK.store(if open { 1 } else { 2 }, Ordering::Release);
+    dlog!(Info, "uibind", "Test 61: Co-op screen {}", if open { "asked for" } else { "let go" });
+}
+
+/// Asks for our list to be announced, field by field, as Settings does as
+/// it builds one (Test 59): for a screen already showing ours.
+pub fn coop_announce() {
+    COOP_ASK.store(3, Ordering::Release);
+}
+
+/// The UI lock's take, field-changed and release, for announcing.
+fn fill_pieces() {
+    if PIECES[0].load(Ordering::Acquire) != 0 {
+        return;
+    }
+    match notify_pieces() {
+        Ok(n) => {
+            PIECES[1].store(n.take as usize, Ordering::Release);
+            PIECES[2].store(n.changed as usize, Ordering::Release);
+            PIECES[3].store(n.release as usize, Ordering::Release);
+            PIECES[0].store(n.lock, Ordering::Release);
+        }
+        Err(e) => dlog!(Warn, "uibind", "no announce pieces: {e}"),
+    }
+}
+
+/// Searches the runtime's class objects for `CLASS_HASHES`, on a thread of
+/// its own (a long search on the game's thread is fatal, Test 47).
+fn find_classes(base: usize) -> String {
+    const CHUNK: usize = 1 << 20;
+    let mut buf = vec![0u8; CHUNK];
+    let mut at = 0x18_0000_0000usize;
+    let mut read = 0usize;
+    let common = (base + COMMON_TYPE) as u64;
+    while at < 0x18_1000_0000 {
+        let Some((b, s, state, protect)) = crate::glass::region_of(at) else { break };
+        let end = b + s.max(0x1000);
+        if state == 0x1000 && protect & 0xEE != 0 && protect & 0x100 == 0 {
+            let mut from = b;
+            while from < end {
+                let got = copy_memory(from, &mut buf[..(end - from).min(CHUNK)]);
+                read += got;
+                let words = buf[..got].as_chunks::<8>().0;
+                for (i, w) in words.iter().enumerate() {
+                    let v = u64::from_le_bytes(*w);
+                    let Some(k) = CLASS_HASHES.iter().position(|&h| h == v) else { continue };
+                    // A class object: [0, flags, name hash, id, parent],
+                    // the parent being the common type or another class
+                    // (UiSettingsApp's is a class: Test 61).
+                    let parent = if i + 2 < words.len() { u64::from_le_bytes(words[i + 2]) } else { 0 };
+                    if i >= 2 && u64::from_le_bytes(words[i - 2]) == 0 && (parent == common || (0x18_0000_0000..0x19_0000_0000).contains(&parent)) {
+                        let class = (from + (i - 2) * 8) as u64;
+                        let mut all = CLASS_CANDIDATES.lock().unwrap_or_else(PoisonError::into_inner);
+                        if all[k].len() < 8 && !all[k].contains(&class) {
+                            all[k].push(class);
+                        }
+                        let _ = CLASSES[k].compare_exchange(0, class, Ordering::AcqRel, Ordering::Acquire);
+                    }
+                }
+                from += CHUNK;
+            }
+        }
+        at = end;
+    }
+    let all = CLASS_CANDIDATES.lock().unwrap_or_else(PoisonError::into_inner).clone();
+    let found: Vec<String> = (0..4).map(|k| format!("{} {:x?}", CLASS_NAMES[k], all[k])).collect();
+    format!("{} ({read:#x} bytes read)", found.join(", "))
+}
+
+/// Test 62: whether the UI's type manager knows the app class (1 no, 2
+/// yes, 0 not asked yet), checked about once a second on the script thread.
+static APP_KNOWN: AtomicUsize = AtomicUsize::new(0);
+static APP_KNOWN_AT: AtomicU64 = AtomicU64::new(0);
+
+fn app_known_from_here() {
+    let class = CLASSES[0].load(Ordering::Acquire) as usize;
+    if class == 0 || now_ms() < APP_KNOWN_AT.load(Ordering::Relaxed) + 1000 {
+        return;
+    }
+    APP_KNOWN_AT.store(now_ms(), Ordering::Relaxed);
+    let Some(base) = vicehook::game_base() else { return };
+    let types = word(base + UI_TYPES).unwrap_or(0) as usize;
+    let knows = word(types).and_then(|v| word(v as usize + 0x18)).unwrap_or(0) as usize;
+    let id = word(class + 0x18).unwrap_or(0) as u32;
+    if types == 0 || knows == 0 {
+        return;
+    }
+    // SAFETY: the type manager's own lookup, as registration calls it.
+    let known = unsafe { std::mem::transmute::<usize, KnowsFn>(knows)(types, id) } != 0;
+    APP_KNOWN.store(if known { 2 } else { 1 }, Ordering::Relaxed);
+}
+
+/// Starts the class search if it hasn't found everything and isn't running.
+fn start_class_search() {
+    if CLASSES.iter().all(|c| c.load(Ordering::Acquire) != 0) || CLASS_SEARCHING.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    let Some(base) = vicehook::game_base() else {
+        CLASS_SEARCHING.store(false, Ordering::Release);
+        return;
+    };
+    std::thread::spawn(move || {
+        let t = now_ms();
+        let text = find_classes(base);
+        *CLASS_SEARCH.lock().unwrap_or_else(PoisonError::into_inner) = Some(format!("{text} in {} ms", now_ms() - t));
+        CLASS_SEARCHING.store(false, Ordering::Release);
+    });
+}
+
+/// The game's functions the Co-op screen uses, each checked by its first
+/// bytes: (new object, new list, register, unregister, lock, unlock).
+fn coop_functions(base: usize) -> Result<[usize; 6], String> {
+    bytes_at(base + NEW_OBJECT_RVA, &NEW_OBJECT_START).map_err(|e| format!("new object: {e}"))?;
+    bytes_at(base + NEW_LIST_RVA, &NEW_LIST_START).map_err(|e| format!("new list: {e}"))?;
+    bytes_at(base + REGISTER_RVA, &REGISTER_START).map_err(|e| format!("register: {e}"))?;
+    bytes_at(base + UNREGISTER_RVA, &UNREGISTER_START).map_err(|e| format!("unregister: {e}"))?;
+    bytes_at(base + LOCK_RVA, &LOCK_START).map_err(|e| format!("lock: {e}"))?;
+    bytes_at(base + UNLOCK_RVA, &UNLOCK_START).map_err(|e| format!("unlock: {e}"))?;
+    Ok([NEW_OBJECT_RVA, NEW_LIST_RVA, REGISTER_RVA, UNREGISTER_RVA, LOCK_RVA, UNLOCK_RVA].map(|r| base + r))
+}
+
+/// The picture ids of the Co-op list's rows: ours for each, for now.
+fn coop_row_ids() -> [u64; COOP_ROWS] {
+    [OUR_PICTURE.load(Ordering::Acquire); COOP_ROWS]
+}
+
+/// On the script thread: builds the Co-op list and registers it, or lets it
+/// go, as asked.
+fn coop_from_here() {
+    let ask = COOP_ASK.load(Ordering::Acquire);
+    if ask == 0 || game_allocator().is_none() {
+        return;
+    }
+    let Some(base) = vicehook::game_base() else { return };
+    // Never wait on the UI's lock here (Test 17 froze doing that): try
+    // again on a later call if anyone holds it.
+    if word(base + UI_LOCK_RVA) != Some(LOCK_FREE) {
+        return;
+    }
+    let note = match ask {
+        1 => {
+            // Settings' own binding goes ~1 s after it closes; until then
+            // a registration under its name is ignored (Test 56).
+            if binding_of(SETTINGS_APP).is_some() {
+                return;
+            }
+            COOP_ASK.store(0, Ordering::Release);
+            build_coop(base).unwrap_or_else(|e| format!("not built: {e}"))
+        }
+        3 => {
+            COOP_ASK.store(0, Ordering::Release);
+            announce_coop().unwrap_or_else(|e| format!("not announced: {e}"))
+        }
+        _ => {
+            COOP_ASK.store(0, Ordering::Release);
+            release_coop(base).unwrap_or_else(|e| format!("not let go: {e}"))
+        }
+    };
+    *COOP_NOTE.lock().unwrap_or_else(PoisonError::into_inner) = note;
+}
+
+fn build_coop(base: usize) -> Result<String, String> {
+    if COOP_SLOT.load(Ordering::Acquire) != 0 {
+        return Err("ours is registered already".into());
+    }
+    // Of each name's class objects, the one the UI's type manager knows
+    // (the check registration makes), else the first found.
+    let all = CLASS_CANDIDATES.lock().unwrap_or_else(PoisonError::into_inner).clone();
+    let types = word(base + UI_TYPES).unwrap_or(0) as usize;
+    let knows = word(types).and_then(|v| word(v as usize + 0x18)).unwrap_or(0) as usize;
+    let mut picked = Vec::new();
+    let mut app_known = false;
+    let c: [usize; 4] = std::array::from_fn(|k| {
+        let ok = |class: u64| {
+            let id = word(class as usize + 0x18).unwrap_or(0) as u32;
+            // SAFETY: the type manager's own lookup, as registration calls
+            // it, on the script thread.
+            types != 0 && knows != 0 && unsafe { std::mem::transmute::<usize, KnowsFn>(knows)(types, id) } != 0
+        };
+        let known: Vec<u64> = all[k].iter().copied().filter(|&c| ok(c)).collect();
+        picked.push(format!("{} {known:x?} of {:x?}", CLASS_NAMES[k], all[k]));
+        app_known |= k == 0 && !known.is_empty();
+        known.first().or(all[k].first()).copied().unwrap_or(0) as usize
+    });
+    if c.contains(&0) {
+        return Err(format!("classes not all found: {c:x?}"));
+    }
+    bytes_at(base + REGISTER_CLASS_RVA, &REGISTER_CLASS_START).map_err(|e| format!("register class: {e}"))?;
+    let [new_object, new_list, register, _, lock, unlock] = coop_functions(base)?;
+    let ids = coop_row_ids();
+    if ids[0] == 0 {
+        return Err("no picture of ours yet".into());
+    }
+    // SAFETY: every function was checked by its first bytes; this is a
+    // game script thread with its heap, as the game's own callers are. All
+    // the objects are new (young): references between them need no card
+    // marks. Each is checked still in place once the last is made, since an
+    // allocation may move the earlier ones.
+    unsafe {
+        let new = std::mem::transmute::<usize, NewObjectFn>(new_object);
+        let new_list = std::mem::transmute::<usize, NewListFn>(new_list);
+        let mut made: Vec<(usize, u64)> = Vec::new();
+        let mut rows = [0usize; COOP_ROWS];
+        let mut items = [0usize; COOP_ROWS];
+        for k in 0..COOP_ROWS {
+            rows[k] = new(c[3], 0);
+            items[k] = new(c[2], 0);
+            made.push((rows[k], c[3] as u64));
+            made.push((items[k], c[2] as u64));
+        }
+        let list = new_list(c[2], COOP_ROWS as u32);
+        let wrapper = new(c[1], 0);
+        let object = new(c[0], 0);
+        made.push((wrapper, c[1] as u64));
+        made.push((object, c[0] as u64));
+        if list == 0 || made.iter().any(|&(at, class)| at == 0 || word(at) != Some(class)) {
+            return Err(format!("something moved or wasn't made ({} objects, list {list:#x})", made.len()));
+        }
+        let put = |at: usize, v: u64| std::ptr::write_unaligned(at as *mut u64, v);
+        for k in 0..COOP_ROWS {
+            put(rows[k] + 8, (k as u64) << 32 | ROW_TAG);
+            put(rows[k] + 0x10, ids[k]);
+            put(rows[k] + 0x18, ROW_FLAGS);
+            put(items[k] + 8, rows[k] as u64);
+            put(items[k] + 0x10, ROW_TAG);
+            put(list + 0x28 + k * 8, items[k] as u64);
+        }
+        put(wrapper + 8, list as u64);
+        put(wrapper + 0x10, (COOP_ROWS as u64) << 32 | COOP_ROWS as u64);
+        put(object + WALLPAPERS_AT, wrapper as u64);
+        let lock = std::mem::transmute::<usize, LockFn>(lock);
+        let unlock = std::mem::transmute::<usize, LockFn>(unlock);
+        let register = std::mem::transmute::<usize, RegisterFn>(register);
+        let at = object;
+        lock(base + UI_LOCK_RVA);
+        // The UI learns UiSettingsApp's class when Settings first starts;
+        // until then a registration of it is refused, so ours teaches it.
+        // Test 64: every class of ours the UI reflects into, not only the
+        // app's: the wrapper's wasn't known either, and the grid is read
+        // through it.
+        let teach = std::mem::transmute::<usize, RegisterClassFn>(base + REGISTER_CLASS_RVA);
+        let taught: Vec<u8> = [object, wrapper, items[0], rows[0]].iter().map(|&o| teach(o)).collect();
+        let _ = app_known;
+        register(SETTINGS_APP, &at);
+        unlock(base + UI_LOCK_RVA);
+        picked.push(format!("class taught: {taught:?}"));
+        let slot = handle_table().and_then(|(b, s, used)| {
+            (0..used.min(1 << 20)).rev().find(|&i| word(b + i * s).is_some_and(|e| e & 0x00ff_ffff_ffff_ffff == object as u64 && e >> 56 != 0))
+        });
+        if let Some(i) = slot {
+            COOP_SLOT.store(i + 1, Ordering::Release);
+        }
+        Ok(format!(
+            "built {COOP_ROWS} rows, list {list:#x}, wrapper {wrapper:#x}, ours {object:#x} (handle slot {slot:x?}); registered as UiSettingsApp: {:x?}; classes the UI knows: {}",
+            binding_of(SETTINGS_APP),
+            picked.join("; ")
+        ))
+    }
+}
+
+fn announce_coop() -> Result<String, String> {
+    let slot = COOP_SLOT.load(Ordering::Acquire);
+    if slot == 0 {
+        return Err("ours isn't registered".into());
+    }
+    let p: [usize; 4] = std::array::from_fn(|i| PIECES[i].load(Ordering::Acquire));
+    if p.contains(&0) {
+        return Err("no announce pieces".into());
+    }
+    let ours = handle_table().and_then(|t| handle_object(t, slot - 1)).ok_or("our handle is empty")? as usize;
+    let mut fields = vec![ours + WALLPAPERS_AT];
+    if let Some(w) = word(ours + WALLPAPERS_AT).map(|w| w as usize)
+        && let Some(l) = word(w + 8).map(|l| l as usize)
+    {
+        fields.extend([w + 8, w + 0x10, l + 8]);
+        for k in 0..COOP_ROWS {
+            if let Some(row) = word(l + 0x28 + k * 8).and_then(|i| word(i as usize + 8)) {
+                fields.extend([row as usize + 0x10, row as usize + 0x1a]);
+            }
+        }
+    }
+    // SAFETY: the game's take/changed/release on the script thread with the
+    // lock free (checked by the caller), as Tests 51 and 59 did.
+    unsafe {
+        let take = std::mem::transmute::<usize, PieceFn>(p[1]);
+        let changed = std::mem::transmute::<usize, PieceFn>(p[2]);
+        let release = std::mem::transmute::<usize, PieceFn>(p[3]);
+        take(p[0]);
+        for &f in &fields {
+            changed(f);
+        }
+        release(p[0]);
+    }
+    Ok(format!("announced {} fields of ours {ours:#x}", fields.len()))
+}
+
+fn release_coop(base: usize) -> Result<String, String> {
+    let slot = COOP_SLOT.swap(0, Ordering::AcqRel);
+    if slot == 0 {
+        return Err("ours isn't registered".into());
+    }
+    let [_, _, _, unregister, lock, unlock] = coop_functions(base)?;
+    let ours = handle_table().and_then(|t| handle_object(t, slot - 1)).ok_or("our handle is empty")?;
+    // SAFETY: as the unregister native does: the UI lock, then the game's
+    // own unregister of the object, on the script thread.
+    unsafe {
+        let lock = std::mem::transmute::<usize, LockFn>(lock);
+        let unlock = std::mem::transmute::<usize, LockFn>(unlock);
+        let unregister = std::mem::transmute::<usize, UnregisterFn>(unregister);
+        let at = ours as usize;
+        lock(base + UI_LOCK_RVA);
+        unregister(&at);
+        unlock(base + UI_LOCK_RVA);
+    }
+    Ok(format!("let ours {ours:#x} go; UiSettingsApp now {:x?}", binding_of(SETTINGS_APP)))
 }
 
 #[cfg(test)]

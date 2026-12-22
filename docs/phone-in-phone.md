@@ -657,3 +657,20 @@ Next: put a VISE picture of ours into a wallpaper tile (a native tile showing ou
 - **Test 60, the missing piece:** each app's **flow** (`phone/<app>/flow/<app>.zmt`) has a `rage__StateResourceLoader` that loads its screens' templates and textures. The picture app's loads only its own screen, so the item creator had no `grid_item_phone_settings_card`. The pack now adds Settings' 10 non-screen resources (card templates, textures, feedback context) to the picture app's flow. **Result:** the Co-op app's screen shows the full native wallpaper grid, read from our object, with our Co-op picture as tile 1, SELECT and BACK prompts, and no crash.
 
 Still to do: build the rows ourselves instead of copying Settings' (right now the probe opens Settings first); our own text; acting on SELECT (the CELLPHONE event with the row id); doing this whenever the Co-op tile opens, in normal play.
+
+### Tests 61–65: a Co-op menu of our own, needing no object (2026-12-22)
+
+- **Test 61:** the mod builds the whole list itself, with no Settings opened first. It finds the four classes by their 64-bit name hashes in the runtime's class objects; `UiSettingsApp`'s class has a parent class at +0x20, not the common type. It makes 4 rows, items, a list and a wrapper, registers the object as `UiSettingsApp` on the script thread, and on close unregisters it with the game's own `0x1a1b1c0(&object)` under the UI lock. Settings keeps working afterwards. **The grid stayed empty.**
+- **Test 62:** the UI's type manager (`[image+0x9e24db0]`, vtable +0x18 by class id) doesn't know `UiSettingsApp`'s class until Settings first starts. `_REGISTER_TYPE` does `0x20f41d0(type)` under the UI lock. The mod now does the same for its own objects' classes. **Still empty.**
+- **Test 63:** a second opening in the same visit doesn't open; the phone stays on the home screen. When Settings and its Wallpaper were visited first, Settings' own binding was still there at Co-op time, and Co-op showed Settings' full grid.
+- **Test 64, the flow check:** the picture app's flow was pointed at `app_settings_main`. **Result:** Settings' main screen opened inside the Co-op app, so the game reads our flow. It showed a native text list (Wallpaper, Ringtone, "Third-Party Plugins", two plugin rows), and its plugin rows read `_plugin1Text`/`_plugin1LocalisedText` and the like.
+- **Test 65, the Co-op menu:** `phone_picture_app.py` (default mode now; `--list` keeps the Wallpaper grid) makes Settings' main screen into the Co-op menu:
+  - **every** binding to the Settings object is dropped (27), along with the screen's binding context, so the screen needs no object;
+  - parts whose visibility came from the object are fixed: rows and the section header show; lock icons, spinners and badges don't;
+  - texts are static `<RawText>`, the way the dial pad's keys are written;
+  - the header picture is our VISE picture;
+  - each row's select sends CELLPHONE with its own hash parameter (`COOP_HOST`, `COOP_JOIN`, `COOP_PLAYER_1`, `COOP_INVITE`).
+
+  **Result:** the Co-op tile opens a native phone screen with "Co-op / Play with friends", "Host a session", "Join a session", a "Players" section and two rows. It has the phone's own focus frame and SELECT/BACK prompts, and no crash.
+
+Next: see the CELLPHONE events the rows send and act on them in the mod; change a row's text while the screen is open (live text, such as player names); then turn the research probes (Tests 40–64) off.

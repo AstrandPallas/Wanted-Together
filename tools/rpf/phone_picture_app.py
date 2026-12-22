@@ -25,10 +25,12 @@ The result is a vicerpf mod, "gta6coop-phone", installed into VODKA's mods
 folder with `vicerpf mod install`. The game's files are not touched.
 
 Without --picture, the picture app's screen becomes the Co-op app's native
-screen instead: Settings' Wallpaper screen, reading the UiSettingsApp object
-the mod registers while the Co-op app is open.
+screen instead: Settings' main screen made into the Co-op menu (fixed text,
+our own row events, bound to no object). --list makes it Settings' Wallpaper
+screen instead, reading the UiSettingsApp object the mod registers while the
+Co-op app is open.
 
-  python phone_picture_app.py [--picture] <game folder> <vicerpf.exe> <work folder> [<VODKA mods folder>]
+  python phone_picture_app.py [--picture | --list] <game folder> <vicerpf.exe> <work folder> [<VODKA mods folder>]
 """
 import subprocess
 import sys
@@ -40,6 +42,7 @@ ARCHIVE = "data/ui/ui_content.rpf"
 PICTURE_SCREEN = "phone/app_texture_display_only/screens/app_texture_display_only_main.zmt"
 WEATHER_SCREEN = "phone/app_weather/screens/app_weather_main.zmt"
 WALLPAPER_SCREEN = "phone/app_settings/screens/app_settings_wallpaper.zmt"
+SETTINGS_MAIN_SCREEN = "phone/app_settings/screens/app_settings_main.zmt"
 # The apps' flows: each loads what its screens use (its "resource loader").
 PICTURE_FLOW = "phone/app_texture_display_only/flow/app_texture_display_only.zmt"
 SETTINGS_FLOW = "phone/app_settings/flow/app_settings.zmt"
@@ -124,6 +127,105 @@ def coop_list_screen(wallpaper_root):
     return renamed
 
 
+# The Co-op menu, written into Settings' main screen (Test 65): its header
+# (picture, name, a line under it), two option rows, a section header and two
+# more rows. Each row's text is fixed raw text, as the dial pad's keys are
+# (`<RawText>1</RawText>`), and selecting it sends CELLPHONE with its own
+# event, as Settings' rows send WALLPAPER or RINGTONE.
+MENU_HEADER = ("Co-op", "Play with friends")
+MENU_SECTION = "Players"
+MENU_ROWS = {
+    # Settings' row: (our text, our event)
+    "PRE_Wallpaper_Option": ("Host a session", "COOP_HOST"),
+    "PRE_Ringtone_Option": ("Join a session", "COOP_JOIN"),
+    "PRE_Plugin_Scanner": ("Just you so far", "COOP_PLAYER_1"),
+    "PRE_Plugin_Cloner": ("Invite a friend", "COOP_INVITE"),
+}
+
+
+def text_child(parent, tag, value):
+    import xml.etree.ElementTree as ET
+    e = ET.SubElement(parent, tag)
+    ET.SubElement(e, "rbf-text").text = value
+    return e
+
+
+def set_raw_text(text_item, value):
+    """A UIText showing fixed raw text: its label (`Text`) dropped."""
+    for old in text_item.findall("Text") + text_item.findall("RawText"):
+        text_item.remove(old)
+    text_child(text_item, "RawText", value)
+
+
+def named(root, name):
+    found = [i for i in root.iter() if i.find("Name") is not None and ET_text(i.find("Name")) == name]
+    if len(found) != 1:
+        raise SystemExit(f"expected one {name} on Settings' main screen, found {len(found)}")
+    return found[0]
+
+
+def coop_menu_screen(root):
+    """Settings' main screen as the Co-op menu: every binding to the Settings
+    object goes (so it needs no object at all), and its texts and row events
+    become ours. A part whose visibility came from the object is shown or
+    hidden as the menu wants it: rows and the section header show; lock
+    icons, "installing" spinners and notification badges don't."""
+    import xml.etree.ElementTree as ET
+    dropped = 0
+    for item in list(root.iter()):
+        bs = item.find("BindingSet")
+        if bs is None:
+            continue
+        requests = bs.find("LinkRequests")
+        for req in list(requests):
+            setup = req.find("BindingSetup")
+            path = ET_text(setup.find("Path")) if setup is not None and setup.find("Path") is not None else ""
+            if not (path.startswith("_") or path.startswith("UiSettingsApp")):
+                continue
+            member = ET_text(req.find("MemberPath").find("Path"))
+            inverted = any(c.get("type") == "rage__fwuiBoolValueConversion" for c in req.iter("Converter")) and \
+                any(i.tag == "Invert" and i.get("rbf-kind") == "0x2000" for i in req.iter())
+            if member == "Visible":
+                shown = ("Visible" in path or "Section" in path) and "Notification" not in path and not inverted
+                for old in item.findall("Visible"):
+                    item.remove(old)
+                if not shown:
+                    ET.SubElement(item, "Visible", {"rbf-kind": "0x3000"})
+            requests.remove(req)
+            dropped += 1
+        if len(requests) == 0:
+            item.remove(bs)
+    # The screen's binding context, the Settings object, isn't needed now.
+    for behaviors in root.iter("Behaviors"):
+        for b in list(behaviors):
+            if b.get("type") == "rage__fwuiBindingContextBehavior":
+                behaviors.remove(b)
+    left = [t.text for t in root.iter("rbf-text") if t.text and (t.text.startswith("_") or "UiSettingsApp" in t.text)]
+    if left:
+        raise SystemExit(f"Settings' main screen still binds {left}")
+    set_raw_text(named(root, "TXT_Name"), MENU_HEADER[0])
+    set_raw_text(named(root, "TXT_OS"), MENU_HEADER[1])
+    picture = named(root, "IMG_Profile_Picture")
+    for old in picture.findall("TiledTextureId"):
+        picture.remove(old)
+    text_child(picture, "TiledTextureId", SCREEN_PICTURE)
+    set_raw_text(named(root, "TXT_Header_Plugin"), MENU_SECTION)
+    for row_name, (text, event) in MENU_ROWS.items():
+        row = named(root, row_name)
+        texts = [i for i in row.iter("Item") if i.get("type") == "UIText"]
+        if len(texts) != 1:
+            raise SystemExit(f"expected one text in {row_name}, found {len(texts)}")
+        set_raw_text(texts[0], text)
+        # The row's select event; the Settings row is the panel whose Name
+        # this is, with its behaviors beside the name.
+        ops = [o for o in row.iter("ScriptEventOp")]
+        if len(ops) != 1:
+            raise SystemExit(f"expected one event in {row_name}, found {len(ops)}")
+        hp = ops[0].find("HashParameter")
+        hp.find("rbf-text").text = event
+    return dropped
+
+
 def load_settings_parts(picture_flow, settings_flow):
     """Adds what Settings loads for its screens' parts (the card templates,
     their textures, its feedback context) to the picture app's resource
@@ -163,7 +265,9 @@ def extract_one(vicerpf, archive, exe, entry, out):
 def main(argv):
     # --picture: the earlier screen (our one picture) instead of the list.
     picture_only = "--picture" in argv
-    argv = [a for a in argv if a != "--picture"]
+    # --list: Settings' Wallpaper grid reading the mod's object (Test 60).
+    wallpaper_list = "--list" in argv
+    argv = [a for a in argv if a not in ("--picture", "--list")]
     if len(argv) not in (3, 4):
         print(__doc__)
         return 2
@@ -191,9 +295,16 @@ def main(argv):
         show_our_picture(px)
         what = f"shows {SCREEN_PICTURE}"
     else:
-        _, wallpaper = rbf.load(extract_one(vicerpf, archive, exe, WALLPAPER_SCREEN, work / "screens"))
-        px = rbf.to_xml(wallpaper)
-        n = coop_list_screen(px)
+        if wallpaper_list:
+            _, wallpaper = rbf.load(extract_one(vicerpf, archive, exe, WALLPAPER_SCREEN, work / "screens"))
+            px = rbf.to_xml(wallpaper)
+            n = coop_list_screen(px)
+            shows = f"the Wallpaper grid reading {COOP_OBJECT} ({n} bindings)"
+        else:
+            _, main_screen = rbf.load(extract_one(vicerpf, archive, exe, SETTINGS_MAIN_SCREEN, work / "screens"))
+            px = rbf.to_xml(main_screen)
+            n = coop_menu_screen(px)
+            shows = f"the Co-op menu ({len(MENU_ROWS)} rows, {n} of Settings' bindings dropped)"
         fv, flow = rbf.load(extract_one(vicerpf, archive, exe, PICTURE_FLOW, work / "flows"))
         _, settings_flow = rbf.load(extract_one(vicerpf, archive, exe, SETTINGS_FLOW, work / "flows"))
         fx = rbf.to_xml(flow)
@@ -201,7 +312,7 @@ def main(argv):
         flow_out = mod / "data.rpf" / ARCHIVE / PICTURE_FLOW
         flow_out.parent.mkdir(parents=True, exist_ok=True)
         flow_out.write_bytes(rbf.dump(fv, rbf.from_xml(fx)))
-        what = f"shows the Wallpaper grid reading {COOP_OBJECT} ({n} bindings), loading {added} of Settings' parts"
+        what = f"shows {shows}, loading {added} of Settings' parts"
     screen = mod / "data.rpf" / ARCHIVE / PICTURE_SCREEN
     screen.parent.mkdir(parents=True, exist_ok=True)
     screen.write_bytes(rbf.dump(pv, rbf.from_xml(px)))
