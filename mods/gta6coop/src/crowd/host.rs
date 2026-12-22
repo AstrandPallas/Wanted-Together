@@ -10,6 +10,7 @@ use coop_net::{Ent, ent, round2};
 use larp_mod_api::natives as n;
 use larp_mod_api::{Args, Guid, Mod, Vector3};
 
+use super::acts::{self, Roles};
 use super::{Crowd, IN_COMBAT, LOCK_STATUS, MISSION_ENTITY, NEARBY_PEDS, NEARBY_VEHICLES, arr, call, mission_entity, v3};
 use crate::debug::dlog;
 use crate::feature::Frame;
@@ -34,11 +35,21 @@ const RESEND_STILL: Duration = Duration::from_millis(500);
 /// An entity not in any nearby list this long is forgotten and its number
 /// freed.
 const FORGET_AFTER: Duration = Duration::from_secs(3);
+/// A shot leaves on a single frame: the people in a fight are asked
+/// whether they shoot every round, this many a round in turn, and one that
+/// did is sent as shooting for this long.
+const SHOOT_CHECKS: usize = 8;
+const SHOT_LATCH: Duration = Duration::from_millis(600);
+/// A vehicle's doors are read only while it goes slower than this (m/s; a
+/// moving car keeps the doors last read), its tyres and windows every
+/// fourth turn of its slower facts, in turn.
+const DOORS_BELOW: f32 = 2.0;
 
-/// The host's numbers for its entities: never 0, each one kept while the
-/// entity is, and a freed one not given again until all the others have
-/// been gone round (65535 of them), so a guest never takes a new entity
-/// for an old copy.
+/// The host's numbers for its entities: 1 to [`ent::MAX_ID`] (never 0, and
+/// never the two numbers above, which [`Ent::target`] keeps for the
+/// players), each one kept while the entity is, and a freed one not given
+/// again until all the others have been gone round, so a guest never takes
+/// a new entity for an old copy.
 #[derive(Default)]
 struct IdBook {
     last: u16,
@@ -47,9 +58,9 @@ struct IdBook {
 
 impl IdBook {
     fn take(&mut self) -> Option<u16> {
-        for _ in 0..=u16::MAX {
-            self.last = self.last.wrapping_add(1);
-            if self.last != 0 && self.used.insert(self.last) {
+        for _ in 0..ent::MAX_ID {
+            self.last = if self.last >= ent::MAX_ID { 1 } else { self.last + 1 };
+            if self.used.insert(self.last) {
                 return Some(self.last);
             }
         }
@@ -137,6 +148,14 @@ pub(super) struct Detail {
     weapon: u32,
     /// A vehicle with someone at the wheel.
     driven: bool,
+    /// Whom a ped in a fight aims at, as the host's game has it.
+    target: Option<Guid>,
+    /// An `ent::task` value.
+    task: u8,
+    /// A vehicle's open doors, burst tyres and smashed windows (bits).
+    doors: u8,
+    tyres: u8,
+    windows: u8,
 }
 
 /// One of the host's entities, followed.
@@ -150,11 +169,18 @@ pub(super) struct Tracked {
     vel: [f32; 3],
     /// Unread until its first turn; not sent before.
     pub(super) detail: Option<Detail>,
-    /// When it was last sent, and what it was then (place, turn, health,
-    /// flags).
+    /// How many times its slower facts were read.
+    turns: u32,
+    /// When it was last seen shooting.
+    shot_at: Option<Instant>,
+    /// When it was last sent, and what it was then.
     sent_at: Option<Instant>,
-    sent_as: Option<([f32; 3], [f32; 3], i32, u16)>,
+    sent_as: Option<Sent>,
 }
+
+/// What an entity was sent as: place, turn, health, flags, doors, tyres,
+/// windows, task, target.
+type Sent = ([f32; 3], [f32; 3], i32, u16, [u8; 4], u16);
 
 #[derive(Default)]
 pub(super) struct Host {
@@ -167,6 +193,8 @@ pub(super) struct Host {
     pub(super) last_sent: usize,
     /// The ids chosen last round.
     pub(super) chosen: HashSet<u16>,
+    /// Which of those in a fight is next asked whether it shoots.
+    shoot_turn: usize,
 }
 
 impl Host {
@@ -197,6 +225,8 @@ impl Host {
                 rot: [0.0; 3],
                 vel: [0.0; 3],
                 detail: None,
+                turns: 0,
+                shot_at: None,
                 sent_at: None,
                 sent_as: None,
             },
@@ -313,6 +343,31 @@ impl Crowd {
             self.host.forget(g);
         }
 
+        // Who in a fight shoots now: a few a round, in turn.
+        if self.parts.aim {
+            let mut fighters: Vec<(u16, Guid)> = self
+                .host
+                .tracked
+                .iter()
+                .filter(|(_, t)| t.kind == ent::PED && t.detail.is_some_and(|d| d.flags & ent::COMBAT != 0 && d.flags & ent::DEAD == 0))
+                .map(|(g, t)| (t.id, *g))
+                .collect();
+            fighters.sort_unstable_by_key(|f| f.0);
+            if !fighters.is_empty() {
+                let start = self.host.shoot_turn % fighters.len();
+                let take = fighters.len().min(SHOOT_CHECKS);
+                self.host.shoot_turn = start + take;
+                for i in 0..take {
+                    let g = fighters[(start + i) % fighters.len()].1;
+                    if world::shooting(m, g)
+                        && let Some(t) = self.host.tracked.get_mut(&g)
+                    {
+                        t.shot_at = Some(now);
+                    }
+                }
+            }
+        }
+
         // The slower facts, the unread first, then in turn.
         let mut keys: Vec<Guid> = self.host.tracked.keys().copied().collect();
         keys.sort_unstable_by_key(|g| self.host.tracked[g].id);
@@ -338,11 +393,16 @@ impl Crowd {
         }
         let mut new = NEW_PER_SAMPLE;
         for g in due {
-            let Some(kind) = self.host.tracked.get(&g).map(|t| t.kind) else {
+            let Some((kind, prev, turns, slow)) = self
+                .host
+                .tracked
+                .get(&g)
+                .map(|t| (t.kind, t.detail, t.turns, t.vel[0].hypot(t.vel[1]) < DOORS_BELOW))
+            else {
                 continue;
             };
             let d = if kind == ent::VEHICLE {
-                self.vehicle_detail(m, g)
+                self.vehicle_detail(m, g, prev, turns, slow)
             } else {
                 self.ped_detail(m, g, me)
             };
@@ -353,6 +413,7 @@ impl Crowd {
             }
             if let Some(t) = self.host.tracked.get_mut(&g) {
                 t.detail = Some(d);
+                t.turns = t.turns.wrapping_add(1);
             }
         }
 
@@ -396,6 +457,17 @@ impl Crowd {
             });
         }
         let ids: HashMap<Guid, u16> = self.host.tracked.iter().map(|(g, t)| (*g, t.id)).collect();
+        // Where a target is, by what it is on the wire.
+        let places: HashMap<u16, [f32; 3]> = self.host.tracked.values().map(|t| (t.id, t.pos)).collect();
+        let roles = Roles {
+            me: Some(me),
+            my_car,
+            stand_in: f.stand_in,
+            their_car: f.their_car,
+            companion: f.companion,
+        };
+        let host_at = world::coords(m, me).map(arr);
+        let guest_ped_at = f.stand_in.and_then(|g| world::coords(m, g)).map(arr).or_else(|| f.them.map(|s| s.pos));
         let chosen: Vec<usize> = choose(&cands, SEND_CAP)
             .into_iter()
             .filter(|&i| keep[i])
@@ -414,6 +486,20 @@ impl Crowd {
                 .car
                 .filter(|_| t.kind == ent::PED)
                 .and_then(|c| ids.get(&c).copied());
+            let mut flags = d.flags;
+            if t.shot_at.is_some_and(|at| now.saturating_duration_since(at) < SHOT_LATCH) && flags & ent::DEAD == 0 {
+                flags |= ent::SHOOTING | ent::COMBAT;
+            }
+            let fighting = flags & (ent::COMBAT | ent::SHOOTING) != 0;
+            let tg = d.target.filter(|_| fighting && self.parts.aim);
+            let target = tg.map_or(0, |tg| acts::map_target(tg, t.id, &roles, |x| ids.get(&x).copied()));
+            let aim = match target {
+                ent::TARGET_HOST => host_at,
+                ent::TARGET_GUEST => guest_ped_at,
+                0 => tg.and_then(|g| world::coords(m, g)).map(arr),
+                id => places.get(&id).copied(),
+            }
+            .map(round2);
             let e = Ent {
                 id: t.id,
                 kind: t.kind,
@@ -422,16 +508,21 @@ impl Crowd {
                 rot: t.rot,
                 vel: t.vel,
                 health: d.health,
-                flags: d.flags,
+                flags,
                 car,
                 seat: if car.is_some() { d.seat } else { 0 },
                 weapon: d.weapon,
-                ..Ent::default()
+                aim,
+                target,
+                doors: d.doors,
+                tyres: d.tyres,
+                windows: d.windows,
+                task: d.task,
             };
             if !e.is_sane() {
                 continue;
             }
-            let state = (t.pos, t.rot, d.health, d.flags);
+            let state = (t.pos, t.rot, d.health, flags, [d.doors, d.tyres, d.windows, d.task], target);
             let still = t.vel[0].hypot(t.vel[1]) < 0.2 && t.vel[2].abs() < 0.2;
             if !due_to_send(
                 still && t.sent_as == Some(state),
@@ -441,6 +532,15 @@ impl Crowd {
             }
             t.sent_at = Some(now);
             t.sent_as = Some(state);
+            if e.target != 0 {
+                self.counts.targets += 1;
+            }
+            if e.task != ent::task::NONE {
+                self.counts.tasks_sent += 1;
+            }
+            if e.doors | e.tyres | e.windows != 0 {
+                self.counts.cars_marked += 1;
+            }
             ents.push(e);
         }
         let choosing = self.host.chosen.len();
@@ -507,17 +607,70 @@ impl Crowd {
         }
         let car = world::vehicle_of(m, g);
         let seat = car.and_then(|c| world::seat_of(m, g, c));
+        let fighting = flags & (ent::COMBAT | ent::SHOOTING) != 0;
+        let target = if !dead && fighting && self.parts.aim {
+            self.target_of(m, g)
+        } else {
+            None
+        };
+        let task = if !dead && car.is_none() && self.parts.tasks {
+            self.task_of(m, g, fighting)
+        } else {
+            ent::task::NONE
+        };
         Detail {
             health: world::health(m, g).unwrap_or(0).clamp(0, 100_000),
             flags,
             car: car.filter(|_| seat.is_some()),
             seat: seat.unwrap_or(0),
             weapon,
-            driven: false,
+            target,
+            task,
+            ..Detail::default()
         }
     }
 
-    fn vehicle_detail(&mut self, m: &Mod, g: Guid) -> Detail {
+    /// `GET_CURRENT_TARGET_FOR_PED`: whom `ped` fights. Named in this build,
+    /// not yet confirmed live: an answer naming nothing that exists (or the
+    /// ped itself) makes no sense.
+    fn target_of(&mut self, m: &Mod, ped: Guid) -> Option<Guid> {
+        if self.trials.target.off {
+            return None;
+        }
+        let r = nat!(m, GET_CURRENT_TARGET_FOR_PED, &Args::new().guid(ped))?;
+        let t = r.guid();
+        let sane = !t.is_some() || (t != ped && world::exists(m, t));
+        self.trials
+            .target
+            .answer(sane, false, || format!("{t} for {ped}"))
+            .then_some(t)
+            .filter(|t| t.is_some())
+    }
+
+    /// What `ped` is busy with, the first that holds: in a fight only cover
+    /// is asked; else cowering, fleeing, the phone, a scenario (one to four
+    /// natives). Hands up and sitting have no reader found in this build.
+    fn task_of(&mut self, m: &Mod, ped: Guid, fighting: bool) -> u8 {
+        let one = Args::new().guid(ped);
+        let with_0 = Args::new().guid(ped).int(0);
+        let t = &mut self.trials;
+        let yes = |r: Option<bool>| r == Some(true);
+        if fighting {
+            let cover = yes(acts::ask(m, &mut t.cover, n::IS_PED_GOING_INTO_COVER, &one, true));
+            return acts::task_code(false, false, cover, false, false);
+        }
+        if yes(acts::ask(m, &mut t.cower, n::_IS_PED_COWERING, &one, true)) {
+            return acts::task_code(true, false, false, false, false);
+        }
+        if yes(acts::ask(m, &mut t.flee, n::IS_PED_FLEEING, &one, true)) {
+            return acts::task_code(false, true, false, false, false);
+        }
+        let phone = yes(acts::ask(m, &mut t.phone, n::IS_PED_RUNNING_MOBILE_PHONE_TASK, &with_0, true));
+        let scenario = !phone && yes(acts::ask(m, &mut t.scenario, n::IS_PED_USING_ANY_SCENARIO, &with_0, true));
+        acts::task_code(false, false, false, phone, scenario)
+    }
+
+    fn vehicle_detail(&mut self, m: &Mod, g: Guid, prev: Option<Detail>, turns: u32, slow: bool) -> Detail {
         let mut flags = 0;
         if world::engine_running(m, g) {
             flags |= ent::ENGINE;
@@ -540,12 +693,61 @@ impl Crowd {
             flags |= ent::DEAD;
         }
         let body = world::body(m, g).unwrap_or(1.0).clamp(0.0, 1.0);
+        // Doors, tyres and windows: kept as last read between reads.
+        let prev = prev.unwrap_or_default();
+        let (mut doors, mut tyres, mut windows) = (prev.doors, prev.tyres, prev.windows);
+        if self.parts.cars {
+            if turns == 0 || slow {
+                doors = world::open_doors(m, g) & 0x3f;
+            }
+            match turns % 4 {
+                1 => tyres = self.tyres_of(m, g).unwrap_or(tyres),
+                3 => windows = self.windows_of(m, g).unwrap_or(windows),
+                _ => {}
+            }
+        } else {
+            (doors, tyres, windows) = (0, 0, 0);
+        }
         Detail {
             health: (body * 1000.0).round() as i32,
             flags,
             driven: world::ped_in_seat(m, g, -1).is_some(),
+            doors,
+            tyres,
+            windows,
             ..Detail::default()
         }
+    }
+
+    /// The burst tyres of `vehicle` (the guessed `IS_VEHICLE_TYRE_BURST`, 4
+    /// calls); `None` when an answer made no sense (the last read is kept),
+    /// none once it is switched off.
+    fn tyres_of(&mut self, m: &Mod, vehicle: Guid) -> Option<u8> {
+        let tr = &mut self.trials.tyre;
+        if tr.off {
+            return Some(0);
+        }
+        let mut reads = Vec::with_capacity(acts::WHEELS.len());
+        for w in acts::WHEELS {
+            let args = Args::new().guid(vehicle).int(w.into()).bool(false);
+            reads.push((w, acts::ask(m, tr, acts::IS_VEHICLE_TYRE_BURST, &args, true)?));
+        }
+        Some(acts::bits(reads))
+    }
+
+    /// The smashed windows of `vehicle` (`IS_VEHICLE_WINDOW_INTACT`, 6 calls).
+    fn windows_of(&mut self, m: &Mod, vehicle: Guid) -> Option<u8> {
+        let tr = &mut self.trials.window;
+        if tr.off {
+            return Some(0);
+        }
+        let mut reads = Vec::with_capacity(acts::WINDOWS.len());
+        for w in acts::WINDOWS {
+            let args = Args::new().guid(vehicle).int(w.into());
+            let intact = acts::ask(m, tr, n::IS_VEHICLE_WINDOW_INTACT, &args, false)?;
+            reads.push((w, !intact));
+        }
+        Some(acts::bits(reads))
     }
 
     /// The guest hurt the copy of `id`: the real one takes it.
@@ -601,21 +803,42 @@ mod tests {
     }
 
     #[test]
-    fn ids_wrap_past_zero_and_skip_the_used() {
+    fn ids_wrap_before_the_players_numbers_and_skip_the_used() {
         let mut b = IdBook {
-            last: u16::MAX - 1,
+            last: ent::MAX_ID - 1,
             used: HashSet::new(),
         };
-        assert_eq!(b.take(), Some(u16::MAX));
+        assert_eq!(b.take(), Some(ent::MAX_ID));
         b.used.insert(1);
-        assert_eq!(b.take(), Some(2), "0 is never given, 1 is in use");
+        assert_eq!(b.take(), Some(2), "65534, 65535 and 0 are never given, 1 is in use");
+        // A book left past the top (never, but) still comes back in range.
+        let mut b = IdBook {
+            last: u16::MAX,
+            used: HashSet::new(),
+        };
+        assert_eq!(b.take(), Some(1));
+    }
+
+    #[test]
+    fn ids_never_reach_the_players_numbers() {
+        let mut b = IdBook::default();
+        let mut seen = HashSet::new();
+        for _ in 0..u32::from(ent::MAX_ID) + 10 {
+            let id = b.take().unwrap();
+            assert!((1..=ent::MAX_ID).contains(&id), "{id}");
+            assert_ne!(id, ent::TARGET_GUEST);
+            assert_ne!(id, ent::TARGET_HOST);
+            seen.insert(id);
+            b.release(id);
+        }
+        assert_eq!(seen.len(), usize::from(ent::MAX_ID), "every number in turn");
     }
 
     #[test]
     fn a_full_book_gives_none() {
         let mut b = IdBook {
             last: 0,
-            used: (1..=u16::MAX).collect(),
+            used: (1..=ent::MAX_ID).collect(),
         };
         assert_eq!(b.take(), None);
     }

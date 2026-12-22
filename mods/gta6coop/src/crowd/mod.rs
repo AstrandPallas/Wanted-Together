@@ -101,6 +101,34 @@ const NATIVES: &[(&str, u64)] = &[
         "SET_ENTITY_AS_MISSION_ENTITY",
         n::SET_ENTITY_AS_MISSION_ENTITY,
     ),
+    // What the people do (see `acts.rs`): named in this build, not yet
+    // confirmed live.
+    ("GET_CURRENT_TARGET_FOR_PED", n::GET_CURRENT_TARGET_FOR_PED),
+    ("IS_PED_SHOOTING", n::IS_PED_SHOOTING),
+    ("IS_PED_FLEEING", n::IS_PED_FLEEING),
+    ("_IS_PED_COWERING", n::_IS_PED_COWERING),
+    ("IS_PED_GOING_INTO_COVER", n::IS_PED_GOING_INTO_COVER),
+    ("IS_PED_RUNNING_MOBILE_PHONE_TASK", n::IS_PED_RUNNING_MOBILE_PHONE_TASK),
+    ("IS_PED_USING_ANY_SCENARIO", n::IS_PED_USING_ANY_SCENARIO),
+    ("TASK_COWER", n::TASK_COWER),
+    ("TASK_HANDS_UP", n::TASK_HANDS_UP),
+    ("TASK_DUCK", n::TASK_DUCK),
+    ("TASK_USE_NEAREST_SCENARIO_TO_COORD_WARP", n::TASK_USE_NEAREST_SCENARIO_TO_COORD_WARP),
+    ("CLEAR_PED_TASKS_IMMEDIATELY", n::CLEAR_PED_TASKS_IMMEDIATELY),
+    ("SET_ENTITY_HEADING", n::SET_ENTITY_HEADING),
+    ("SHOOT_SINGLE_BULLET_BETWEEN_COORDS", n::SHOOT_SINGLE_BULLET_BETWEEN_COORDS),
+    // A car's detail.
+    ("_GET_VEHICLE_DOOR_ANGLE_RATIO", n::_GET_VEHICLE_DOOR_ANGLE_RATIO),
+    ("SET_VEHICLE_DOOR_OPEN", n::SET_VEHICLE_DOOR_OPEN),
+    ("SET_VEHICLE_DOOR_SHUT", n::SET_VEHICLE_DOOR_SHUT),
+    ("IS_VEHICLE_WINDOW_INTACT", n::IS_VEHICLE_WINDOW_INTACT),
+    ("REMOVE_VEHICLE_WINDOW", n::REMOVE_VEHICLE_WINDOW),
+    ("SET_VEHICLE_LIGHTS", n::SET_VEHICLE_LIGHTS),
+    // Unnamed here, guessed (see `acts.rs`).
+    ("IS_VEHICLE_TYRE_BURST (guessed 0522993d57192214)", acts::IS_VEHICLE_TYRE_BURST),
+    ("SET_VEHICLE_TYRE_BURST (guessed 7ebef0d1e7e88c8d)", acts::SET_VEHICLE_TYRE_BURST),
+    ("SET_VEHICLE_FULLBEAM (guessed 9408ec238c9c66b2)", acts::SET_VEHICLE_FULLBEAM),
+    ("SET_VEHICLE_INDICATOR_LIGHTS (guessed 1561a233a564614a)", acts::SET_VEHICLE_INDICATOR_LIGHTS),
 ];
 
 /// The natives not yet confirmed in this build, by their bit in
@@ -114,7 +142,20 @@ const LOCK_STATUS: u32 = 5;
 const RANDOM_COPS: u32 = 7;
 const THIS_FRAME: u32 = 9;
 const NEARBY_PEDS: u32 = 8;
+/// The setters of `acts.rs`, logged the first time each is used.
+const SET_DOOR: u32 = 10;
+const SET_TYRE: u32 = 11;
+const SET_WINDOW: u32 = 12;
+const SET_LIGHTS: u32 = 13;
+const SET_FULLBEAM: u32 = 14;
+const SET_INDICATORS: u32 = 15;
+const HORN_SEEN: u32 = 16;
+const TASK_GIVEN: u32 = 17;
+const SHOT_DRAWN: u32 = 18;
+const SHOT_HURTS: u32 = 19;
+const BARE_COPIES: u32 = 20;
 
+mod acts;
 mod bubble;
 mod guest;
 mod host;
@@ -444,6 +485,92 @@ impl Firsts {
     }
 }
 
+/// The crowd's parts that rest on natives not yet confirmed here, each to
+/// be switched off on its own (`mod coop crowd <part> on|off`, kept between
+/// games). Both sides use them: the host to read, the guest to show.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Parts {
+    /// Whom the host's people aim at; the copies face it (gap 2).
+    aim: bool,
+    /// The copies' shots drawn toward it.
+    shots: bool,
+    /// Those aimed at this player (the guest) hurt them here.
+    hurt: bool,
+    /// A gun in a copy's hand. Off: in this build a gun in the hand of a
+    /// ped without an inventory (a spawnPed or CREATE_PED ped, so every
+    /// copy) crashes the game (larp-image+0x558f29b, game-map-notes.md).
+    arm: bool,
+    /// A car's doors, tyres, windows and lights (gap 3).
+    cars: bool,
+    /// What the people are busy with (gap 7).
+    tasks: bool,
+}
+
+impl Default for Parts {
+    fn default() -> Self {
+        Parts {
+            aim: true,
+            shots: true,
+            hurt: true,
+            arm: false,
+            cars: true,
+            tasks: true,
+        }
+    }
+}
+
+/// The parts by their command word and kept key.
+const PARTS: [(&str, &str, &str); 6] = [
+    ("aim", "crowd_aim", "the copies face whom the host's people aim at"),
+    ("shots", "crowd_shots", "the copies' shots are drawn"),
+    ("hurt", "crowd_hurt", "shots aimed at the guest hurt the guest (in the guest's game only)"),
+    ("arm", "crowd_arm", "copies hold their guns (crashes this build: a ped without an inventory)"),
+    ("cars", "crowd_cars", "cars' doors, tyres, windows and lights"),
+    ("tasks", "crowd_tasks", "people's tasks (cowering, cover, scenarios, hands up)"),
+];
+
+impl Parts {
+    fn get(&mut self, word: &str) -> Option<&mut bool> {
+        Some(match word {
+            "aim" => &mut self.aim,
+            "shots" => &mut self.shots,
+            "hurt" => &mut self.hurt,
+            "arm" => &mut self.arm,
+            "cars" => &mut self.cars,
+            "tasks" => &mut self.tasks,
+            _ => return None,
+        })
+    }
+}
+
+/// The reads of natives not confirmed in this build (see [`acts::Trial`]).
+struct Trials {
+    target: acts::Trial,
+    flee: acts::Trial,
+    cower: acts::Trial,
+    cover: acts::Trial,
+    phone: acts::Trial,
+    scenario: acts::Trial,
+    window: acts::Trial,
+    tyre: acts::Trial,
+}
+
+impl Default for Trials {
+    fn default() -> Self {
+        use acts::Trial;
+        Trials {
+            target: Trial::new("GET_CURRENT_TARGET_FOR_PED"),
+            flee: Trial::new("IS_PED_FLEEING"),
+            cower: Trial::new("_IS_PED_COWERING"),
+            cover: Trial::new("IS_PED_GOING_INTO_COVER"),
+            phone: Trial::new("IS_PED_RUNNING_MOBILE_PHONE_TASK"),
+            scenario: Trial::new("IS_PED_USING_ANY_SCENARIO"),
+            window: Trial::new("IS_VEHICLE_WINDOW_INTACT"),
+            tyre: Trial::new("IS_VEHICLE_TYRE_BURST (guessed)"),
+        }
+    }
+}
+
 /// What the crowd has done, for the dump.
 #[derive(Default)]
 struct Counts {
@@ -466,6 +593,18 @@ struct Counts {
     waited_in_sight: u64,
     bubble_in: u64,
     bubble_out: u64,
+    /// Host: targets read and mapped; peds sent with a task; vehicles sent
+    /// with a door open, a tyre burst or a window smashed.
+    targets: u64,
+    tasks_sent: u64,
+    cars_marked: u64,
+    /// Guest: copies turned to their target, shots drawn (and of them, at
+    /// this player with damage), tasks given, car changes made.
+    faced: u64,
+    shots: u64,
+    shots_hurting: u64,
+    tasks_given: u64,
+    car_changes: u64,
 }
 
 pub struct Crowd {
@@ -513,6 +652,8 @@ pub struct Crowd {
     warm: u8,
     /// Whether holding protagonist copies back is logged.
     protagonists_capped: bool,
+    parts: Parts,
+    trials: Trials,
 }
 
 impl Default for Crowd {
@@ -550,6 +691,8 @@ impl Default for Crowd {
             area_cleared_at: None,
             warm: 0,
             protagonists_capped: false,
+            parts: Parts::default(),
+            trials: Trials::default(),
         }
     }
 }
@@ -578,6 +721,15 @@ impl Crowd {
                 .filter_map(|(id, c)| c.have().map(|g| (*id, g)))
                 .collect()
         }
+    }
+
+    fn parts_text(&self) -> String {
+        let mut p = self.parts;
+        PARTS
+            .iter()
+            .map(|(w, _, _)| format!("{w} {}", if p.get(w).is_some_and(|v| *v) { "on" } else { "off" }))
+            .collect::<Vec<_>>()
+            .join(", ")
     }
 
     /// The guard without a frame: this player and their vehicle, and the
@@ -649,6 +801,13 @@ impl Feature for Crowd {
                 if self.on { "on" } else { "off" }
             );
         }
+        for (word, _, what) in PARTS {
+            if let Some(v) = self.parts.get(word)
+                && ui.toggle(&format!("  Street: {what}"), v)
+            {
+                dlog!(Info, "crowd", "street part {word} switched {} from the menu", if *v { "on" } else { "off" });
+            }
+        }
     }
 
     fn command(&mut self, words: &[&str]) -> Option<Result<String, String>> {
@@ -669,7 +828,20 @@ impl Feature for Crowd {
                 self.on = false;
                 Ok("street sharing off: each game keeps its own street".into())
             }
-            _ => Err("use: crowd on | off | status".into()),
+            (Some(part), 2) if self.parts.get(part).is_some() => {
+                let on = match rest[1].to_ascii_lowercase().as_str() {
+                    "on" => true,
+                    "off" => false,
+                    _ => return Some(Err(format!("use: crowd {part} on | off"))),
+                };
+                if let Some(v) = self.parts.get(part) {
+                    *v = on;
+                }
+                let what = PARTS.iter().find(|p| p.0 == part).map_or("", |p| p.2);
+                dlog!(Info, "crowd", "street part {part} switched {} by command", if on { "on" } else { "off" });
+                Ok(format!("street part {part} {}: {what}", if on { "on" } else { "off" }))
+            }
+            _ => Err("use: crowd on | off | status | <aim|shots|hurt|arm|cars|tasks> on|off".into()),
         })
     }
 
@@ -692,12 +864,24 @@ impl Feature for Crowd {
     }
 
     fn kept(&self) -> Vec<(&'static str, String)> {
-        vec![("crowd", self.on.to_string())]
+        let mut parts = self.parts;
+        let mut out = vec![("crowd", self.on.to_string())];
+        for (word, key, _) in PARTS {
+            if let Some(v) = parts.get(word) {
+                out.push((key, v.to_string()));
+            }
+        }
+        out
     }
 
     fn restore(&mut self, key: &str, value: &str) {
         if key == "crowd" {
             self.on = value == "true";
+        }
+        if let Some((word, _, _)) = PARTS.iter().find(|p| p.1 == key)
+            && let Some(v) = self.parts.get(word)
+        {
+            *v = value == "true";
         }
     }
 
@@ -714,7 +898,7 @@ impl Feature for Crowd {
             .filter(|c| c.vehicle() && c.have().is_some())
             .count();
         format!(
-            "sharing {}; host: {} sent in {} rounds (last {}, {} followed), hits taken {}; guest: copies {peds} peds {cars} vehicles of {} heard, made {}, failed {}, removed {}, remodelled {}, remade {}, lost {}, killed {}, snaps {}, hits sent {}, own street hidden {} ({} found round peds further out, {} waits while in sight), street entered {} left {}{}",
+            "sharing {}; host: {} sent in {} rounds (last {}, {} followed), hits taken {}; guest: copies {peds} peds {cars} vehicles of {} heard, made {}, failed {}, removed {}, remodelled {}, remade {}, lost {}, killed {}, snaps {}, hits sent {}, own street hidden {} ({} found round peds further out, {} waits while in sight), street entered {} left {}; aims: {} targets sent, {} faced, {} shots drawn ({} at this player, hurting), tasks {} sent {} given, cars {} marked {} changed; parts {}{}",
             if self.on { "on" } else { "off" },
             c.sent,
             c.rounds,
@@ -736,6 +920,15 @@ impl Feature for Crowd {
             c.waited_in_sight,
             c.bubble_in,
             c.bubble_out,
+            c.targets,
+            c.faced,
+            c.shots,
+            c.shots_hurting,
+            c.tasks_sent,
+            c.tasks_given,
+            c.cars_marked,
+            c.car_changes,
+            self.parts_text(),
             if self.thinned {
                 "; this game's street is off"
             } else {
@@ -850,7 +1043,9 @@ mod tests {
     fn commands() {
         let mut c = Crowd::default();
         assert!(!c.sharing(), "off by default");
-        assert_eq!(c.kept(), vec![("crowd", "false".to_owned())]);
+        assert_eq!(c.kept()[0], ("crowd", "false".to_owned()));
+        assert!(c.kept().contains(&("crowd_arm", "false".to_owned())), "guns in copies' hands start off");
+        assert!(c.kept().contains(&("crowd_hurt", "true".to_owned())));
         c.restore("crowd", "true");
         assert!(c.sharing(), "a kept switch is read back");
         assert!(c.command(&["switch"]).is_none());
@@ -866,5 +1061,14 @@ mod tests {
         );
         assert!(c.command(&["crowd", "status"]).unwrap().is_ok());
         assert!(c.command(&["crowd", "maybe"]).unwrap().is_err());
+        // The parts, each on its own, kept and read back.
+        assert!(c.command(&["crowd", "shots", "off"]).unwrap().is_ok());
+        assert!(!c.parts.shots && c.parts.aim);
+        assert!(c.command(&["crowd", "shots", "maybe"]).unwrap().is_err());
+        assert!(c.kept().contains(&("crowd_shots", "false".to_owned())));
+        let mut d = Crowd::default();
+        d.restore("crowd_shots", "false");
+        d.restore("crowd_arm", "true");
+        assert_eq!(d.parts, Parts { shots: false, arm: true, ..Parts::default() });
     }
 }
