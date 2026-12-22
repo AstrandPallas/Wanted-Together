@@ -48,6 +48,9 @@ const AFTER_LAST: Duration = Duration::from_secs(3);
 const PRESS_EVERY: Duration = Duration::from_millis(1500);
 /// The tour's last step, as the bot names it.
 const LAST_STEP: &str = "done";
+/// An explosion or fire the bot asks for nearer this player than this is
+/// a warning: the host makes it for real, and it could hurt this player.
+const ASK_NEAR: f32 = 5.0;
 
 /// What `autotest.txt` asks for.
 #[derive(Clone, Debug, PartialEq)]
@@ -141,6 +144,19 @@ pub struct Tally {
     pub signals: u32,
     pub gifts: u32,
     pub asks: u32,
+    /// The guest's explosion asks (`Event::BoomAsked`) and fire asks
+    /// (`Event::HazardAsked`) that reached the features this step.
+    pub boom_asks: u32,
+    pub fire_asks: u32,
+    /// The nearest of those to this player, metres on the ground.
+    pub ask_near: Option<f32>,
+    /// What the game made of them, once a feature counts it: explosions and
+    /// fires made for the guest this step. `None` while no feature reports
+    /// one (judged on arrival only). To tighten the check, fill these in
+    /// [`Tally::sample`] from a counter in [`Counts`] (as a delta from the
+    /// step's start, like `shots`).
+    pub booms_made: Option<u64>,
+    pub fires_made: Option<u64>,
     pub counts_start: Counts,
     pub counts_end: Counts,
     pub ped_start: Option<Guid>,
@@ -184,6 +200,14 @@ impl Tally {
             (None, Some(p), _) => self.dist.push(flat(p)),
             (Some(_), _, Some(c)) => self.car_dist.push(flat(c)),
             _ => {}
+        }
+    }
+
+    /// An ask at `pos`: how near this player it is.
+    fn ask_from(&mut self, me: Option<&PlayerState>, pos: [f32; 3]) {
+        if let Some(me) = me {
+            let d = (pos[0] - me.pos[0]).hypot(pos[1] - me.pos[1]);
+            self.ask_near = Some(self.ask_near.map_or(d, |n| n.min(d)));
         }
     }
 
@@ -242,8 +266,25 @@ fn ratio(n: u32, of: u32) -> f32 {
 /// The steps a tour must have run (the bot's `TOUR` when it joins).
 pub const EXPECTED: &[&str] = &[
     "walking", "running", "jumping", "aiming", "shooting", "hurt", "wanted", "wanted gone", "waypoint", "down", "riding", "quick line", "ping", "gift", "bring", "fast car", "loading screen",
-    "swimming", "diving", "melee", "mission", "free roam", "done",
+    "swimming", "diving", "melee", "mission", "free roam", "boom ask", "fire ask", "done",
 ];
+
+/// `boom ask` / `fire ask`: the bot (the guest) sent exactly one ask in the
+/// step. PASS proves the guest's ask crossed the link, was taken once (three
+/// copies are sent) and was handed to the features; with `made` (once a
+/// feature counts what it makes) it also proves the game made it. It does
+/// not prove the game drew it or what it hurt.
+fn judge_ask(name: &str, what: &str, asked: u32, near: Option<f32>, made: Option<u64>) -> Check {
+    let at = near.map_or_else(String::new, |d| format!(", {d:.1} m from this player"));
+    match (asked, made) {
+        (0, _) => check(name, Verdict::Fail, format!("the guest's {what} ask never reached the features")),
+        (_, Some(0)) => check(name, Verdict::Fail, format!("the guest's {what} ask arrived{at}, but the game made none")),
+        (n, _) if n > 1 => check(name, Verdict::Warn, format!("the guest's one {what} ask arrived {n} times (taken more than once?){at}")),
+        _ if near.is_some_and(|d| d < ASK_NEAR) => check(name, Verdict::Warn, format!("the guest's {what} ask arrived{at}: too near this player")),
+        (_, Some(n)) => check(name, Verdict::Pass, format!("the guest's {what} ask arrived once{at}, and the game made {n}")),
+        (_, None) => check(name, Verdict::Pass, format!("the guest's {what} ask arrived once{at} (what the game made is not counted yet)")),
+    }
+}
 
 /// Every check, from the steps as they ran.
 pub fn judge(steps: &[Tally]) -> Vec<Check> {
@@ -344,6 +385,8 @@ pub fn judge(steps: &[Tally]) -> Vec<Check> {
             "melee" => pass_if(name, t.flags & flags::MELEE != 0, "their fighting came through", "their fighting never came through"),
             "mission" => pass_if(name, t.activities & (1 << activity::MISSION) != 0, "their mission came through", "their mission never came through"),
             "free roam" => pass_if(name, t.activities & (1 << activity::FREE) != 0, "their free roam came through", "their free roam never came through"),
+            "boom ask" => judge_ask(name, "explosion", t.boom_asks, t.ask_near, t.booms_made),
+            "fire ask" => judge_ask(name, "fire", t.fire_asks, t.ask_near, t.fires_made),
             _ => continue,
         };
         out.push(c);
@@ -472,6 +515,14 @@ impl AutoTest {
                         t.asks += 1;
                         want.push(Want::Command(vec!["accept".into()]));
                     }
+                    Event::BoomAsked(b) => {
+                        t.boom_asks += 1;
+                        t.ask_from(look.me, b.pos);
+                    }
+                    Event::HazardAsked(h) => {
+                        t.fire_asks += 1;
+                        t.ask_from(look.me, h.pos);
+                    }
                     _ => {}
                 }
             }
@@ -570,6 +621,14 @@ mod tests {
                     "melee" => t.flags = flags::MELEE,
                     "mission" => t.activities = 1 << activity::MISSION,
                     "free roam" => t.activities = 1 << activity::FREE,
+                    "boom ask" => {
+                        t.boom_asks = 1;
+                        t.ask_near = Some(15.0);
+                    }
+                    "fire ask" => {
+                        t.fire_asks = 1;
+                        t.ask_near = Some(11.0);
+                    }
                     _ => {}
                 }
                 t
@@ -662,6 +721,43 @@ mod tests {
         // The bot's tour lives in crates/coop-bot; this list must follow it
         // (coop-bot's own test checks the other side).
         assert_eq!(EXPECTED.last(), Some(&LAST_STEP));
-        assert_eq!(EXPECTED.len(), 23);
+        assert_eq!(EXPECTED.len(), 25);
+    }
+
+    #[test]
+    fn the_guests_asks_are_judged_on_arrival_and_later_on_what_was_made() {
+        let at = |name: &str, steps: &[Tally]| verdict_of(&judge(steps), name);
+        let mut steps = all_good();
+        assert_eq!(at("boom ask", &steps), Verdict::Pass);
+        let t = steps.iter_mut().find(|t| t.name == "boom ask").unwrap();
+        t.boom_asks = 0;
+        assert_eq!(at("boom ask", &steps), Verdict::Fail, "never arrived");
+        let mut steps = all_good();
+        steps.iter_mut().find(|t| t.name == "fire ask").unwrap().fire_asks = 3;
+        assert_eq!(at("fire ask", &steps), Verdict::Warn, "taken three times");
+        let mut steps = all_good();
+        steps.iter_mut().find(|t| t.name == "fire ask").unwrap().ask_near = Some(2.0);
+        assert_eq!(at("fire ask", &steps), Verdict::Warn, "too near this player");
+        // Once a feature counts what it made, nothing made fails.
+        let mut steps = all_good();
+        steps.iter_mut().find(|t| t.name == "boom ask").unwrap().booms_made = Some(0);
+        assert_eq!(at("boom ask", &steps), Verdict::Fail);
+        steps.iter_mut().find(|t| t.name == "boom ask").unwrap().booms_made = Some(1);
+        assert_eq!(at("boom ask", &steps), Verdict::Pass);
+        // An ask in another step is not this step's.
+        let mut steps = all_good();
+        steps.iter_mut().find(|t| t.name == "fire ask").unwrap().fire_asks = 0;
+        steps.iter_mut().find(|t| t.name == "boom ask").unwrap().fire_asks = 1;
+        assert_eq!(at("fire ask", &steps), Verdict::Fail);
+    }
+
+    #[test]
+    fn an_ask_is_measured_from_this_player() {
+        let mut t = tally("boom ask");
+        let me = PlayerState { pos: [0.0, 0.0, 0.0], ..PlayerState::default() };
+        t.ask_from(Some(&me), [3.0, 4.0, 9.0]);
+        t.ask_from(Some(&me), [30.0, 40.0, 0.0]);
+        t.ask_from(None, [0.0, 0.0, 0.0]);
+        assert_eq!(t.ask_near, Some(5.0));
     }
 }

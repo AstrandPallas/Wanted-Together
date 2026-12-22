@@ -12,7 +12,7 @@
 use std::collections::HashMap;
 use std::time::Duration;
 
-use coop_net::{Boom, Ent, Prop, ent, prop};
+use coop_net::{Boom, Door, Ent, Hazard, Prop, door, ent, hazard, prop};
 
 /// How often a round goes out, as the mod's host samples its street.
 pub const ROUND_EVERY: Duration = Duration::from_millis(100);
@@ -33,6 +33,13 @@ pub const PED_HEALTH: i32 = 200;
 pub const CAR_BODY: i32 = 1000;
 const FIRST_CAR: u16 = 100;
 const FIRST_WALKER: u16 = 200;
+/// The weapon `crowd shoot` gives its shooter: a pistol.
+pub const SHOOTER_WEAPON: u32 = 0x362c_337e;
+/// `crowd lights`: the car's open doors (front left and boot), its burst
+/// tyre and smashed window (the first of each).
+pub const DETAIL_DOORS: u8 = 0b10_0001;
+pub const DETAIL_TYRES: u8 = 0b1;
+pub const DETAIL_WINDOWS: u8 = 0b1;
 
 /// What one crowd member is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -109,6 +116,15 @@ pub struct Crowd {
     pub hurt: HashMap<u16, i32>,
     /// Ids sent as mission entities (`mission`).
     pub mission: Vec<u16>,
+    /// Where the guest's player is, for `crowd shoot` to aim at.
+    pub player: Option<[f32; 3]>,
+    /// `crowd shoot`: the last walker shoots at the guest's player.
+    pub shooting: bool,
+    /// `crowd lights`: the last car has its lights, indicator and horn on,
+    /// two doors open, a burst tyre and a smashed window.
+    pub detail: bool,
+    /// `crowd phone`: the walker before the last is on its phone.
+    pub phoning: bool,
     /// Totals, for the status line.
     pub sent: u64,
     pub packets: u64,
@@ -116,7 +132,25 @@ pub struct Crowd {
 
 impl Default for Crowd {
     fn default() -> Self {
-        Crowd { on: false, n: DEFAULT, car_model: None, ped_model: None, centre: None, t: 0.0, round: 0, dead: HashMap::new(), cops: Vec::new(), hurt: HashMap::new(), mission: Vec::new(), sent: 0, packets: 0 }
+        Crowd {
+            on: false,
+            n: DEFAULT,
+            car_model: None,
+            ped_model: None,
+            centre: None,
+            t: 0.0,
+            round: 0,
+            dead: HashMap::new(),
+            cops: Vec::new(),
+            hurt: HashMap::new(),
+            mission: Vec::new(),
+            player: None,
+            shooting: false,
+            detail: false,
+            phoning: false,
+            sent: 0,
+            packets: 0,
+        }
     }
 }
 
@@ -135,6 +169,25 @@ impl Crowd {
         self.cops.clear();
         self.hurt.clear();
         self.mission.clear();
+        self.shooting = false;
+        self.detail = false;
+        self.phoning = false;
+    }
+
+    /// `crowd shoot`'s walker: the last one.
+    pub fn shooter(&self) -> usize {
+        split(self.n).1 - 1
+    }
+
+    /// `crowd phone`'s walker: the one before the last (the only one, alone).
+    pub fn phoner(&self) -> usize {
+        split(self.n).1.saturating_sub(2)
+    }
+
+    /// `crowd lights`'s car: the last (the first ones are the police and
+    /// mission cars), or `None` with no cars.
+    pub fn detailed_car(&self) -> Option<usize> {
+        split(self.n).0.checked_sub(1)
     }
 
     /// Makes the first car, its driver and the first two walkers mission
@@ -187,7 +240,18 @@ impl Crowd {
                 if cop {
                     flags |= ent::SIREN | ent::POLICE;
                 }
-                out.push(Ent { id, kind: ent::VEHICLE, model: car_model, pos, rot, vel: [vx, vy, 0.0], health: self.hurt.get(&id).copied().unwrap_or(CAR_BODY), flags, ..Ent::default() });
+                let mut car = Ent { id, kind: ent::VEHICLE, model: car_model, pos, rot, vel: [vx, vy, 0.0], health: self.hurt.get(&id).copied().unwrap_or(CAR_BODY), flags, ..Ent::default() };
+                if self.detail && self.detailed_car() == Some(i) {
+                    car.flags |= ent::LIGHTS | ent::HIGH_BEAMS | ent::INDICATOR_LEFT;
+                    // The horn one second in four.
+                    if (self.t as u32).is_multiple_of(4) {
+                        car.flags |= ent::HORN;
+                    }
+                    car.doors = DETAIL_DOORS;
+                    car.tyres = DETAIL_TYRES;
+                    car.windows = DETAIL_WINDOWS;
+                }
+                out.push(car);
                 let did = driver_id(i);
                 out.push(Ent {
                     id: did,
@@ -211,7 +275,17 @@ impl Crowd {
                 Some(&(pos, heading)) => out.push(ped(pos, heading, [0.0; 3], 0, ent::DEAD | self.mission_flag(id))),
                 None => {
                     let ([x, y], [vx, vy]) = orbit(j, walkers, WALK_SPEED, self.t, 0.4);
-                    out.push(ped([c[0] + x, c[1] + y, c[2]], heading_of(vx, vy), [vx, vy, 0.0], self.hurt.get(&id).copied().unwrap_or(PED_HEALTH), self.mission_flag(id)));
+                    let mut e = ped([c[0] + x, c[1] + y, c[2]], heading_of(vx, vy), [vx, vy, 0.0], self.hurt.get(&id).copied().unwrap_or(PED_HEALTH), self.mission_flag(id));
+                    if self.shooting && j == self.shooter() {
+                        e.flags |= ent::COMBAT | ent::SHOOTING;
+                        e.weapon = SHOOTER_WEAPON;
+                        e.target = ent::TARGET_GUEST;
+                        // At the player's chest, when their place is known.
+                        e.aim = self.player.map(|p| [p[0], p[1], p[2] + 0.5]);
+                    } else if self.phoning && j == self.phoner() {
+                        e.task = ent::task::PHONE;
+                    }
+                    out.push(e);
                 }
             }
         }
@@ -366,6 +440,94 @@ pub fn boom(at: [f32; 3], ahead: f32, kind: i32) -> Boom {
     Boom { pos: [at[0], at[1] + ahead, at[2]], kind, scale: 1.0 }
 }
 
+/// How often a round of hazards goes out, as the mod's host sends its own.
+pub const HAZARDS_EVERY: Duration = Duration::from_millis(300);
+/// How often a round of doors goes out (and at once on a change).
+pub const DOORS_EVERY: Duration = Duration::from_secs(1);
+/// `crowd fire`'s size: a small fire, as the game counts its spread.
+pub const FIRE_SCALE: f32 = 1.0;
+/// A model for `crowd door` without one: made up, as [`SOME_PICKUP`] (the
+/// guest finds no door of its own to match it; give a real hash to see one).
+pub const SOME_DOOR: u64 = 0x0000_0000_c0de_0003;
+
+/// The host's fires (`crowd fire`): rounds of [`Hazard`], and one empty
+/// round after the last goes out (the guest puts its copy out).
+#[derive(Clone, Debug, Default)]
+pub struct Hazards {
+    pub list: Vec<Hazard>,
+    pub round: u32,
+    next: u16,
+    pub sent_any: bool,
+}
+
+impl Hazards {
+    /// A small fire at `at`: its id (never 0), or `None` when there are
+    /// [`coop_net::MAX_HAZARDS`] already.
+    pub fn fire(&mut self, at: [f32; 3]) -> Option<u16> {
+        (self.list.len() < coop_net::MAX_HAZARDS).then(|| {
+            self.next = self.next.wrapping_add(1).max(1);
+            let id = self.next;
+            self.list.push(Hazard { id, kind: hazard::FIRE, pos: at, scale: FIRE_SCALE, ..Hazard::default() });
+            id
+        })
+    }
+
+    pub fn clear(&mut self) {
+        self.list.clear();
+    }
+
+    /// The next round, or `None` when there is nothing to say.
+    pub fn next_round(&mut self) -> Option<(u32, Vec<Hazard>)> {
+        if self.list.is_empty() && !self.sent_any {
+            return None;
+        }
+        self.sent_any = !self.list.is_empty();
+        self.round = self.round.wrapping_add(1);
+        Some((self.round, self.list.clone()))
+    }
+}
+
+/// The host's doors that are not as the map has them (`crowd door`):
+/// rounds of [`Door`], and one empty round after the last (every door near
+/// is as the map has it again).
+#[derive(Clone, Debug, Default)]
+pub struct Doors {
+    pub list: Vec<Door>,
+    pub round: u32,
+    pub sent_any: bool,
+    /// Changed since the last round: the next goes at once.
+    pub changed: bool,
+}
+
+impl Doors {
+    /// A door of `model` at `at`, wide open. False when there are
+    /// [`coop_net::MAX_DOORS`] already.
+    pub fn open(&mut self, model: u64, at: [f32; 3]) -> bool {
+        if self.list.len() >= coop_net::MAX_DOORS {
+            return false;
+        }
+        self.list.push(Door { model, pos: at, state: door::OPEN, open: 1.0 });
+        self.changed = true;
+        true
+    }
+
+    pub fn clear(&mut self) {
+        self.changed |= !self.list.is_empty();
+        self.list.clear();
+    }
+
+    /// The next round, or `None` when there is nothing to say.
+    pub fn next_round(&mut self) -> Option<(u32, Vec<Door>)> {
+        self.changed = false;
+        if self.list.is_empty() && !self.sent_any {
+            return None;
+        }
+        self.sent_any = !self.list.is_empty();
+        self.round = self.round.wrapping_add(1);
+        Some((self.round, self.list.clone()))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -421,8 +583,74 @@ mod tests {
         assert!(b.is_sane());
     }
 
+    #[test]
+    fn fires_go_out_then_one_empty_round() {
+        let mut h = Hazards::default();
+        assert_eq!(h.next_round(), None);
+        let id = h.fire([1.0, 2.0, 3.0]).unwrap();
+        assert_ne!(id, 0);
+        let (r1, round) = h.next_round().unwrap();
+        assert_eq!(round.len(), 1);
+        assert!(round[0].is_sane() && round[0].kind == hazard::FIRE && round[0].vel == [0.0; 3]);
+        h.clear();
+        let (r2, round) = h.next_round().unwrap();
+        assert!(r2 > r1 && round.is_empty(), "the fire goes out");
+        assert_eq!(h.next_round(), None);
+        for _ in 0..coop_net::MAX_HAZARDS {
+            assert!(h.fire([0.0; 3]).is_some());
+        }
+        assert_eq!(h.fire([0.0; 3]), None);
+    }
+
+    #[test]
+    fn a_door_opens_at_once_and_shuts_with_an_empty_round() {
+        let mut d = Doors::default();
+        assert_eq!(d.next_round(), None);
+        assert!(d.open(SOME_DOOR, [1.0, 2.0, 3.0]));
+        assert!(d.changed, "the next round goes at once");
+        let (_, round) = d.next_round().unwrap();
+        assert!(!d.changed);
+        assert_eq!(round, vec![Door { model: SOME_DOOR, pos: [1.0, 2.0, 3.0], state: door::OPEN, open: 1.0 }]);
+        assert!(round[0].is_sane());
+        d.clear();
+        assert!(d.changed);
+        assert_eq!(d.next_round().map(|(_, r)| r), Some(vec![]));
+        assert_eq!(d.next_round(), None);
+    }
+
     const PED: u64 = 0x1234;
     const CAR: u64 = 0xabcd;
+
+    #[test]
+    fn a_shooter_a_detailed_car_and_a_phoner() {
+        let mut c = crowd(12);
+        c.player = Some([110.0, 190.0, 10.0]);
+        let plain = c.ents(Some(CAR), PED);
+        assert!(plain.iter().all(|e| e.aim.is_none() && e.target == 0 && e.task == 0 && e.doors == 0));
+        c.shooting = true;
+        c.detail = true;
+        c.phoning = true;
+        let ents = c.ents(Some(CAR), PED);
+        assert!(ents.iter().all(Ent::is_sane), "{ents:?}");
+        let shooter = ents.iter().find(|e| e.id == walker_id(c.shooter())).unwrap();
+        assert!(shooter.has(ent::SHOOTING) && shooter.has(ent::COMBAT));
+        assert_eq!((shooter.target, shooter.weapon, shooter.aim), (ent::TARGET_GUEST, SHOOTER_WEAPON, Some([110.0, 190.0, 10.5])));
+        let phoner = ents.iter().find(|e| e.id == walker_id(c.phoner())).unwrap();
+        assert_eq!(phoner.task, ent::task::PHONE);
+        assert_ne!(c.phoner(), c.shooter());
+        let car = ents.iter().find(|e| e.id == car_id(c.detailed_car().unwrap())).unwrap();
+        assert!(car.has(ent::LIGHTS) && car.has(ent::HIGH_BEAMS) && car.has(ent::INDICATOR_LEFT) && car.has(ent::HORN), "{:#x}", car.flags);
+        assert_eq!((car.doors, car.tyres, car.windows), (DETAIL_DOORS, DETAIL_TYRES, DETAIL_WINDOWS));
+        assert_eq!(ents.iter().filter(|e| e.doors != 0 || e.task != 0 || e.target != 0).count(), 3, "only those three");
+        // The horn sounds one second in four.
+        c.t = 1.5;
+        assert!(!c.ents(Some(CAR), PED).iter().any(|e| e.has(ent::HORN)));
+        // A dead shooter shoots no more.
+        c.dead.insert(walker_id(c.shooter()), ([0.0; 3], 0.0));
+        assert!(!c.ents(Some(CAR), PED).iter().any(|e| e.has(ent::SHOOTING)));
+        c.stop();
+        assert!(!c.shooting && !c.detail && !c.phoning);
+    }
 
     fn crowd(n: usize) -> Crowd {
         let mut c = Crowd::default();

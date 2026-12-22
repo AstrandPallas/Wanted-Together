@@ -26,7 +26,7 @@ mod crowd;
 
 use crowd::{Crowd, Who};
 
-use coop_net::{Ask, DEFAULT_PORT, LOG_CHUNK, MAX_LOG, Drive, Event, Gift, LINES, Me, MissionBlip, Outcome, PROTOCOL, PlayerState, Role, Rules, Session, Signal, Status, Test, Timing, Vehicle, WorldState, activity, clean_code, clean_name, clean_note, flags, wall_ms};
+use coop_net::{Ask, Boom, DEFAULT_PORT, Hazard, LOG_CHUNK, MAX_LOG, Drive, Event, Gift, LINES, Me, MissionBlip, Outcome, PROTOCOL, PlayerState, Role, Rules, Session, Signal, Status, Test, Timing, Vehicle, WorldState, activity, clean_code, clean_name, clean_note, flags, wall_ms};
 
 /// Story protagonist model hashes, as the mod has them (`world.rs`).
 const JASON: u64 = 0xfbf1_dae4_1545_b75d;
@@ -73,6 +73,13 @@ const CROWD_LOG_EVERY: Duration = Duration::from_secs(1);
 const MISSION_BLIPS_EVERY: Duration = Duration::from_secs(1);
 /// The name `mission` gives a mission without one.
 const MISSION_NAME: &str = "The Bot Job";
+/// `cause boom` / `cause fire`: how far beyond the bot, away from the
+/// player, the bot's own explosion and fire are.
+const CAUSE_BOOM_AWAY: f32 = 12.0;
+const CAUSE_FIRE_AWAY: f32 = 8.0;
+/// `cause ...` goes this long after the command, so in the tour it lands
+/// after the step's mark (the game counts it in the right step).
+const CAUSE_AFTER: Duration = Duration::from_secs(1);
 
 /// One step of the `tour`: the commands it runs, how long it lasts, and
 /// what the player should see.
@@ -123,16 +130,28 @@ const CROWD_TOUR: &[Step] = &[
     Step { name: "mission failed", cmds: &["mission fail"], secs: 8, see: "a \"Mission failed\" notice, and the blips go" },
     Step { name: "explosion", cmds: &["crowd boom"], secs: 8, see: "an explosion 15 m north of you, seen and heard, hurting nobody (objects booms on)" },
     Step { name: "pickup", cmds: &["crowd pickup"], secs: 20, see: "with objects on (mod coop objects on): the game's log looks for its own pickup 3 m east of you; walk over it and the bot prints COLLECTED" },
-    Step { name: "crowd off", cmds: &["crowd off"], secs: 15, see: "the copies go and your own street comes back" },
+    Step { name: "crowd shooting", cmds: &["crowd 12", "crowd shoot"], secs: 10, see: "one walking person draws a pistol and shoots at you (aim and target sent: the copy's shots come your way)" },
+    Step { name: "car detail", cmds: &["crowd lights"], secs: 12, see: "one car drives with its lights on full beam and the left indicator blinking, the driver's door and boot open, a burst tyre and a smashed window; its horn sounds one second in four" },
+    Step { name: "phoning", cmds: &["crowd phone"], secs: 8, see: "one walking person is on their phone" },
+    Step { name: "fire", cmds: &["crowd fire"], secs: 12, see: "a small fire 10 m south of you, from the host's hazards (fires sync on)" },
+    Step { name: "door", cmds: &["crowd door"], secs: 10, see: "the game's log looks for its own door 4 m south-west of you and opens it (a made-up model: none is found unless you give crowd door HEX)" },
+    Step { name: "weather", cmds: &["rain 0.8", "wind 12 90"], secs: 15, see: "heavy rain and a 12 m/s wind blowing west, from the host's world" },
+    Step { name: "crowd off", cmds: &["crowd off", "rain 0", "wind 0"], secs: 15, see: "the copies go, the fire goes out, the door shuts, the rain stops, and your own street comes back" },
 ];
 
-/// The tour's steps: with the crowd ones when the bot hosts.
+/// The guest's own world changes, when the bot joins: the host's game makes
+/// them for real. Run before the tour's last step.
+const GUEST_TOUR: &[Step] = &[
+    Step { name: "boom ask", cmds: &["follow", "cause boom"], secs: 8, see: "the bot sets off an explosion 12 m beyond it, away from you; your game makes it for real (objects booms on)" },
+    Step { name: "fire ask", cmds: &["cause fire"], secs: 10, see: "the bot starts a small fire 8 m beyond it, away from you; your game starts it for real (fires sync on)" },
+];
+
+/// The tour's steps: with the crowd ones when the bot hosts, the guest's
+/// asks when it joins.
 fn tour_steps(hosting: bool) -> Vec<&'static Step> {
     let (last, rest) = TOUR.split_last().expect("the tour has steps");
     let mut steps: Vec<&Step> = rest.iter().collect();
-    if hosting {
-        steps.extend(CROWD_TOUR);
-    }
+    steps.extend(if hosting { CROWD_TOUR } else { GUEST_TOUR });
     steps.push(last);
     steps
 }
@@ -218,6 +237,15 @@ fn dist2(a: [f32; 3], b: [f32; 3]) -> f32 {
     (a[0] - b[0]).hypot(a[1] - b[1])
 }
 
+/// The spot `metres` beyond `bot`, on the side away from `player` (north of
+/// the bot when they stand on one spot), at the bot's height.
+fn away_from(bot: [f32; 3], player: [f32; 3], metres: f32) -> [f32; 3] {
+    let (dx, dy) = (bot[0] - player[0], bot[1] - player[1]);
+    let d = dx.hypot(dy);
+    let (ux, uy) = if d > 0.1 { (dx / d, dy / d) } else { (0.0, 1.0) };
+    [bot[0] + ux * metres, bot[1] + uy * metres, bot[2]]
+}
+
 // ---------------------------------------------------------------- commands
 
 #[derive(Clone, Debug, PartialEq)]
@@ -269,6 +297,12 @@ enum Cmd {
     Activity(u8),
     Armour(i32),
     Crowd(CrowdCmd),
+    /// When joining: the bot's own explosion or fire, for the host to make.
+    Cause(CauseCmd),
+    /// When hosting: the rain sent (0 to 1), or none.
+    Rain(Option<f32>),
+    /// When hosting: the wind sent (m/s, and where it blows to), or none.
+    Wind(Option<(f32, Option<f32>)>),
     /// When hosting: a mission starts (with a name) or ends.
     Mission(MissionCmd),
     /// In the water: 0 no, 1 swimming, 2 diving.
@@ -296,6 +330,61 @@ enum CrowdCmd {
     Prop(Option<u64>),
     /// An explosion 15 m north of the player (of this type).
     Boom(Option<i32>),
+    /// A walker shoots at the player (aim and target).
+    Shoot,
+    /// A car with lights, indicator, horn, open doors, a burst tyre and a
+    /// smashed window.
+    Lights,
+    /// A walker on its phone.
+    Phone,
+    /// A small fire 10 m south of the player (a [`Hazard`] round).
+    Fire,
+    /// A door 4 m south-west of the player, open (of this model).
+    Door(Option<u64>),
+}
+
+/// `cause ...`: what the bot's own game did, when it joins.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum CauseCmd {
+    /// An explosion (of this type) beyond the bot.
+    Boom(Option<i32>),
+    /// A small fire beyond the bot.
+    Fire,
+}
+
+fn parse_cause(arg: &str) -> Result<CauseCmd, String> {
+    let (what, rest) = arg.split_once(char::is_whitespace).map_or((arg, ""), |(w, r)| (w, r.trim()));
+    Ok(match what.to_ascii_lowercase().as_str() {
+        "boom" | "explosion" => CauseCmd::Boom(if rest.is_empty() { None } else { Some(rest.parse::<i32>().ok().filter(|k| (-1..=coop_net::MAX_BOOM_KIND).contains(k)).ok_or("cause boom TYPE: -1 to 255")?) }),
+        "fire" if rest.is_empty() => CauseCmd::Fire,
+        _ => return Err("cause boom [TYPE] or cause fire".into()),
+    })
+}
+
+/// `rain N` (0 to 1) or `rain off`.
+fn parse_rain(arg: &str) -> Result<Option<f32>, String> {
+    if arg.eq_ignore_ascii_case("off") {
+        return Ok(None);
+    }
+    arg.parse::<f32>().ok().filter(|r| (0.0..=1.0).contains(r)).map(Some).ok_or_else(|| "rain 0 to 1, or rain off".into())
+}
+
+/// `wind SPEED [DIR]` (m/s, degrees as headings) or `wind off`.
+fn parse_wind(arg: &str) -> Result<Option<(f32, Option<f32>)>, String> {
+    const HOW: &str = "wind SPEED [DIRECTION] (0 to 100 m/s, -360 to 360 degrees), or wind off";
+    if arg.eq_ignore_ascii_case("off") {
+        return Ok(None);
+    }
+    let mut it = arg.split_whitespace();
+    let speed = it.next().and_then(|w| w.parse::<f32>().ok()).filter(|w| (0.0..=100.0).contains(w)).ok_or(HOW)?;
+    let dir = match it.next() {
+        None => None,
+        Some(d) => Some(d.parse::<f32>().ok().filter(|d| (-360.0..=360.0).contains(d)).ok_or(HOW)?),
+    };
+    if it.next().is_some() {
+        return Err(HOW.into());
+    }
+    Ok(Some((speed, dir)))
 }
 
 /// `mission ...`: the host's mission, when the bot hosts.
@@ -331,7 +420,7 @@ fn joaat(text: &str) -> u32 {
 }
 
 fn parse_crowd(arg: &str) -> Result<CrowdCmd, String> {
-    const HOW: &str = "crowd [N], crowd off, crowd kill, crowd cops, crowd car HEX, crowd ped HEX, crowd pickup [HEX], crowd prop [HEX] or crowd boom [TYPE]";
+    const HOW: &str = "crowd [N], crowd off, crowd kill, crowd cops, crowd car HEX, crowd ped HEX, crowd pickup [HEX], crowd prop [HEX], crowd boom [TYPE], crowd shoot, crowd lights, crowd phone, crowd fire or crowd door [HEX]";
     let (what, rest) = arg.split_once(char::is_whitespace).map_or((arg, ""), |(w, r)| (w, r.trim()));
     let hex = || parse_hex(rest).filter(|h| *h != 0).ok_or_else(|| format!("crowd {what} needs a hex model hash"));
     Ok(match what.to_ascii_lowercase().as_str() {
@@ -343,6 +432,11 @@ fn parse_crowd(arg: &str) -> Result<CrowdCmd, String> {
         "ped" => CrowdCmd::Ped(hex()?),
         "pickup" => CrowdCmd::Pickup(if rest.is_empty() { None } else { Some(hex()?) }),
         "prop" | "object" => CrowdCmd::Prop(if rest.is_empty() { None } else { Some(hex()?) }),
+        "shoot" | "shooter" => CrowdCmd::Shoot,
+        "lights" | "detail" => CrowdCmd::Lights,
+        "phone" => CrowdCmd::Phone,
+        "fire" => CrowdCmd::Fire,
+        "door" | "gate" => CrowdCmd::Door(if rest.is_empty() { None } else { Some(hex()?) }),
         "boom" | "explosion" => CrowdCmd::Boom(if rest.is_empty() { None } else { Some(rest.parse::<i32>().ok().filter(|k| (-1..=coop_net::MAX_BOOM_KIND).contains(k)).ok_or("crowd boom TYPE: -1 to 255")?) }),
         n => match n.parse::<usize>() {
             Ok(0) => CrowdCmd::Off,
@@ -387,6 +481,10 @@ commands:
   mission pass|fail|end                      when hosting: the mission ends (passed, failed, or just ended)
   crowd pickup [HEX] / crowd prop [HEX]      when hosting: a pickup 3 m east of you / an object the host moved, 6 m west
   crowd boom [TYPE]                          when hosting: an explosion 15 m north of you (TYPE -1 unknown, the default)
+  crowd shoot / crowd lights / crowd phone   when hosting: a walker shoots at you / a car with lights, indicator, horn, open doors / a walker on its phone
+  crowd fire / crowd door [HEX]              when hosting: a small fire 10 m south of you / a door 4 m south-west of you, open
+  rain N|off / wind SPEED [DIR]|off          when hosting: the rain (0 to 1) and wind (m/s, heading it blows to) sent
+  cause boom [TYPE] / cause fire             when joining: the bot's own explosion / fire beyond it, away from you (your game makes it for real)
   swim on|off|dive / melee [on|off]          swim, dive, or fight hand to hand
   sendlog [PATH]                             send a file to the game (default: the bot's own log)
   tour [off]                                 every co-op feature in turn (about 3 minutes), marked in both logs
@@ -531,6 +629,9 @@ fn parse_cmd(line: &str) -> Result<Cmd, String> {
         "activity" => Cmd::Activity(parse_activity(arg).ok_or("activity free, mission, cutscene, paused or loading")?),
         "armour" | "armor" => Cmd::Armour(num("armour, 0 to 100")?.min(MAX_ARMOUR as u32) as i32),
         "crowd" | "street" => Cmd::Crowd(parse_crowd(arg)?),
+        "cause" => Cmd::Cause(parse_cause(arg)?),
+        "rain" => Cmd::Rain(parse_rain(arg)?),
+        "wind" => Cmd::Wind(parse_wind(arg)?),
         "mission" | "job" => Cmd::Mission(parse_mission(arg)),
         "swim" => Cmd::Swim(match arg {
             "" | "on" => 1,
@@ -763,6 +864,20 @@ struct Bot {
     /// when their last round went.
     props: crowd::Props,
     last_props: Instant,
+    /// The host's fires (`crowd fire`) and doors (`crowd door`), and when
+    /// their last rounds went.
+    hazards: crowd::Hazards,
+    last_hazards: Instant,
+    doors: crowd::Doors,
+    last_doors: Instant,
+    /// When hosting: the rain and wind sent with the world (`rain`, `wind`).
+    rain: Option<f32>,
+    wind: Option<f32>,
+    wind_dir: Option<f32>,
+    /// When joining: the bot's own explosions and fires to ask the host for,
+    /// and when (`cause`); the fire numbers it gives.
+    causes: Vec<(Instant, CauseCmd)>,
+    cause_id: u16,
     /// 0 on land, 1 swimming, 2 diving.
     swim: u8,
     melee: bool,
@@ -849,6 +964,15 @@ impl Bot {
             log_out: None,
             props: crowd::Props::default(),
             last_props: now,
+            hazards: crowd::Hazards::default(),
+            last_hazards: now,
+            doors: crowd::Doors::default(),
+            last_doors: now,
+            rain: None,
+            wind: None,
+            wind_dir: None,
+            causes: Vec::new(),
+            cause_id: 0,
             swim: 0,
             melee: false,
             auto: Auto::default(),
@@ -1036,6 +1160,61 @@ impl Bot {
     }
 
     /// The game sent its log: saved beside the bot's.
+    /// The next round of the host's fires, when due.
+    fn hazards_tick(&mut self, s: &Session, now: Instant, connected: bool) {
+        if !s.hosting() || !connected || now.duration_since(self.last_hazards) < crowd::HAZARDS_EVERY {
+            return;
+        }
+        self.last_hazards = now;
+        if let Some((round, list)) = self.hazards.next_round() {
+            let packets = s.send_hazards(round, &list);
+            if round % 10 == 1 {
+                self.log.debug("crowd", &format!("hazard round {round}: {} fire(s) in {packets} packet(s)", list.len()));
+            }
+        }
+    }
+
+    /// The next round of the host's doors: once a second, and at once on a change.
+    fn doors_tick(&mut self, s: &Session, now: Instant, connected: bool) {
+        if !s.hosting() || !connected || (!self.doors.changed && now.duration_since(self.last_doors) < crowd::DOORS_EVERY) {
+            return;
+        }
+        self.last_doors = now;
+        if let Some((round, list)) = self.doors.next_round() {
+            s.send_doors(round, &list);
+        }
+    }
+
+    /// When joining: the bot's own explosions and fires that are due, asked
+    /// of the host, beyond the bot and away from the player.
+    fn causes_tick(&mut self, s: &Session, now: Instant, connected: bool) {
+        if self.causes.is_empty() || !self.causes.iter().any(|(due, _)| *due <= now) {
+            return;
+        }
+        let (due, later): (Vec<_>, Vec<_>) = std::mem::take(&mut self.causes).into_iter().partition(|(due, _)| *due <= now);
+        self.causes = later;
+        let player = self.anchor.as_ref().map_or(self.pos, |a| a.pos);
+        for (_, c) in due {
+            let (what, at, sent) = match c {
+                CauseCmd::Boom(kind) => {
+                    let at = away_from(self.pos, player, CAUSE_BOOM_AWAY);
+                    let b = Boom { pos: at, kind: kind.unwrap_or(-1), scale: 1.0 };
+                    (format!("an explosion (type {})", b.kind), at, connected && s.send_boom_ask(&b))
+                }
+                CauseCmd::Fire => {
+                    self.cause_id = self.cause_id.wrapping_add(1).max(1);
+                    let at = away_from(self.pos, player, CAUSE_FIRE_AWAY);
+                    let h = Hazard { id: self.cause_id, kind: coop_net::hazard::FIRE, pos: at, scale: crowd::FIRE_SCALE, ..Hazard::default() };
+                    (format!("a small fire (#{})", h.id), at, connected && s.send_hazard_ask(&h))
+                }
+            };
+            self.log.say(
+                "world",
+                &format!("the bot's game made {what} at ({:.1}, {:.1}, {:.1}), {:.0} m from you{}", at[0], at[1], at[2], dist2(at, player), if sent { ": asked your game to make it for real" } else { " [not sent: not connected]" }),
+            );
+        }
+    }
+
     fn log_received(&mut self, name: &str, bytes: &[u8], missing: u16) {
         let who = self.session.as_ref().and_then(|s| s.view().partner).map_or_else(|| "the game".to_owned(), |p| p.name);
         // The link checked the name; checked again, as it names a file.
@@ -1091,6 +1270,8 @@ impl Bot {
                 let was = self.crowd.on;
                 self.crowd.stop();
                 self.props.clear();
+                self.hazards.clear();
+                self.doors.clear();
                 self.log.say("crowd", if was { "crowd off: the copies should go and your own street come back" } else { "the crowd is off" });
             }
             CrowdCmd::Kill => match self.crowd.on.then(|| self.crowd.kill(ped)).flatten() {
@@ -1125,6 +1306,42 @@ impl Bot {
                 match made {
                     Some(id) => self.log.say("crowd", &format!("#{id}: {what}{note}. Needs objects on in the game (mod coop objects on)")),
                     None => self.log.say("crowd", &format!("already {} objects out: crowd off clears them", crowd::MAX_PROPS)),
+                }
+            }
+            CrowdCmd::Shoot => {
+                self.crowd.shooting = true;
+                let id = crowd::walker_id(self.crowd.shooter());
+                self.log.say("crowd", &format!("crowd ped #{id} shoots at you: COMBAT and SHOOTING, a pistol, aim at your chest, target the guest{}", if self.crowd.on { "" } else { " (once the crowd is on)" }));
+            }
+            CrowdCmd::Lights => match self.crowd.detailed_car() {
+                Some(i) => {
+                    self.crowd.detail = true;
+                    self.log.say("crowd", &format!("crowd car #{} has its lights on full beam, the left indicator on, the horn one second in four, the driver's door and boot open, a burst tyre and a smashed window", crowd::car_id(i)));
+                }
+                None => self.log.say("crowd", "no car in the crowd to light up"),
+            },
+            CrowdCmd::Phone => {
+                self.crowd.phoning = true;
+                self.log.say("crowd", &format!("crowd ped #{} is on its phone (task PHONE)", crowd::walker_id(self.crowd.phoner())));
+            }
+            CrowdCmd::Fire | CrowdCmd::Door(_) => {
+                let Some(at) = self.anchor.as_ref().map(|a| a.pos) else {
+                    self.log.say("crowd", "no position from your game yet: join first");
+                    return;
+                };
+                if let CrowdCmd::Door(model) = c {
+                    let pos = [at[0] - 4.0, at[1] - 4.0, at[2]];
+                    let note = if model.is_none() { " (a made-up model: your game finds no door of its own; give a real hash to see one)" } else { "" };
+                    if self.doors.open(model.unwrap_or(crowd::SOME_DOOR), pos) {
+                        self.log.say("crowd", &format!("a door 4 m south-west of you is open now{note}"));
+                    } else {
+                        self.log.say("crowd", &format!("already {} doors open: crowd off shuts them", coop_net::MAX_DOORS));
+                    }
+                } else {
+                    match self.hazards.fire([at[0], at[1] - 10.0, at[2]]) {
+                        Some(id) => self.log.say("crowd", &format!("fire #{id}: a small fire 10 m south of you, sent in the host's hazard rounds")),
+                        None => self.log.say("crowd", &format!("already {} fires: crowd off puts them out", coop_net::MAX_HAZARDS)),
+                    }
                 }
             }
             CrowdCmd::Boom(kind) => {
@@ -1212,6 +1429,7 @@ impl Bot {
             }
             return;
         };
+        self.crowd.player = Some(at);
         let car = self.crowd_car();
         if car.is_none() && !self.told_crowd_no_car {
             self.told_crowd_no_car = true;
@@ -1587,6 +1805,28 @@ impl Bot {
                 self.log.say("bot", &format!("armour {n} of {MAX_ARMOUR}"));
             }
             Cmd::Crowd(c) => self.crowd_command(c),
+            Cmd::Cause(c) => {
+                if self.set.host_port.is_some() {
+                    self.log.say("world", "cause is the guest's: a host makes its own explosions and fires (it works only when the bot joins)");
+                } else {
+                    self.causes.push((now + CAUSE_AFTER, c));
+                }
+            }
+            Cmd::Rain(r) => {
+                self.rain = r;
+                let note = if self.set.host_port.is_some() { "" } else { " (sent only when hosting)" };
+                self.log.say("world", &format!("rain {}{note}", r.map_or("not sent".to_owned(), |r| format!("{r:.2}"))));
+            }
+            Cmd::Wind(w) => {
+                (self.wind, self.wind_dir) = w.map_or((None, None), |(speed, dir)| (Some(speed), dir));
+                let note = if self.set.host_port.is_some() { "" } else { " (sent only when hosting)" };
+                let what = match w {
+                    None => "not sent".to_owned(),
+                    Some((speed, Some(dir))) => format!("{speed:.1} m/s blowing to heading {dir:.0}"),
+                    Some((speed, None)) => format!("{speed:.1} m/s"),
+                };
+                self.log.say("world", &format!("wind {what}{note}"));
+            }
             Cmd::Mission(c) => self.mission_command(c),
             Cmd::Swim(how) => {
                 self.swim = how;
@@ -1763,6 +2003,9 @@ impl Bot {
                 weather: None,
                 rules: self.rules,
                 crowd: self.crowd.on,
+                rain: self.rain,
+                wind: self.wind,
+                wind_dir: self.wind_dir,
                 ..WorldState::default()
             });
         } else if !s.hosting()
@@ -1777,6 +2020,9 @@ impl Bot {
         self.crowd_tick(&s, now, connected);
         self.mission_tick(&s, now, connected);
         self.props_tick(&s, now, connected);
+        self.hazards_tick(&s, now, connected);
+        self.doors_tick(&s, now, connected);
+        self.causes_tick(&s, now, connected);
         self.send_log_tick(&s, now);
         s.end_quiet_log(LOG_QUIET);
 
@@ -2264,7 +2510,7 @@ mod tests {
 
     #[test]
     fn every_tour_step_is_a_command_the_bot_knows() {
-        for step in TOUR {
+        for step in TOUR.iter().chain(CROWD_TOUR).chain(GUEST_TOUR) {
             for line in step.cmds {
                 assert!(parse_cmd(line).is_ok(), "step {:?}: {line:?}", step.name);
             }
@@ -2282,7 +2528,7 @@ mod tests {
         bot.tour_tick(now);
         assert_eq!(bot.tour.map(|(i, _)| i), Some(1), "not due yet");
         let mut t = now;
-        for _ in 1..TOUR.len() {
+        for _ in 1..tour_steps(false).len() {
             t += Duration::from_secs(60);
             bot.tour_tick(t);
         }
@@ -2369,9 +2615,44 @@ mod tests {
             names,
             [
                 "walking", "running", "jumping", "aiming", "shooting", "hurt", "wanted", "wanted gone", "waypoint", "down", "riding", "quick line", "ping", "gift", "bring", "fast car",
-                "loading screen", "swimming", "diving", "melee", "mission", "free roam", "done",
+                "loading screen", "swimming", "diving", "melee", "mission", "free roam", "boom ask", "fire ask", "done",
             ]
         );
+    }
+
+    #[test]
+    fn world_commands_parse() {
+        assert_eq!(parse_cmd("cause boom"), Ok(Cmd::Cause(CauseCmd::Boom(None))));
+        assert_eq!(parse_cmd("cause boom 2"), Ok(Cmd::Cause(CauseCmd::Boom(Some(2)))));
+        assert!(parse_cmd("cause boom 300").is_err());
+        assert_eq!(parse_cmd("cause fire"), Ok(Cmd::Cause(CauseCmd::Fire)));
+        assert!(parse_cmd("cause flood").is_err());
+        assert!(parse_cmd("cause").is_err());
+        assert_eq!(parse_cmd("rain 0.8"), Ok(Cmd::Rain(Some(0.8))));
+        assert_eq!(parse_cmd("rain off"), Ok(Cmd::Rain(None)));
+        assert!(parse_cmd("rain 2").is_err());
+        assert_eq!(parse_cmd("wind 12 90"), Ok(Cmd::Wind(Some((12.0, Some(90.0))))));
+        assert_eq!(parse_cmd("wind 3"), Ok(Cmd::Wind(Some((3.0, None)))));
+        assert_eq!(parse_cmd("wind off"), Ok(Cmd::Wind(None)));
+        assert!(parse_cmd("wind 500").is_err());
+        assert!(parse_cmd("wind 5 north").is_err());
+        assert_eq!(parse_cmd("crowd shoot"), Ok(Cmd::Crowd(CrowdCmd::Shoot)));
+        assert_eq!(parse_cmd("crowd lights"), Ok(Cmd::Crowd(CrowdCmd::Lights)));
+        assert_eq!(parse_cmd("crowd phone"), Ok(Cmd::Crowd(CrowdCmd::Phone)));
+        assert_eq!(parse_cmd("crowd fire"), Ok(Cmd::Crowd(CrowdCmd::Fire)));
+        assert_eq!(parse_cmd("crowd door"), Ok(Cmd::Crowd(CrowdCmd::Door(None))));
+        assert_eq!(parse_cmd("crowd door 0xd00d"), Ok(Cmd::Crowd(CrowdCmd::Door(Some(0xd00d)))));
+        assert_eq!(parse_cmd("crowd car 0xabcd"), Ok(Cmd::Crowd(CrowdCmd::Car(0xabcd))), "crowd car still names the model");
+    }
+
+    #[test]
+    fn the_bots_own_world_changes_are_away_from_the_player() {
+        // Behind the player (south): the spot is farther south.
+        let at = away_from([0.0, -3.0, 5.0], [0.0, 0.0, 6.0], 12.0);
+        assert_eq!(at, [0.0, -15.0, 5.0]);
+        assert!((dist2(at, [0.0, 0.0, 6.0]) - 15.0).abs() < 1e-4);
+        // On the same spot: north of the bot.
+        assert_eq!(away_from([1.0, 1.0, 0.0], [1.0, 1.0, 0.0], 8.0), [1.0, 9.0, 0.0]);
     }
 
     #[test]
@@ -2654,7 +2935,9 @@ mod tests {
     fn the_hosting_tour_shows_the_crowd() {
         let join = tour_steps(false);
         let host = tour_steps(true);
-        assert_eq!(join.len(), TOUR.len());
+        assert_eq!(join.len(), TOUR.len() + GUEST_TOUR.len());
+        assert!(join.iter().any(|s| s.name == "boom ask") && join.iter().any(|s| s.name == "fire ask"));
+        assert!(!host.iter().any(|s| s.name == "boom ask"), "a host asks nobody");
         assert_eq!(host.len(), TOUR.len() + CROWD_TOUR.len());
         assert_eq!(host.last().map(|s| s.name), Some("done"));
         assert!(host.iter().any(|s| s.name == "crowd"));
@@ -2806,6 +3089,125 @@ mod tests {
         }
         let world = world.expect("the guest never got the clock");
         assert_eq!((world.hour, world.minute), (21, 30));
+        bot.command(Cmd::Quit, Instant::now());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A joining bot's own explosion and fire reach a real host session as
+    /// asks, once each, beyond the bot and away from the player.
+    #[test]
+    fn a_joining_bot_asks_the_host_for_its_explosion_and_fire() {
+        let host = Session::host_on(0, Me { name: "Jason".into(), role: Some(Role::Jason), code: String::new(), version: String::new() }, quick(), Drive::Thread).unwrap();
+        let mut set = settings("cause");
+        set.target = SocketAddr::from(([127, 0, 0, 1], host.port()));
+        let dir = set.log_dir.clone();
+        let mut bot = Bot::new(set);
+        let at = [100.0, 200.0, 10.0];
+        assert!(run(&mut bot, &host, at, |h, _| h.view().partner.is_some_and(|p| p.state.is_some())));
+        let asked = Instant::now();
+        bot.command(Cmd::Cause(CauseCmd::Boom(Some(2))), asked);
+        bot.command(Cmd::Cause(CauseCmd::Fire), asked);
+        let mut events = Vec::new();
+        assert!(run(&mut bot, &host, at, |_, ev| {
+            events = ev.clone();
+            ev.iter().any(|e| matches!(e, Event::BoomAsked(_))) && ev.iter().any(|e| matches!(e, Event::HazardAsked(_)))
+        }));
+        assert!(asked.elapsed() >= CAUSE_AFTER, "sent after the step's mark");
+        std::thread::sleep(Duration::from_millis(200));
+        events.extend(host.events());
+        let booms: Vec<&Boom> = events.iter().filter_map(|e| if let Event::BoomAsked(b) = e { Some(b) } else { None }).collect();
+        let fires: Vec<&Hazard> = events.iter().filter_map(|e| if let Event::HazardAsked(h) = e { Some(h) } else { None }).collect();
+        assert_eq!((booms.len(), fires.len()), (1, 1), "each once: {events:?}");
+        assert_eq!((booms[0].kind, fires[0].kind), (2, coop_net::hazard::FIRE));
+        // The bot follows 3 m behind (south of) the player, who faces north.
+        assert!((dist2(booms[0].pos, at) - (3.0 + CAUSE_BOOM_AWAY)).abs() < 1.0, "{:?}", booms[0].pos);
+        assert!((dist2(fires[0].pos, at) - (3.0 + CAUSE_FIRE_AWAY)).abs() < 1.0, "{:?}", fires[0].pos);
+        assert!(booms[0].pos[1] < at[1] && fires[0].pos[1] < at[1], "on the bot's side, away from the player");
+        bot.command(Cmd::Quit, Instant::now());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_hosting_bot_does_not_ask() {
+        let mut bot = Bot::new_offline(Settings { host_port: Some(0), ..settings("cause-host") });
+        bot.command(Cmd::Cause(CauseCmd::Fire), Instant::now());
+        assert!(bot.causes.is_empty());
+    }
+
+    /// A hosting bot fills the new entity fields, sends a fire, an open door,
+    /// rain and wind; a real guest session gets them all.
+    #[test]
+    fn a_hosting_bot_sends_shooters_car_detail_phones_fires_doors_and_weather() {
+        let mut set = settings("world8");
+        set.host_port = Some(0);
+        set.crowd = Some(12);
+        let dir = set.log_dir.clone();
+        let mut bot = Bot::new(set);
+        bot.command(Cmd::Crowd(CrowdCmd::Car(0xabcd)), Instant::now());
+        let port = bot.session.as_ref().unwrap().port();
+        let guest = Session::join_on(SocketAddr::from(([127, 0, 0, 1], port)), Me { name: "Jason".into(), role: Some(Role::Jason), code: String::new(), version: String::new() }, quick(), Drive::Thread).unwrap();
+        let me = [50.0, 60.0, 7.0];
+        let mut last = Instant::now();
+        let mut tick = |bot: &mut Bot| {
+            guest.send_state(&PlayerState { pos: me, model: JASON, ..Default::default() });
+            let now = Instant::now();
+            bot.tick(now, now.duration_since(last).as_secs_f32());
+            last = now;
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_secs(5) && bot.anchor.is_none() {
+            tick(&mut bot);
+        }
+        for line in ["crowd shoot", "crowd lights", "crowd phone", "crowd fire", "crowd door", "rain 0.8", "wind 12 90"] {
+            bot.command(parse_cmd(line).unwrap(), Instant::now());
+        }
+        let (mut ents, mut fires, mut doors, mut world) = (Vec::new(), None, None, None);
+        let mut ents_round = 0;
+        let start = Instant::now();
+        let done = |ents: &Vec<coop_net::Ent>, f: &Option<Vec<Hazard>>, d: &Option<Vec<coop_net::Door>>, w: &Option<WorldState>| {
+            ents.iter().any(|e| e.target == coop_net::ent::TARGET_GUEST && e.aim.is_some()) && f.as_ref().is_some_and(|f| !f.is_empty()) && d.as_ref().is_some_and(|d| !d.is_empty()) && w.is_some_and(|w| w.rain.is_some())
+        };
+        while start.elapsed() < Duration::from_secs(5) && !done(&ents, &fires, &doors, &world) {
+            tick(&mut bot);
+            // A round may come in several packets: keep the newest round whole.
+            for (r, batch) in guest.take_ents() {
+                if r != ents_round {
+                    ents_round = r;
+                    ents.clear();
+                }
+                ents.extend(batch);
+            }
+            if let Some((_, f)) = guest.take_hazards().pop() {
+                fires = Some(f);
+            }
+            if let Some((_, d)) = guest.take_doors().pop() {
+                doors = Some(d);
+            }
+            world = guest.view().partner.and_then(|p| p.world);
+        }
+        assert!(done(&ents, &fires, &doors, &world), "ents {ents:?}, fires {fires:?}, doors {doors:?}, world {world:?}");
+        let shooter = ents.iter().find(|e| e.target == coop_net::ent::TARGET_GUEST).unwrap();
+        assert!(shooter.has(coop_net::ent::SHOOTING) && shooter.weapon == crowd::SHOOTER_WEAPON);
+        assert_eq!(shooter.aim, Some([me[0], me[1], me[2] + 0.5]), "aimed at the player's chest");
+        assert!(ents.iter().any(|e| e.kind == coop_net::ent::VEHICLE && e.has(coop_net::ent::LIGHTS) && e.has(coop_net::ent::INDICATOR_LEFT) && e.doors == crowd::DETAIL_DOORS && e.tyres != 0 && e.windows != 0));
+        assert!(ents.iter().any(|e| e.task == coop_net::ent::task::PHONE));
+        let fires = fires.unwrap();
+        assert_eq!((fires.len(), fires[0].kind, fires[0].pos), (1, coop_net::hazard::FIRE, [50.0, 50.0, 7.0]));
+        assert_eq!(doors.unwrap(), vec![coop_net::Door { model: crowd::SOME_DOOR, pos: [46.0, 56.0, 7.0], state: coop_net::door::OPEN, open: 1.0 }]);
+        let w = world.unwrap();
+        assert_eq!((w.rain, w.wind, w.wind_dir), (Some(0.8), Some(12.0), Some(90.0)));
+
+        // Crowd off: the fire goes out and the door shuts (an empty round of each).
+        bot.command(Cmd::Crowd(CrowdCmd::Off), Instant::now());
+        let (mut out, mut shut) = (false, false);
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_secs(5) && !(out && shut) {
+            tick(&mut bot);
+            out |= guest.take_hazards().iter().any(|(_, f)| f.is_empty());
+            shut |= guest.take_doors().iter().any(|(_, d)| d.is_empty());
+        }
+        assert!(out && shut, "fire out {out}, door shut {shut}");
         bot.command(Cmd::Quit, Instant::now());
         let _ = std::fs::remove_dir_all(dir);
     }
