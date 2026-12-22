@@ -155,6 +155,104 @@ pub(super) fn ask(m: &Mod, trial: &mut Trial, hash: u64, args: &Args, unusual_wh
         .flatten()
 }
 
+/// A setter guessed in this build (see `NATIVES`): called until a call fails
+/// once, then left alone for the session, with a log line. A guessed hash
+/// that the loader refuses, or that errors, is not the native we took it
+/// for, and calling it again every change only fills the log (or worse).
+#[derive(Debug)]
+pub(super) struct Setter {
+    pub(super) name: &'static str,
+    pub(super) off: bool,
+}
+
+impl Setter {
+    pub(super) const fn new(name: &'static str) -> Self {
+        Setter { name, off: false }
+    }
+
+    /// Calls `call` unless switched off; a failure (`None`) switches it off.
+    /// Whether it ran.
+    pub(super) fn run<T>(&mut self, call: impl FnOnce() -> Option<T>) -> bool {
+        if self.off {
+            return false;
+        }
+        if call().is_some() {
+            return true;
+        }
+        self.off = true;
+        dlog!(Warn, "crowd", "{} failed: not called again this session", self.name);
+        false
+    }
+}
+
+/// The guessed setters of a car copy's look, each with its own switch.
+#[derive(Debug)]
+pub(super) struct Setters {
+    pub(super) tyre: Setter,
+    pub(super) fullbeam: Setter,
+    pub(super) indicators: Setter,
+}
+
+impl Default for Setters {
+    fn default() -> Self {
+        Setters {
+            tyre: Setter::new("SET_VEHICLE_TYRE_BURST (guessed)"),
+            fullbeam: Setter::new("SET_VEHICLE_FULLBEAM (guessed)"),
+            indicators: Setter::new("SET_VEHICLE_INDICATOR_LIGHTS (guessed)"),
+        }
+    }
+}
+
+/// Whether a door's angle ratio (`_GET_VEHICLE_DOOR_ANGLE_RATIO`) could be
+/// one: finite and about 0 (shut) to 1 (wide open), a little either way.
+pub(super) fn door_ratio_sane(ratio: f32) -> bool {
+    ratio.is_finite() && (-1.01..=1.01).contains(&ratio)
+}
+
+/// Whether a sane door ratio is an open door.
+pub(super) fn door_open(ratio: f32) -> bool {
+    ratio > 0.1
+}
+
+// ---- The host's budget of slower reads.
+
+/// What a vehicle's look turn `turn` reads, a few natives each: doors (6)
+/// on its first turn and while it is slow, but only `near` a player (40 m:
+/// further out nobody sees a door), tyres (4) on every fourth turn, windows
+/// (6) on another. One kind a turn, so a turn costs at most 6 natives.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum LookRead {
+    Nothing,
+    Doors,
+    Tyres,
+    Windows,
+}
+
+pub(super) fn look_read(turn: u32, near: bool, slow: bool) -> LookRead {
+    match turn % 4 {
+        1 => LookRead::Tyres,
+        3 => LookRead::Windows,
+        _ if near && (turn == 0 || slow) => LookRead::Doors,
+        _ => LookRead::Nothing,
+    }
+}
+
+/// Up to `cap` of `wanting` (ids, in any order), taken in turn by number:
+/// those after `*cursor` first, then from the lowest again. The cursor
+/// moves to the last one taken, so every one wanting gets its turn within
+/// `wanting.len() / cap` rounds, rounded up, however the list changes.
+pub(super) fn take_turns(wanting: &[u16], cap: usize, cursor: &mut u16) -> Vec<u16> {
+    let mut ids = wanting.to_vec();
+    ids.sort_unstable();
+    ids.dedup();
+    let split = ids.partition_point(|&id| id <= *cursor);
+    let taken: Vec<u16> = ids[split..].iter().chain(&ids[..split]).take(cap).copied().collect();
+    if let Some(&last) = taken.last() {
+        *cursor = last;
+    }
+    taken
+}
+
 // ---- Gap 2: whom a ped aims at.
 
 /// The entities with a meaning of their own on the host, for
@@ -373,6 +471,7 @@ pub(super) fn task_step(want: u8, applied: u8, since: Option<Duration>, settled:
 mod tests {
     use super::*;
     use coop_net::ent::task as t;
+    use std::collections::HashSet;
 
     #[test]
     fn bits_are_packed_by_index() {
@@ -417,6 +516,90 @@ mod tests {
             assert!(tr.answer(true, i % 3 == 0, String::new));
         }
         assert!(!tr.off);
+    }
+
+    #[test]
+    fn a_setter_stops_after_one_failure() {
+        let mut s = Setter::new("S");
+        let mut calls = 0;
+        assert!(s.run(|| {
+            calls += 1;
+            Some(())
+        }));
+        assert!(!s.run(|| {
+            calls += 1;
+            None::<()>
+        }));
+        assert!(s.off);
+        assert!(!s.run(|| {
+            calls += 1;
+            Some(())
+        }), "off for the session");
+        assert_eq!(calls, 2, "not called once off");
+        let all = Setters::default();
+        assert!(!all.tyre.off && !all.fullbeam.off && !all.indicators.off);
+    }
+
+    #[test]
+    fn door_ratios_are_checked() {
+        for r in [0.0, 0.05, 0.5, 1.0, 1.01, -0.01, -1.0] {
+            assert!(door_ratio_sane(r), "{r}");
+        }
+        for r in [f32::NAN, f32::INFINITY, -f32::INFINITY, 1.5, -2.0, 3.4e38] {
+            assert!(!door_ratio_sane(r), "{r}");
+        }
+        assert!(!door_open(0.05) && door_open(0.5));
+        // Garbage that would have been taken for an open door is refused
+        // by a trial, which stops after five.
+        let mut tr = Trial::new("_GET_VEHICLE_DOOR_ANGLE_RATIO");
+        for _ in 0..Trial::MAX_BAD {
+            assert!(!tr.answer(door_ratio_sane(7.2e9), false, String::new));
+        }
+        assert!(tr.off);
+    }
+
+    #[test]
+    fn a_look_turn_reads_one_kind() {
+        use LookRead::*;
+        assert_eq!(look_read(0, true, false), Doors, "the first turn, near");
+        assert_eq!(look_read(0, false, false), Nothing, "far: no doors");
+        assert_eq!(look_read(0, false, true), Nothing);
+        assert_eq!(look_read(1, false, false), Tyres);
+        assert_eq!(look_read(2, true, true), Doors, "slow and near");
+        assert_eq!(look_read(2, true, false), Nothing, "moving: doors kept");
+        assert_eq!(look_read(3, false, true), Windows);
+        assert_eq!(look_read(5, true, true), Tyres);
+    }
+
+    #[test]
+    fn turns_are_capped_and_go_round() {
+        let all: Vec<u16> = (1..=20).collect();
+        let mut cursor = 0;
+        assert_eq!(take_turns(&all, 6, &mut cursor), vec![1, 2, 3, 4, 5, 6]);
+        assert_eq!(take_turns(&all, 6, &mut cursor), vec![7, 8, 9, 10, 11, 12]);
+        assert_eq!(take_turns(&all, 6, &mut cursor), vec![13, 14, 15, 16, 17, 18]);
+        assert_eq!(take_turns(&all, 6, &mut cursor), vec![19, 20, 1, 2, 3, 4], "round again");
+        // Every one gets a turn within ceil(n / cap) rounds, whatever the
+        // order given and however the list changes.
+        let mut cursor = 0;
+        let mut seen = HashSet::new();
+        let shuffled: Vec<u16> = (1..=20).rev().collect();
+        for _ in 0..3 {
+            let t = take_turns(&shuffled, 8, &mut cursor);
+            assert!(t.len() <= 8);
+            seen.extend(t);
+        }
+        assert_eq!(seen.len(), 20);
+        // One gone, one new past the cursor: no one is skipped.
+        let mut cursor = 10;
+        assert_eq!(take_turns(&[3, 12, 40, 41], 2, &mut cursor), vec![12, 40]);
+        assert_eq!(take_turns(&[3, 41, 50], 2, &mut cursor), vec![41, 50]);
+        assert_eq!(take_turns(&[3, 41, 50], 2, &mut cursor), vec![3, 41]);
+        // Fewer than the cap: all, once each.
+        let mut cursor = 0;
+        assert_eq!(take_turns(&[5, 5, 2], 6, &mut cursor), vec![2, 5]);
+        assert!(take_turns(&[], 6, &mut cursor).is_empty());
+        assert_eq!(cursor, 5, "an empty round leaves the cursor");
     }
 
     #[test]

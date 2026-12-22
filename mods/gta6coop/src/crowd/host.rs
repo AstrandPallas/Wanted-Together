@@ -41,9 +41,16 @@ const FORGET_AFTER: Duration = Duration::from_secs(3);
 const SHOOT_CHECKS: usize = 8;
 const SHOT_LATCH: Duration = Duration::from_millis(600);
 /// A vehicle's doors are read only while it goes slower than this (m/s; a
-/// moving car keeps the doors last read), its tyres and windows every
-/// fourth turn of its slower facts, in turn.
+/// moving car keeps the doors last read) and within [`DOORS_NEAR`] of a
+/// player, its tyres and windows every fourth look turn, in turn (see
+/// [`acts::look_read`]).
 const DOORS_BELOW: f32 = 2.0;
+const DOORS_NEAR: f32 = 40.0;
+/// The most vehicle look reads (doors, tyres or windows: up to 6 natives
+/// each) and ped task reads (up to 4 natives each) a round, on top of the
+/// slower facts; the rest wait their turn ([`acts::take_turns`]).
+const LOOKS_PER_SAMPLE: usize = 6;
+const TASKS_PER_SAMPLE: usize = 8;
 
 /// The host's numbers for its entities: 1 to [`ent::MAX_ID`] (never 0, and
 /// never the two numbers above, which [`Ent::target`] keeps for the
@@ -169,8 +176,8 @@ pub(super) struct Tracked {
     vel: [f32; 3],
     /// Unread until its first turn; not sent before.
     pub(super) detail: Option<Detail>,
-    /// How many times its slower facts were read.
-    turns: u32,
+    /// How many look turns (doors, tyres or windows) a vehicle has had.
+    look_turns: u32,
     /// When it was last seen shooting.
     shot_at: Option<Instant>,
     /// When it was last sent, and what it was then.
@@ -195,6 +202,9 @@ pub(super) struct Host {
     pub(super) chosen: HashSet<u16>,
     /// Which of those in a fight is next asked whether it shoots.
     shoot_turn: usize,
+    /// The last numbers given a look read and a task read.
+    look_cursor: u16,
+    task_cursor: u16,
 }
 
 impl Host {
@@ -225,7 +235,7 @@ impl Host {
                 rot: [0.0; 3],
                 vel: [0.0; 3],
                 detail: None,
-                turns: 0,
+                look_turns: 0,
                 shot_at: None,
                 sent_at: None,
                 sent_as: None,
@@ -391,20 +401,45 @@ impl Crowd {
             self.host.turn = start + rest.len();
             due.extend(rest);
         }
+        // The costlier reads, capped a round and taken in turn: a vehicle's
+        // look turn when it has something to read, a ped's task when it may
+        // have one (alive and on foot when last read).
+        let mut look_wanted = Vec::new();
+        let mut task_wanted = Vec::new();
+        for g in &due {
+            let Some(t) = self.host.tracked.get(g) else { continue };
+            if t.kind == ent::VEHICLE {
+                let slow = t.vel[0].hypot(t.vel[1]) < DOORS_BELOW;
+                let read = acts::look_read(t.look_turns, far(t.pos) < DOORS_NEAR, slow);
+                if self.parts.cars && read != acts::LookRead::Nothing {
+                    look_wanted.push(t.id);
+                }
+            } else if self.parts.tasks && t.detail.is_none_or(|d| d.flags & ent::DEAD == 0 && d.car.is_none()) {
+                task_wanted.push(t.id);
+            }
+        }
+        let looks = acts::take_turns(&look_wanted, LOOKS_PER_SAMPLE, &mut self.host.look_cursor);
+        let tasks = acts::take_turns(&task_wanted, TASKS_PER_SAMPLE, &mut self.host.task_cursor);
+        self.counts.looks_waited += (look_wanted.len() - looks.len()) as u64;
+        self.counts.tasks_waited += (task_wanted.len() - tasks.len()) as u64;
         let mut new = NEW_PER_SAMPLE;
         for g in due {
-            let Some((kind, prev, turns, slow)) = self
-                .host
-                .tracked
-                .get(&g)
-                .map(|t| (t.kind, t.detail, t.turns, t.vel[0].hypot(t.vel[1]) < DOORS_BELOW))
-            else {
+            let Some((kind, prev, id, read)) = self.host.tracked.get(&g).map(|t| {
+                let slow = t.vel[0].hypot(t.vel[1]) < DOORS_BELOW;
+                (t.kind, t.detail, t.id, acts::look_read(t.look_turns, far(t.pos) < DOORS_NEAR, slow))
+            }) else {
                 continue;
             };
+            // A look turn passes when it reads nothing, or when it is taken.
+            let look = match read {
+                acts::LookRead::Nothing => Some(read),
+                _ if looks.contains(&id) => Some(read),
+                _ => None,
+            };
             let d = if kind == ent::VEHICLE {
-                self.vehicle_detail(m, g, prev, turns, slow)
+                self.vehicle_detail(m, g, prev, look)
             } else {
-                self.ped_detail(m, g, me)
+                self.ped_detail(m, g, me, prev, tasks.contains(&id))
             };
             if let Some(car) = d.car.filter(|c| !skip.contains(c)) {
                 // A vehicle the lists missed: followed too, to seat its
@@ -413,7 +448,9 @@ impl Crowd {
             }
             if let Some(t) = self.host.tracked.get_mut(&g) {
                 t.detail = Some(d);
-                t.turns = t.turns.wrapping_add(1);
+                if look.is_some() {
+                    t.look_turns = t.look_turns.wrapping_add(1);
+                }
             }
         }
 
@@ -571,7 +608,9 @@ impl Crowd {
         self.counts.sent += ents.len() as u64;
     }
 
-    fn ped_detail(&mut self, m: &Mod, g: Guid, me: Guid) -> Detail {
+    /// `read_task`: whether its task may be read this round (else the last
+    /// read is kept).
+    fn ped_detail(&mut self, m: &Mod, g: Guid, me: Guid, prev: Option<Detail>, read_task: bool) -> Detail {
         let dead = world::is_dead(m, g);
         let mut flags = 0;
         if dead {
@@ -613,10 +652,12 @@ impl Crowd {
         } else {
             None
         };
-        let task = if !dead && car.is_none() && self.parts.tasks {
+        let task = if dead || car.is_some() || !self.parts.tasks {
+            ent::task::NONE
+        } else if read_task {
             self.task_of(m, g, fighting)
         } else {
-            ent::task::NONE
+            prev.map_or(ent::task::NONE, |p| p.task)
         };
         Detail {
             health: world::health(m, g).unwrap_or(0).clamp(0, 100_000),
@@ -670,7 +711,9 @@ impl Crowd {
         acts::task_code(false, false, false, phone, scenario)
     }
 
-    fn vehicle_detail(&mut self, m: &Mod, g: Guid, prev: Option<Detail>, turns: u32, slow: bool) -> Detail {
+    /// `look`: what its look turn reads this round, `None` when it waits
+    /// (the last reads are kept).
+    fn vehicle_detail(&mut self, m: &Mod, g: Guid, prev: Option<Detail>, look: Option<acts::LookRead>) -> Detail {
         let mut flags = 0;
         if world::engine_running(m, g) {
             flags |= ent::ENGINE;
@@ -697,13 +740,11 @@ impl Crowd {
         let prev = prev.unwrap_or_default();
         let (mut doors, mut tyres, mut windows) = (prev.doors, prev.tyres, prev.windows);
         if self.parts.cars {
-            if turns == 0 || slow {
-                doors = world::open_doors(m, g) & 0x3f;
-            }
-            match turns % 4 {
-                1 => tyres = self.tyres_of(m, g).unwrap_or(tyres),
-                3 => windows = self.windows_of(m, g).unwrap_or(windows),
-                _ => {}
+            match look {
+                Some(acts::LookRead::Doors) => doors = self.doors_of(m, g).unwrap_or(doors),
+                Some(acts::LookRead::Tyres) => tyres = self.tyres_of(m, g).unwrap_or(tyres),
+                Some(acts::LookRead::Windows) => windows = self.windows_of(m, g).unwrap_or(windows),
+                Some(acts::LookRead::Nothing) | None => {}
             }
         } else {
             (doors, tyres, windows) = (0, 0, 0);
@@ -717,6 +758,27 @@ impl Crowd {
             windows,
             ..Detail::default()
         }
+    }
+
+    /// The open doors of `vehicle` (`_GET_VEHICLE_DOOR_ANGLE_RATIO`, 6
+    /// calls, untried here: a ratio that can't be one is nonsense); `None`
+    /// when an answer made no sense or a call did not run (the last read is
+    /// kept), none once it is switched off.
+    fn doors_of(&mut self, m: &Mod, vehicle: Guid) -> Option<u8> {
+        let tr = &mut self.trials.door;
+        if tr.off {
+            return Some(0);
+        }
+        let mut reads = Vec::with_capacity(world::DOORS.into());
+        for door in 0..world::DOORS {
+            let ratio = world::door_ratio(m, vehicle, door)?;
+            let sane = acts::door_ratio_sane(ratio);
+            if !tr.answer(sane, false, || format!("door {door} of {vehicle}: {ratio}")) {
+                return None;
+            }
+            reads.push((door, acts::door_open(ratio)));
+        }
+        Some(acts::bits(reads) & 0x3f)
     }
 
     /// The burst tyres of `vehicle` (the guessed `IS_VEHICLE_TYRE_BURST`, 4

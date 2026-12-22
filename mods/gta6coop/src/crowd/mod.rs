@@ -492,9 +492,13 @@ impl Firsts {
 struct Parts {
     /// Whom the host's people aim at; the copies face it (gap 2).
     aim: bool,
-    /// The copies' shots drawn toward it.
+    /// The copies' shots drawn toward it. Off by default: the bullet is
+    /// owned by a copy without a gun, close to the +0x558f29b crash of a
+    /// ped without an inventory, and TESTED.md confirms the drawn bullet
+    /// only from a ped holding the weapon.
     shots: bool,
-    /// Those aimed at this player (the guest) hurt them here.
+    /// Those aimed at this player (the guest) hurt them here (with `shots`;
+    /// off by default with it).
     hurt: bool,
     /// A gun in a copy's hand. Off: in this build a gun in the hand of a
     /// ped without an inventory (a spawnPed or CREATE_PED ped, so every
@@ -510,8 +514,8 @@ impl Default for Parts {
     fn default() -> Self {
         Parts {
             aim: true,
-            shots: true,
-            hurt: true,
+            shots: false,
+            hurt: false,
             arm: false,
             cars: true,
             tasks: true,
@@ -522,8 +526,8 @@ impl Default for Parts {
 /// The parts by their command word and kept key.
 const PARTS: [(&str, &str, &str); 6] = [
     ("aim", "crowd_aim", "the copies face whom the host's people aim at"),
-    ("shots", "crowd_shots", "the copies' shots are drawn"),
-    ("hurt", "crowd_hurt", "shots aimed at the guest hurt the guest (in the guest's game only)"),
+    ("shots", "crowd_shots", "the copies' shots are drawn (off by default: a gun-less copy's bullet may crash this build)"),
+    ("hurt", "crowd_hurt", "drawn shots aimed at the guest hurt the guest (in the guest's game only; needs shots)"),
     ("arm", "crowd_arm", "copies hold their guns (crashes this build: a ped without an inventory)"),
     ("cars", "crowd_cars", "cars' doors, tyres, windows and lights"),
     ("tasks", "crowd_tasks", "people's tasks (cowering, cover, scenarios, hands up)"),
@@ -553,6 +557,9 @@ struct Trials {
     scenario: acts::Trial,
     window: acts::Trial,
     tyre: acts::Trial,
+    door: acts::Trial,
+    /// The guessed setters the guest calls on car copies.
+    setters: acts::Setters,
 }
 
 impl Default for Trials {
@@ -567,6 +574,8 @@ impl Default for Trials {
             scenario: Trial::new("IS_PED_USING_ANY_SCENARIO"),
             window: Trial::new("IS_VEHICLE_WINDOW_INTACT"),
             tyre: Trial::new("IS_VEHICLE_TYRE_BURST (guessed)"),
+            door: Trial::new("_GET_VEHICLE_DOOR_ANGLE_RATIO"),
+            setters: acts::Setters::default(),
         }
     }
 }
@@ -598,6 +607,13 @@ struct Counts {
     targets: u64,
     tasks_sent: u64,
     cars_marked: u64,
+    /// Host: vehicle look reads and ped task reads put off to a later round
+    /// by the per-round cap.
+    looks_waited: u64,
+    tasks_waited: u64,
+    /// Guest: hits on copies not sent because this player's own blast or
+    /// fire there was asked of the host (`asked.rs`), which decides.
+    impacts_asked: u64,
     /// Guest: copies turned to their target, shots drawn (and of them, at
     /// this player with damage), tasks given, car changes made.
     faced: u64,
@@ -898,7 +914,7 @@ impl Feature for Crowd {
             .filter(|c| c.vehicle() && c.have().is_some())
             .count();
         format!(
-            "sharing {}; host: {} sent in {} rounds (last {}, {} followed), hits taken {}; guest: copies {peds} peds {cars} vehicles of {} heard, made {}, failed {}, removed {}, remodelled {}, remade {}, lost {}, killed {}, snaps {}, hits sent {}, own street hidden {} ({} found round peds further out, {} waits while in sight), street entered {} left {}; aims: {} targets sent, {} faced, {} shots drawn ({} at this player, hurting), tasks {} sent {} given, cars {} marked {} changed; parts {}{}",
+            "sharing {}; host: {} sent in {} rounds (last {}, {} followed), hits taken {}; guest: copies {peds} peds {cars} vehicles of {} heard, made {}, failed {}, removed {}, remodelled {}, remade {}, lost {}, killed {}, snaps {}, hits sent {} ({} left to the host's own blast or fire), own street hidden {} ({} found round peds further out, {} waits while in sight), street entered {} left {}; aims: {} targets sent, {} faced, {} shots drawn ({} at this player, hurting), tasks {} sent {} given, cars {} marked {} changed, reads put off {} looks {} tasks; parts {}{}",
             if self.on { "on" } else { "off" },
             c.sent,
             c.rounds,
@@ -915,6 +931,7 @@ impl Feature for Crowd {
             c.deaths,
             c.snaps,
             c.impacts_sent,
+            c.impacts_asked,
             c.cleared,
             c.found_far,
             c.waited_in_sight,
@@ -928,6 +945,8 @@ impl Feature for Crowd {
             c.tasks_given,
             c.cars_marked,
             c.car_changes,
+            c.looks_waited,
+            c.tasks_waited,
             self.parts_text(),
             if self.thinned {
                 "; this game's street is off"
@@ -1045,7 +1064,11 @@ mod tests {
         assert!(!c.sharing(), "off by default");
         assert_eq!(c.kept()[0], ("crowd", "false".to_owned()));
         assert!(c.kept().contains(&("crowd_arm", "false".to_owned())), "guns in copies' hands start off");
-        assert!(c.kept().contains(&("crowd_hurt", "true".to_owned())));
+        assert!(c.kept().contains(&("crowd_hurt", "false".to_owned())), "hurt starts off");
+        assert!(c.kept().contains(&("crowd_shots", "false".to_owned())), "drawn shots start off");
+        for on in ["crowd_aim", "crowd_cars", "crowd_tasks"] {
+            assert!(c.kept().contains(&(on, "true".to_owned())), "{on} starts on");
+        }
         c.restore("crowd", "true");
         assert!(c.sharing(), "a kept switch is read back");
         assert!(c.command(&["switch"]).is_none());
@@ -1062,13 +1085,17 @@ mod tests {
         assert!(c.command(&["crowd", "status"]).unwrap().is_ok());
         assert!(c.command(&["crowd", "maybe"]).unwrap().is_err());
         // The parts, each on its own, kept and read back.
-        assert!(c.command(&["crowd", "shots", "off"]).unwrap().is_ok());
-        assert!(!c.parts.shots && c.parts.aim);
+        assert!(c.command(&["crowd", "shots", "on"]).unwrap().is_ok());
+        assert!(c.parts.shots && c.parts.aim && !c.parts.hurt);
         assert!(c.command(&["crowd", "shots", "maybe"]).unwrap().is_err());
-        assert!(c.kept().contains(&("crowd_shots", "false".to_owned())));
+        assert!(c.kept().contains(&("crowd_shots", "true".to_owned())));
+        assert!(c.command(&["crowd", "aim", "off"]).unwrap().is_ok());
+        assert!(!c.parts.aim);
         let mut d = Crowd::default();
-        d.restore("crowd_shots", "false");
+        d.restore("crowd_shots", "true");
         d.restore("crowd_arm", "true");
-        assert_eq!(d.parts, Parts { shots: false, arm: true, ..Parts::default() });
+        assert_eq!(d.parts, Parts { shots: true, arm: true, ..Parts::default() });
+        assert!(d.describe().contains("shots on, hurt off"));
+        assert!(Crowd::default().describe().contains("aim on, shots off, hurt off, arm off, cars on, tasks on"));
     }
 }

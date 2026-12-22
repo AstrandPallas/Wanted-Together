@@ -222,6 +222,41 @@ fn body_amount(host: f32, here: f32) -> Option<i32> {
     (lost > 0).then_some(lost)
 }
 
+/// What to do about a hit this player landed on a copy.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Report {
+    /// Nothing lost: nothing to tell.
+    Nothing,
+    /// Tell the host, whose real one takes it.
+    Send(i32),
+    /// Lost inside a place where this player's own blast or fire was asked
+    /// of the host (`asked.rs`): the host's real blast or fire hurts the
+    /// real one, so telling it too would hurt it twice.
+    Asked,
+}
+
+/// `amount` what the copy lost ([`impact_amount`], [`body_amount`]), `asked`
+/// whether the copy is inside a place asked for.
+fn report(amount: Option<i32>, asked: bool) -> Report {
+    match amount {
+        None => Report::Nothing,
+        Some(_) if asked => Report::Asked,
+        Some(a) => Report::Send(a),
+    }
+}
+
+/// Counts a hit left to the host's own blast or fire, logging the first.
+fn note_asked(counts: &mut Counts, id: u16, what: &str) {
+    counts.impacts_asked += 1;
+    if counts.impacts_asked == 1 {
+        dlog!(
+            Info,
+            "crowd",
+            "a hit on the copy of {id} ({what}) is not sent: this player's blast or fire there was asked of the host, whose own decides (counted as left to the host)"
+        );
+    }
+}
+
 /// Whether `order` is worth giving, against the last one given `since` ago
 /// (a ped's task restarts when given again; after `partner.rs`).
 fn worth_giving(last: Option<(Duration, Order)>, order: Order) -> bool {
@@ -791,7 +826,7 @@ impl Crowd {
             return;
         }
         if c.vehicle() {
-            update_vehicle(m, f, id, c, g, ctx, &mut self.counts, &mut self.firsts);
+            update_vehicle(m, f, id, c, g, ctx, &mut self.counts, &mut self.firsts, &mut self.trials.setters);
         } else {
             let mut out = Out {
                 counts: &mut self.counts,
@@ -1232,17 +1267,27 @@ fn update_ped(
             || ctx.my_car.is_some_and(|car| world::damaged_by(m, g, car)))
     {
         let here = world::health(m, g).unwrap_or(c.ent.health);
-        if let Some(amount) = impact_amount(c.ent.health, here, dead) {
-            let weapon = world::weapon(m, me);
-            if f.session.send_impact(id, amount, weapon) {
-                counts.impacts_sent += 1;
+        let amount = impact_amount(c.ent.health, here, dead);
+        let asked = amount.is_some() && world::coords(m, g).is_some_and(|p| crate::asked::near(arr(p)));
+        match report(amount, asked) {
+            Report::Nothing => {}
+            Report::Send(amount) => {
+                let weapon = world::weapon(m, me);
+                if f.session.send_impact(id, amount, weapon) {
+                    counts.impacts_sent += 1;
+                }
+                c.hit_at = Some(now);
+                dlog!(
+                    Debug,
+                    "crowd",
+                    "hit the copy of {id} for {amount} (dead here: {dead})"
+                );
             }
-            c.hit_at = Some(now);
-            dlog!(
-                Debug,
-                "crowd",
-                "hit the copy of {id} for {amount} (dead here: {dead})"
-            );
+            Report::Asked => {
+                // Killed here, it waits as if hit for the host's word.
+                c.hit_at = Some(now);
+                note_asked(counts, id, "a ped");
+            }
         }
         world::clear_damage(m, g);
     }
@@ -1449,7 +1494,7 @@ fn give_task(m: &Mod, g: Guid, task: u8, at: Vector3, me: Option<Guid>) {
 
 /// Puts the host's doors, tyres, windows and lights on a vehicle copy,
 /// only what changed since last put.
-fn apply_look(m: &Mod, id: u16, c: &mut Mirror, g: Guid, counts: &mut Counts, firsts: &mut Firsts) {
+fn apply_look(m: &Mod, id: u16, c: &mut Mirror, g: Guid, counts: &mut Counts, firsts: &mut Firsts, setters: &mut acts::Setters) {
     let want = Look {
         doors: c.ent.doors,
         tyres: c.ent.tyres,
@@ -1471,9 +1516,9 @@ fn apply_look(m: &Mod, id: u16, c: &mut Mirror, g: Guid, counts: &mut Counts, fi
         }
     }
     for w in 0..8u8 {
-        if ch.burst & 1 << w != 0 {
-            let r = call(m, acts::SET_VEHICLE_TYRE_BURST, "SET_VEHICLE_TYRE_BURST (guessed)", &Args::new().guid(g).int(w.into()).bool(false).float(1000.0));
-            firsts.log(SET_TYRE, "SET_VEHICLE_TYRE_BURST (guessed 7ebef0d1e7e88c8d)", || format!("tyre {w} of {id}: {}", if r.is_some() { "called" } else { "not called" }));
+        if ch.burst & 1 << w != 0 && !setters.tyre.off {
+            let r = setters.tyre.run(|| call(m, acts::SET_VEHICLE_TYRE_BURST, "SET_VEHICLE_TYRE_BURST (guessed)", &Args::new().guid(g).int(w.into()).bool(false).float(1000.0)));
+            firsts.log(SET_TYRE, "SET_VEHICLE_TYRE_BURST (guessed 7ebef0d1e7e88c8d)", || format!("tyre {w} of {id}: {}", if r { "called" } else { "not called" }));
         }
         if ch.smash & 1 << w != 0 {
             let r = nat!(m, REMOVE_VEHICLE_WINDOW, &Args::new().guid(g).int(w.into()));
@@ -1486,14 +1531,14 @@ fn apply_look(m: &Mod, id: u16, c: &mut Mirror, g: Guid, counts: &mut Counts, fi
         nat!(m, SET_VEHICLE_LIGHTS, &Args::new().guid(g).int(if on(ent::LIGHTS) { 2 } else { 0 }));
         firsts.log(SET_LIGHTS, "SET_VEHICLE_LIGHTS", || format!("on {id}: {}", on(ent::LIGHTS)));
     }
-    if ch.lights & ent::HIGH_BEAMS != 0 {
-        call(m, acts::SET_VEHICLE_FULLBEAM, "SET_VEHICLE_FULLBEAM (guessed)", &Args::new().guid(g).bool(on(ent::HIGH_BEAMS)));
-        firsts.log(SET_FULLBEAM, "SET_VEHICLE_FULLBEAM (guessed 9408ec238c9c66b2)", || format!("on {id}: {}", on(ent::HIGH_BEAMS)));
+    if ch.lights & ent::HIGH_BEAMS != 0 && !setters.fullbeam.off {
+        let r = setters.fullbeam.run(|| call(m, acts::SET_VEHICLE_FULLBEAM, "SET_VEHICLE_FULLBEAM (guessed)", &Args::new().guid(g).bool(on(ent::HIGH_BEAMS))));
+        firsts.log(SET_FULLBEAM, "SET_VEHICLE_FULLBEAM (guessed 9408ec238c9c66b2)", || format!("on {id}: {} ({})", on(ent::HIGH_BEAMS), if r { "called" } else { "not called" }));
     }
     for (flag, which) in [(ent::INDICATOR_LEFT, 1), (ent::INDICATOR_RIGHT, 0)] {
-        if ch.lights & flag != 0 {
-            call(m, acts::SET_VEHICLE_INDICATOR_LIGHTS, "SET_VEHICLE_INDICATOR_LIGHTS (guessed)", &Args::new().guid(g).int(which).bool(on(flag)));
-            firsts.log(SET_INDICATORS, "SET_VEHICLE_INDICATOR_LIGHTS (guessed 1561a233a564614a)", || format!("on {id}: {which} {}", on(flag)));
+        if ch.lights & flag != 0 && !setters.indicators.off {
+            let r = setters.indicators.run(|| call(m, acts::SET_VEHICLE_INDICATOR_LIGHTS, "SET_VEHICLE_INDICATOR_LIGHTS (guessed)", &Args::new().guid(g).int(which).bool(on(flag))));
+            firsts.log(SET_INDICATORS, "SET_VEHICLE_INDICATOR_LIGHTS (guessed 1561a233a564614a)", || format!("on {id}: {which} {} ({})", on(flag), if r { "called" } else { "not called" }));
         }
     }
     if ch.lights & ent::HORN != 0 {
@@ -1512,6 +1557,7 @@ fn update_vehicle(
     ctx: &Ctx,
     counts: &mut Counts,
     firsts: &mut Firsts,
+    setters: &mut acts::Setters,
 ) {
     let now = ctx.now;
     let host_body = (c.ent.health as f32 / 1000.0).clamp(0.0, 1.0);
@@ -1520,16 +1566,25 @@ fn update_vehicle(
             && (world::damaged_by(m, g, me)
                 || ctx.my_car.is_some_and(|car| world::damaged_by(m, g, car)))
         {
-            if let Some(amount) = body_amount(host_body, here) {
-                if f.session.send_impact(id, amount, world::weapon(m, me)) {
-                    counts.impacts_sent += 1;
+            let amount = body_amount(host_body, here);
+            let asked = amount.is_some() && world::coords(m, g).is_some_and(|p| crate::asked::near(arr(p)));
+            match report(amount, asked) {
+                Report::Nothing => {}
+                Report::Send(amount) => {
+                    if f.session.send_impact(id, amount, world::weapon(m, me)) {
+                        counts.impacts_sent += 1;
+                    }
+                    c.hit_at = Some(now);
+                    dlog!(
+                        Debug,
+                        "crowd",
+                        "hit vehicle copy {id}: body {here:.2} against the host's {host_body:.2}"
+                    );
                 }
-                c.hit_at = Some(now);
-                dlog!(
-                    Debug,
-                    "crowd",
-                    "hit vehicle copy {id}: body {here:.2} against the host's {host_body:.2}"
-                );
+                Report::Asked => {
+                    c.hit_at = Some(now);
+                    note_asked(counts, id, "a vehicle");
+                }
             }
             world::clear_damage(m, g);
         }
@@ -1559,7 +1614,7 @@ fn update_vehicle(
     }
     c.applied = Some(flags);
     if ctx.parts.cars {
-        apply_look(m, id, c, g, counts, firsts);
+        apply_look(m, id, c, g, counts, firsts, setters);
     }
 
     if c.ent.has(ent::DEAD) {
@@ -1658,6 +1713,16 @@ mod tests {
         assert_eq!(impact_amount(0, 50, false), None);
         assert_eq!(body_amount(1.0, 0.75), Some(250));
         assert_eq!(body_amount(0.5, 0.5), None);
+    }
+
+    #[test]
+    fn hits_inside_an_asked_blast_are_left_to_the_host() {
+        assert_eq!(report(impact_amount(200, 150, false), false), Report::Send(50));
+        assert_eq!(report(impact_amount(200, 150, false), true), Report::Asked, "the host's real blast hurts it");
+        assert_eq!(report(body_amount(1.0, 0.4), true), Report::Asked);
+        assert_eq!(report(impact_amount(200, 0, true), true), Report::Asked, "killed here: still the host's word");
+        assert_eq!(report(None, true), Report::Nothing);
+        assert_eq!(report(None, false), Report::Nothing);
     }
 
     #[test]

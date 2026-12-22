@@ -797,12 +797,20 @@ pub fn freeze(m: &Mod, entity: Guid, on: bool) {
 /// The doors a vehicle can have here.
 pub const DOORS: u8 = 6;
 
-/// Which of `vehicle`'s doors are open, a bit each.
+/// Which of `vehicle`'s doors are open, a bit each. An answer that can't be
+/// a ratio (not finite, or well past 0 to 1) is taken for a shut door.
 pub fn open_doors(m: &Mod, vehicle: Guid) -> u8 {
     (0..DOORS).fold(0, |mask, door| {
-        let ratio = nat!(m, _GET_VEHICLE_DOOR_ANGLE_RATIO, &Args::new().guid(vehicle).int(door.into())).map_or(0.0, |r| r.float());
-        if ratio > 0.1 { mask | 1 << door } else { mask }
+        let ratio = door_ratio(m, vehicle, door).unwrap_or(0.0);
+        if ratio.is_finite() && ratio > 0.1 && ratio <= 1.01 { mask | 1 << door } else { mask }
     })
+}
+
+/// `_GET_VEHICLE_DOOR_ANGLE_RATIO` of one door, as the game answers it
+/// (unchecked: see `crowd::acts::door_ratio_sane`); `None` when the call
+/// did not run.
+pub fn door_ratio(m: &Mod, vehicle: Guid, door: u8) -> Option<f32> {
+    nat!(m, _GET_VEHICLE_DOOR_ANGLE_RATIO, &Args::new().guid(vehicle).int(door.into())).map(|r| r.float())
 }
 
 pub fn set_door(m: &Mod, vehicle: Guid, door: u8, open: bool) {
