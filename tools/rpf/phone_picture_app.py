@@ -45,6 +45,8 @@ WALLPAPER_SCREEN = "phone/app_settings/screens/app_settings_wallpaper.zmt"
 SETTINGS_MAIN_SCREEN = "phone/app_settings/screens/app_settings_main.zmt"
 # The apps' flows: each loads what its screens use (its "resource loader").
 PICTURE_FLOW = "phone/app_texture_display_only/flow/app_texture_display_only.zmt"
+# phone/phone_launcher.zmt, as the archive lists it: by its name64.
+LAUNCHER = "9645f8a2a96c09f2.zmt"
 SETTINGS_FLOW = "phone/app_settings/flow/app_settings.zmt"
 # The object the Co-op screen reads. Bindings find fields by the class's own
 # reflection, so a name the game doesn't know ("UiCoopApp") binds nothing
@@ -250,6 +252,29 @@ def load_settings_parts(picture_flow, settings_flow):
     return added
 
 
+def launcher_exit(launcher):
+    """Gives the launcher's picture-app state the link every other app's
+    state has: `exit_app` back up (`^`) to the home screen. Without it the
+    app's Back leaves the launcher in that state, so asking for the app
+    again changes nothing until the phone is put away (Tests 63-76). The
+    link is copied from Weather's state."""
+    def state(name):
+        found = [i for i in launcher.iter("Item")
+                 if i.find("ID/rbf-text") is not None and i.find("ID/rbf-text").text == name
+                 and i.find("State") is not None]
+        if len(found) != 1:
+            raise SystemExit(f"expected one launcher state {name}, found {len(found)}")
+        return found[0]
+    ours, weather = state("app_texture_display_only"), state("app_weather")
+    if ours.find("LinkMap") is not None:
+        raise SystemExit("the launcher's picture-app state has a LinkMap already")
+    links = weather.find("LinkMap")
+    if links is None or [i.get("key") for i in links] != ["exit_app"]:
+        raise SystemExit("Weather's launcher state doesn't hold just an exit_app link")
+    import copy
+    ours.append(copy.deepcopy(links))
+
+
 def ET_text(item):
     return " ".join(t.text or "" for t in item.iter("rbf-text"))
 
@@ -316,6 +341,11 @@ def main(argv):
     screen = mod / "data.rpf" / ARCHIVE / PICTURE_SCREEN
     screen.parent.mkdir(parents=True, exist_ok=True)
     screen.write_bytes(rbf.dump(pv, rbf.from_xml(px)))
+    lv, launcher = rbf.load(extract_one(vicerpf, archive, exe, LAUNCHER, work / "launcher"))
+    lx = rbf.to_xml(launcher)
+    launcher_exit(lx)
+    launcher_out = mod / "data.rpf" / ARCHIVE / LAUNCHER
+    launcher_out.write_bytes(rbf.dump(lv, rbf.from_xml(lx)))
     run(vicerpf, "mod", "init", mod, "--name", "gta6coop-phone", "--game", game)
     print(f"built {mod}: VISE's tiles open {PICTURE}, which has a Back button and {what}")
     if len(argv) == 4:

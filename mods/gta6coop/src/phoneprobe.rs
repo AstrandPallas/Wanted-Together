@@ -28,6 +28,47 @@ const SETTLE: Duration = Duration::from_secs(20);
 /// How long the game may take to put the player in the world.
 const WORLD_WAIT: Duration = Duration::from_secs(12 * 60);
 
+/// The phone's EXIT event (Back in an app; on the home screen it puts the
+/// phone away).
+const EXIT: u32 = joaat("EXIT");
+
+/// One action of the Co-op step.
+#[derive(Debug, Clone, Copy)]
+enum Act {
+    /// Send this CELLPHONE event (an app id), named for the notes.
+    Open(u32, &'static str),
+    Press(Key),
+    Shot(&'static str),
+    /// The mod must have seen this row selected since the last check.
+    Saw(crate::phone::CoopChoice),
+}
+
+/// The Co-op step: its menu, its rows' Select, then (Test 69) which way
+/// lets the app open a second time. Each action waits its milliseconds
+/// after the one before.
+const COOP_TIMELINE: &[(u64, Act)] = {
+    use crate::phone::CoopChoice::{Host, Join};
+    // Test 76: opened three times in one phone session, closed by EXIT in
+    // between (the picture app's controller patched not to hold it).
+    &[
+        (2000, Act::Open(PICTURE_APP, "the Co-op screen (the picture app)")),
+        (3000, Act::Shot("coop")),
+        (1500, Act::Open(EXIT, "EXIT")),
+        (3000, Act::Open(PICTURE_APP, "the Co-op screen a second time")),
+        (2500, Act::Shot("coop2")),
+        (1500, Act::Open(EXIT, "EXIT")),
+        (3000, Act::Open(PICTURE_APP, "the Co-op screen a third time")),
+        (2500, Act::Shot("coop3")),
+        (1000, Act::Press(Key::Enter)),
+        (2000, Act::Saw(Host)),
+        (0, Act::Press(Key::Down)),
+        (1000, Act::Press(Key::Enter)),
+        (2000, Act::Saw(Join)),
+        (0, Act::Open(EXIT, "EXIT")),
+        (2000, Act::Shot("end")),
+    ]
+};
+
 /// Seconds the probe waits after its last step before it ends the run.
 const LINGER_SECS: u64 = 45;
 
@@ -90,12 +131,14 @@ pub struct PhoneProbe {
     marks: u32,
     /// Co-op menu rows the mod saw selected during this step.
     chosen: Vec<crate::phone::CoopChoice>,
+    /// When the Co-op timeline's last action was taken.
+    mark_at: Option<Instant>,
 }
 
 impl Default for PhoneProbe {
     fn default() -> Self {
         let now = Instant::now();
-        PhoneProbe { step: Step::Off, started: now, since: now, asked: false, notes: Vec::new(), result: PathBuf::new(), shots: 0, marks: 0, chosen: Vec::new() }
+        PhoneProbe { step: Step::Off, started: now, since: now, asked: false, notes: Vec::new(), result: PathBuf::new(), shots: 0, marks: 0, chosen: Vec::new(), mark_at: None }
     }
 }
 
@@ -127,6 +170,7 @@ impl PhoneProbe {
         self.since = Instant::now();
         self.asked = false;
         self.marks = 0;
+        self.mark_at = None;
         self.chosen.clear();
     }
 
@@ -146,7 +190,6 @@ impl PhoneProbe {
     /// Settings app's UI object is registered; `chosen`: Co-op menu rows
     /// the mod saw selected this tick.
     pub fn step(&mut self, free: bool, phone_open: bool, settings_up: bool, chosen: &[crate::phone::CoopChoice]) -> Want {
-        use crate::phone::CoopChoice;
         let mut want = Want::default();
         self.chosen.extend_from_slice(chosen);
         let now = Instant::now();
@@ -221,37 +264,39 @@ impl PhoneProbe {
                 }
             }
             Step::Coop => {
-                // The Co-op screen (the picture app, showing our native
-                // menu) opens and is pictured; Select on its first row and
-                // then on the second must reach the mod as COOP_HOST and
-                // COOP_JOIN; Back closes it.
-                let at = held.as_millis();
-                if at >= 2000 && self.marks == 0 {
-                    self.marks = 1;
-                    self.note("ok asked for the Co-op screen (the picture app)".into());
-                    want.open_app = Some(PICTURE_APP);
-                } else if at >= 5000 && self.marks == 1 {
-                    self.marks = 2;
-                    self.shot("coop");
-                } else if at >= 6000 && self.marks == 2 {
-                    self.marks = 3;
-                    want.key = Some(Key::Enter);
-                } else if at >= 8000 && self.marks == 3 {
-                    self.marks = 4;
-                    self.said(CoopChoice::Host);
-                    want.key = Some(Key::Down);
-                } else if at >= 9000 && self.marks == 4 {
-                    self.marks = 5;
-                    want.key = Some(Key::Enter);
-                } else if at >= 11000 && self.marks == 5 {
-                    self.marks = 6;
-                    self.said(CoopChoice::Join);
-                    self.shot("coop-after");
-                } else if at >= 11500 && self.marks == 6 {
-                    self.marks = 7;
-                    want.open_app = Some(joaat("EXIT"));
-                } else if at >= 13000 && self.marks == 7 {
+                // Co-op's timeline (`COOP_TIMELINE`): one action at a time,
+                // each after its wait since the one before.
+                let i = self.marks as usize;
+                let Some(&(wait, act)) = COOP_TIMELINE.get(i) else {
                     self.go(Step::OpenSettings);
+                    return want;
+                };
+                let since = self.mark_at.map_or(held, |t| now.duration_since(t));
+                if since < Duration::from_millis(wait) {
+                    return want;
+                }
+                let next = match act {
+                    Act::Open(app, what) => {
+                        self.note(format!("ok asked for {what}"));
+                        want.open_app = Some(app);
+                        true
+                    }
+                    Act::Press(key) => {
+                        want.key = Some(key);
+                        true
+                    }
+                    Act::Shot(name) => {
+                        self.shot(name);
+                        true
+                    }
+                    Act::Saw(row) => {
+                        self.said(row);
+                        true
+                    }
+                };
+                if next {
+                    self.marks += 1;
+                    self.mark_at = Some(now);
                 }
             }
             Step::Linger => {

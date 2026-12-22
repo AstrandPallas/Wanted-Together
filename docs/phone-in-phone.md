@@ -682,3 +682,42 @@ While the phone is out, `evtrace::catch_events` keeps an execute watch (DR0) on 
 The probe now taps real keys (Enter, then Down and Enter) in the game's window, and only while the game's window is in front. **Result (probe73, 2026-12-22):** the watch went on 188 threads. Enter on "Host a session" reached the mod as `COOP_HOST` 0.26 s later, and Down then Enter reached it as `COOP_JOIN`. The phone script ignores these hashes: the menu stays up, with the focus frame on "Join a session" (`probe-shot-coop-after.png`), and Back and Settings still work afterwards. All 7 test.ps1 steps passed.
 
 Next: live text (show players, the session state after Host), a way to join from the phone, and turning the research probes off.
+
+## Test 67: changing a row's text in memory
+
+`textpoke.rs` searches the game's private read-write memory for "Just you so far" (UTF-8 and UTF-16) while the Co-op screen is open, and writes "TWO PLAYERS NOW" over every copy. The search takes about 31 s. **Result (probe74):** 8 copies were found.
+- 3 of them were the mod's own log text.
+- 1 was the loaded screen file (after `TXT_Item_Text`, before `UIImage`).
+- 1 UTF-8 copy is followed by `ff06` words, which look like glyph runs.
+- 2 were UTF-16 copies, one of them behind a 48-byte header.
+
+All of them were written, and the open screen didn't change: the phone draws text that was laid out when the screen was built. So writing to memory doesn't make live text. The native way is a binding, as the stock apps bind `TXT_Item_Text.RawText` to a field of their script object, or calling the setter that a binding change calls. The `DATABINDING_*` natives we have names for carry only bools, ints and floats.
+
+## Test 68: the Co-op app can't be opened twice
+
+In Tests 63 and 67 the second opening (EXIT event, then `CELLPHONE` 302610546 again) did nothing. The phone stayed on the home screen with a "Should Hide" label under the tiles. **Result (probe75):** with a real Back (the R key, as its prompt shows), the app closed properly: the focus went back to the home screen. But opening it again still did nothing ("Should Hide" again). After that, **Settings wouldn't open either**: the phone script is stuck once the picture app has been asked for a second time. After Test 67's EXIT event, Settings still opened. This has to be fixed before the tile is usable in play.
+
+Next: read how the phone script opens and closes `app_texture_display_only` (its link `to_app_texture_display_only`, 0x764C2EEE, at 0xbfc62 in `947d998bd81f7ac1`), and see what state the second opening trips over ("Should Hide" is the home screen's placeholder for something that ought to be hidden).
+
+## Tests 69–75: why the Co-op app opens only once
+
+Several probe runs (probe76–82). Each one is a timeline of actions in `phoneprobe.rs` (`COOP_TIMELINE`). Note that `test.ps1` takes a picture when it sees the log line, so a picture can land just after the next action.
+
+- **Test 69/70:** a real Back (the R key) closes Co-op properly. Opening it again 2 s or 6 s later does nothing. Extra Backs on the home screen put the phone away. Weather never opens from the event at all, so it's no use as a baseline.
+- **Test 71:** after the phone was put away (EXIT on the home screen) and taken out again, Co-op **did** open a second time (`coop3a`/`coop3b`). Within one phone session it doesn't.
+- **Test 72:** naming our flow's loader `code_generated_resource_loader`, as the launcher apps do, changed nothing. Reverted.
+- **Test 73:** nopping the handler's other early exit (app in the set at `this+0xa0`, `ret` at 0x1d729d) changed nothing either. Reverted.
+- **Test 74, the baseline:** Settings, Crypto, Property and Taxi each open twice in one phone session from the event, closed by EXIT in between. **Only the picture app (302610546) opens once.** The script has a controller for that app (0x1b0902 and on): it sets a flag at +0x30 when it sees the app's link active, and has its own EXIT handling (0x1b08b5). That's most likely what holds the app shut after our close.
+- **Test 75:** sending an id no stock app has (VISE's first tile id, 1279348737), which the patched switch sends to the picture app's link, opens nothing. It also **jams the phone**: afterwards neither the picture app nor Settings opens. The app manager needs a real app id.
+
+So for a Co-op app that opens any number of times, there are two routes:
+- **Take over a stock launcher app** (its flow and main screen), opened by that app's id. Every launcher app reopens properly, but the game loses that app.
+- **Make the picture app's controller let go**, by reading 0x1b0902–0x1b0a96 and its EXIT handling and patching it.
+
+## Tests 76–77: the fix — the launcher had no way back from the picture app
+
+- **Test 76:** the script's picture-app controller (0x1b0902) sets a flag at +0x30 once and never clears it. A patch that writes 0 there instead (code 0x1b095d, `1a 90` → `dd 0b`, i.e. push 1 → push 0) reached the game (checked in the served script) and **changed nothing**. Removed.
+- **The cause** is in the phone's launcher flow (`phone/phone_launcher.zmt`, name64 `9645f8a2a96c09f2`). Every app's state there has a `LinkMap` that takes `exit_app` up (`^`) to the home screen. **`app_texture_display_only` has none**: the script closes that app itself, so it never needed one. So our Back left the launcher in the picture app's state. The screen went away, but asking for the same app again changed nothing until the phone was put away. Any other app moved the launcher on, so Settings always opened.
+- **Test 77:** `phone_picture_app.py` (`launcher_exit`) copies Weather's `exit_app` → `^` link onto the picture app's launcher state, so the pack now carries the launcher too (4 files, `vicerpf mod check` 0 errors). **Result (probe84, pack `coop_menu5`):** Co-op opened **three times in one phone session**, closed by EXIT in between. Select on Host and Join reached the mod on the third opening, Settings opened afterwards, and all 7 test.ps1 steps passed.
+
+Next: live text (a binding the phone redraws), and joining from the phone.
