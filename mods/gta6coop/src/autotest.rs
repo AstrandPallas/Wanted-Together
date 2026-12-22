@@ -20,7 +20,10 @@
 //! It hosts as the settings say (port and session code): the script reads
 //! them from `settings.txt` for the bot. The file has one setting a line
 //! (all optional): `world_minutes 10` (to get into the world), `join_minutes 10` (for the
-//! bot to join), `minutes 30` (for the whole test).
+//! bot to join), `minutes 30` (for the whole test), and any number of
+//! `run COMMAND` lines (`run objects booms on`), run once the bot is here:
+//! the experimental switches are off otherwise. They are kept in
+//! `extras.txt` like any switch; the script puts that file back.
 //!
 //! Some steps need a player who moves (riding along needs a car); those are
 //! skipped, and say so. The judging is [`judge`], which knows nothing of the
@@ -58,11 +61,13 @@ pub struct Plan {
     pub world_wait: Duration,
     pub join_wait: Duration,
     pub total: Duration,
+    /// Commands run once the bot is here, as typed after `mod coop`.
+    pub runs: Vec<Vec<String>>,
 }
 
 impl Default for Plan {
     fn default() -> Plan {
-        Plan { world_wait: Duration::from_secs(600), join_wait: Duration::from_secs(600), total: Duration::from_secs(1800) }
+        Plan { world_wait: Duration::from_secs(600), join_wait: Duration::from_secs(600), total: Duration::from_secs(1800), runs: Vec::new() }
     }
 }
 
@@ -77,6 +82,7 @@ pub fn parse_plan(text: &str) -> Plan {
             "world_minutes" => p.world_wait = mins().unwrap_or(p.world_wait),
             "join_minutes" => p.join_wait = mins().unwrap_or(p.join_wait),
             "minutes" => p.total = mins().unwrap_or(p.total),
+            "run" => p.runs.push(line.split_whitespace().skip(1).map(str::to_owned).collect()),
             _ => {}
         }
     }
@@ -116,6 +122,9 @@ pub struct Look<'a> {
     pub their_car: Option<Guid>,
     pub their_car_pos: Option<Vector3>,
     pub counts: &'a Counts,
+    /// Explosions and fires made here for the guest, this game run.
+    pub booms_made: u64,
+    pub fires_made: u64,
 }
 
 /// What one step of the tour showed.
@@ -150,13 +159,12 @@ pub struct Tally {
     pub fire_asks: u32,
     /// The nearest of those to this player, metres on the ground.
     pub ask_near: Option<f32>,
-    /// What the game made of them, once a feature counts it: explosions and
-    /// fires made for the guest this step. `None` while no feature reports
-    /// one (judged on arrival only). To tighten the check, fill these in
-    /// [`Tally::sample`] from a counter in [`Counts`] (as a delta from the
-    /// step's start, like `shots`).
+    /// Explosions and fires the game made for the guest this step. `None`
+    /// before the step's first frame.
     pub booms_made: Option<u64>,
     pub fires_made: Option<u64>,
+    /// The two counters at the step's first frame.
+    made_start: Option<(u64, u64)>,
     pub counts_start: Counts,
     pub counts_end: Counts,
     pub ped_start: Option<Guid>,
@@ -172,6 +180,9 @@ impl Tally {
         self.frames += 1;
         self.counts_end = look.counts.clone();
         self.ped_end = look.stand_in;
+        let (booms, fires) = *self.made_start.get_or_insert((look.booms_made, look.fires_made));
+        self.booms_made = Some(look.booms_made.saturating_sub(booms));
+        self.fires_made = Some(look.fires_made.saturating_sub(fires));
         if look.them_age.is_some_and(|a| a < Duration::from_secs(1)) {
             self.fresh += 1;
         }
@@ -489,6 +500,7 @@ impl AutoTest {
             Phase::Hosting { since } => {
                 if look.connected {
                     dlog!(Info, "autotest", "the bot is here: waiting for its tour");
+                    want.extend(self.plan.runs.iter().cloned().map(Want::Command));
                     self.phase = Phase::Running;
                 } else if now.duration_since(*since) >= self.plan.join_wait {
                     let why = format!("the bot never joined in {} min", self.plan.join_wait.as_secs() / 60);
@@ -714,6 +726,8 @@ mod tests {
         assert_eq!(p.join_wait, Duration::from_secs(120));
         assert_eq!(p.total, Plan::default().total, "0 is not a length");
         assert_eq!(parse_plan(""), Plan::default());
+        let p = parse_plan("run objects booms on\nrun\nrun objects fires on");
+        assert_eq!(p.runs, vec![vec!["objects", "booms", "on"], vec!["objects", "fires", "on"]], "an empty run is no command");
     }
 
     #[test]
@@ -749,6 +763,30 @@ mod tests {
         steps.iter_mut().find(|t| t.name == "fire ask").unwrap().fire_asks = 0;
         steps.iter_mut().find(|t| t.name == "boom ask").unwrap().fire_asks = 1;
         assert_eq!(at("fire ask", &steps), Verdict::Fail);
+    }
+
+    #[test]
+    fn what_was_made_is_counted_from_the_steps_first_frame() {
+        let counts = Counts::default();
+        let look = |booms_made, fires_made| Look {
+            me: None,
+            protagonist: true,
+            connected: true,
+            them: None,
+            them_age: None,
+            stand_in: None,
+            stand_in_pos: None,
+            their_car: None,
+            their_car_pos: None,
+            counts: &counts,
+            booms_made,
+            fires_made,
+        };
+        let mut t = tally("boom ask");
+        t.sample(&look(4, 7));
+        assert_eq!((t.booms_made, t.fires_made), (Some(0), Some(0)), "made before the step");
+        t.sample(&look(5, 7));
+        assert_eq!((t.booms_made, t.fires_made), (Some(1), Some(0)));
     }
 
     #[test]

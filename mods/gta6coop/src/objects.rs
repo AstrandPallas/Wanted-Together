@@ -854,6 +854,15 @@ impl Objects {
         }
     }
 
+    /// Explosions and fires made here for the guest, this game run.
+    pub fn booms_made(&self) -> u64 {
+        self.counts.booms_made
+    }
+
+    pub fn fires_made(&self) -> u64 {
+        self.hazards.made()
+    }
+
     fn forget_host(&mut self) {
         for g in std::mem::take(&mut self.tracked).into_keys() {
             self.ids.release(g);

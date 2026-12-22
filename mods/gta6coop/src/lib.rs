@@ -469,6 +469,8 @@ fn auto_frame(m: &Mod, c: &mut Coop) {
         their_car,
         their_car_pos: their_car.and_then(|g| world::coords(m, g)),
         counts: &c.partner.counts,
+        booms_made: c.features.objects.booms_made(),
+        fires_made: c.features.objects.fires_made(),
     };
     let events = std::mem::take(&mut c.auto_events);
     let wants = c.auto.step(m, &look, &events);

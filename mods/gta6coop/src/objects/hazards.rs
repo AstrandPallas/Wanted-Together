@@ -34,7 +34,8 @@
 //! None of these natives is confirmed in this build. Argument shapes are the
 //! catalogue's (`vendor/larp-mod-api/src/catalog.rs`); what they mean is
 //! GTA V's, except `START_SCRIPT_FIRE` (`v f q f i`, read as RDR2's tail:
-//! place, size, sound set, strength, flags: a guess). First answers are
+//! place, size, a name as the game's own string object or null, strength,
+//! flags: a guess). First answers are
 //! logged; nonsense switches the part off for the game run.
 
 use std::collections::HashMap;
@@ -683,8 +684,11 @@ impl Hazards {
             return false;
         }
         let size = started_size(scale);
-        // An empty sound set name, not a null pointer.
-        let r = nat!(m, START_SCRIPT_FIRE, &Args::new().vector(v3(pos)).float(size).str("").float(START_STRENGTH).int(0));
+        // The third argument is one of the game's own string objects (it reads
+        // flags at +0x14 and the text at +0x28), never a C string: a plain ""
+        // had it hash stray memory, and the game froze (2026-12-22). Null is
+        // the case the handler checks for: no name, hash 0.
+        let r = nat!(m, START_SCRIPT_FIRE, &Args::new().vector(v3(pos)).float(size).u64(0).float(START_STRENGTH).int(0));
         self.first(START, "START_SCRIPT_FIRE", || format!("{:x?} (size {size})", r.map(|r| r.0[0])));
         if r.is_none() {
             self.break_starter(m, "START_SCRIPT_FIRE could not be called".into());
@@ -929,6 +933,11 @@ impl Hazards {
         if ui.toggle("Share fires and projectiles (experimental)", &mut self.on) {
             dlog!(Info, "objects", "fires and projectiles switched {} from the menu", if self.on { "on" } else { "off" });
         }
+    }
+
+    /// The guest's fires started here, this game run.
+    pub fn made(&self) -> u64 {
+        self.counts.made
     }
 
     pub fn describe(&self) -> String {

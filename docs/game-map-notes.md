@@ -84,6 +84,17 @@ alphabetical order of their real names. An unnamed handler between `SET_VEHICLE_
 slots narrow it down. This only works inside one run: the runs overlap, so a name can't be searched for
 across the whole game. Names starting with `_` are made up and may be out of order.
 
+### Text arguments can be the game's own string objects
+
+A `q` slot that looks like a name may want the game's string object (flags at +0x14, text at +0x28),
+not a C string. `START_SCRIPT_FIRE` (title+0x3c170a0) does. Given a plain `""` (2026-12-22) it returned
+0, no frame began after it, and the game's watchdog ended it 30 s later. The handler takes null as
+"no name". Look at the handler before passing `Args::str`.
+
+A crash at larp-image+0x29e0880 (`mov [0], ...`) is that watchdog: the game **froze** about 30 s
+earlier. The stacks of every thread are in the game's stderr (`bot-logs\auto-game-errors.txt`) after
+"no frame begun for 20 s".
+
 ### Natives not used yet that may help later
 
 - `GET_SAFE_COORD_FOR_PED (v i q i)`: used by bring and catch-up (2026-12-18). The planned spot 2 m

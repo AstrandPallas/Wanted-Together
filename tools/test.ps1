@@ -366,7 +366,12 @@ if ($Auto) {
         $askFile = Join-Path $dataDir "autotest.txt"
         $resultFile = Join-Path $dataDir "autotest-result.txt"
         Remove-Item -Path $resultFile -ErrorAction SilentlyContinue
-        Set-Content -Path $askFile -Value @("world_minutes $WorldMinutes", "join_minutes $WorldMinutes", "minutes $AutoMinutes") -Encoding ascii
+        Set-Content -Path $askFile -Value @("world_minutes $WorldMinutes", "join_minutes $WorldMinutes", "minutes $AutoMinutes", "run objects booms on", "run objects fires on") -Encoding ascii
+        # The test turns experimental switches on, and the mod keeps switches in
+        # extras.txt: that file is put back (or removed, if there was none)
+        # once the game is closed.
+        $extras = Join-Path $dataDir "extras.txt"
+        $extrasWas = if (Test-Path $extras) { [IO.File]::ReadAllBytes($extras) } else { $null }
 
         # The bot: keeps trying to join until the game hosts.
         $botLogs = Join-Path $root "bot-logs"
@@ -444,6 +449,7 @@ if ($Auto) {
         if (-not $botProc.HasExited) { Stop-Process -Id $botProc.Id -Force -ErrorAction SilentlyContinue }
         Remove-Item -Path $askFile -ErrorAction SilentlyContinue
         Start-Sleep -Seconds 3
+        if ($null -ne $extrasWas) { [IO.File]::WriteAllBytes($extras, $extrasWas) } else { Remove-Item -Path $extras -ErrorAction SilentlyContinue }
 
         $autoBotLog = Get-ChildItem -Path $botLogs -Filter "coop-bot-*.log" -ErrorAction SilentlyContinue | Where-Object { $_.LastWriteTime -ge $started } | Sort-Object LastWriteTime -Descending | Select-Object -First 1
         $botCode = if ($botProc.HasExited) { $botProc.ExitCode } else { "killed" }
@@ -629,7 +635,8 @@ if ($Log) {
             $logStart = [datetime]::ParseExact($Matches[1], "yyyy-MM-ddTHH:mm:ss", [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::AssumeUniversal -bor [Globalization.DateTimeStyles]::AdjustToUniversal)
         }
         if (Test-Path $CrashLog) {
-            $entries = ((Get-Content -Path $CrashLog -Raw) -split "(\r?\n){2,}") | Where-Object { $_ -match "unix time (\d+)" }
+            # Each entry starts with its "unix time" line; nothing else parts them.
+            $entries = ((Get-Content -Path $CrashLog -Raw) -split "(?m)(?=^unix time \d+)") | Where-Object { $_ -match "unix time (\d+)" }
             $last = $entries | Select-Object -Last 1
             if ($last -and $last -match "unix time (\d+)") {
                 $crashAt = ([datetime]"1970-01-01T00:00:00Z").ToUniversalTime().AddSeconds([double]$Matches[1])
