@@ -741,7 +741,9 @@ impl Session {
         };
         let mut packets = 0;
         let mut batch: Vec<Ent> = Vec::new();
-        for e in ents.iter().take(MAX_ENTS) {
+        // An impossible entity (a NaN anywhere) would make the whole packet
+        // unreadable on the guest: it is left out here.
+        for e in ents.iter().filter(|e| e.is_sane()).take(MAX_ENTS) {
             batch.push(e.clone());
             if encode(&Msg::Ents {
                 round,
@@ -791,7 +793,7 @@ impl Session {
         };
         let mut packets = 0;
         let mut batch: Vec<Prop> = Vec::new();
-        for p in props.iter().take(MAX_PROPS) {
+        for p in props.iter().filter(|p| p.is_sane()).take(MAX_PROPS) {
             batch.push(p.clone());
             if encode(&Msg::Props { round, props: batch.clone() }).len() > MAX_PACKET {
                 let last = batch.pop().expect("just pushed");
@@ -1799,6 +1801,8 @@ fn take_hazards(s: &mut Shared, round: u32, mut hazards: Vec<Hazard>) {
     let seen: std::collections::HashSet<u16> = s.hazards.iter().filter(|(r, _)| *r == round).flat_map(|(_, b)| b.iter().map(|h| h.id)).collect();
     let had_round = s.hazards.iter().any(|(r, _)| *r == round);
     hazards.retain(|h| !seen.contains(&h.id));
+    // A round is at most MAX_HAZARDS across all its packets.
+    hazards.truncate(MAX_HAZARDS.saturating_sub(seen.len()));
     if hazards.is_empty() && had_round {
         return;
     }
@@ -1822,6 +1826,8 @@ fn take_doors(s: &mut Shared, round: u32, mut doors: Vec<Door>) {
     let seen: std::collections::HashSet<_> = s.doors.iter().filter(|(r, _)| *r == round).flat_map(|(_, b)| b.iter().map(key)).collect();
     let had_round = s.doors.iter().any(|(r, _)| *r == round);
     doors.retain(|d| !seen.contains(&key(d)));
+    // A round is at most MAX_DOORS across all its packets.
+    doors.truncate(MAX_DOORS.saturating_sub(seen.len()));
     if doors.is_empty() && had_round {
         return;
     }

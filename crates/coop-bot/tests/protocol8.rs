@@ -319,7 +319,7 @@ fn impossible_new_entity_fields_are_dropped_on_the_way() {
 /// as a number: the guest drops the whole packet, and with it every sane
 /// entity that shared it. Pins today's behaviour.
 #[test]
-fn a_nan_aim_loses_its_whole_packet_of_entities() {
+fn a_nan_aim_is_left_out_and_its_packet_still_arrives() {
     let good = Ent { id: 1, kind: ent::PED, model: 1, ..Ent::default() };
     let nan = Ent { id: 2, aim: Some([f32::NAN, 0.0, 0.0]), ..good.clone() };
     assert!(!nan.is_sane());
@@ -327,16 +327,13 @@ fn a_nan_aim_loses_its_whole_packet_of_entities() {
     assert!(String::from_utf8_lossy(&encode(&msg)).contains("null"));
     assert_eq!(decode(&encode(&msg)), None, "the packet does not read back");
     let (host, guest) = connected();
-    assert_eq!(host.send_ents(1, &[good.clone(), nan]), 1, "sent, NaN and all");
-    host.send_ents(2, std::slice::from_ref(&good));
+    assert_eq!(host.send_ents(1, &[good.clone(), nan]), 1, "sent without the NaN one");
     let mut got = Vec::new();
     assert!(until(|| {
         got.extend(guest.take_ents());
         !got.is_empty()
     }));
-    std::thread::sleep(Duration::from_millis(100));
-    got.extend(guest.take_ents());
-    assert_eq!(got, vec![(2, vec![good])], "round 1, with its sane entity, never arrived");
+    assert_eq!(got, vec![(1, vec![good])], "round 1 arrives with its sane entity");
 }
 
 // ------------------------------------------------------------ a raw peer
@@ -427,7 +424,7 @@ fn impossible_hazards_from_a_bad_host_are_dropped() {
 /// batches). This test pins today's behaviour: if coop-net starts cutting a
 /// round across its parts, flip the last assertion.
 #[test]
-fn a_round_split_by_a_bad_host_is_not_cut_to_the_most() {
+fn a_round_split_by_a_bad_host_is_cut_to_the_most() {
     let short = |id: u16| Hazard { id, kind: hazard::FIRE, pos: [0.0; 3], scale: 0.0, ..Hazard::default() };
     let most: Vec<Hazard> = (1..=MAX_HAZARDS as u16).map(short).collect();
     assert!(encode(&Msg::Hazards { round: 0, hazards: most }).len() > MAX_PACKET, "MAX_HAZARDS of the shortest hazards do not fit one packet");
@@ -437,7 +434,7 @@ fn a_round_split_by_a_bad_host_is_not_cut_to_the_most() {
     }
     h.settle();
     let n: usize = h.guest.take_hazards().iter().filter(|(r, _)| *r == 2).map(|(_, b)| b.len()).sum();
-    assert_eq!(n, 48, "today: every part is kept, {n} hazards in a round of at most {MAX_HAZARDS}");
+    assert_eq!(n, MAX_HAZARDS, "a round keeps at most {MAX_HAZARDS} across its packets, not {n}");
 }
 
 #[test]
