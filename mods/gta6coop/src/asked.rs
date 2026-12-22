@@ -11,10 +11,6 @@
 //! Game-frame code only, but kept behind a mutex so a test thread or another
 //! fiber can't tear it.
 
-// `objects` calls `note` and the crowd calls `near`: until both branches
-// are merged one of them looks unused.
-#![allow(dead_code)]
-
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 

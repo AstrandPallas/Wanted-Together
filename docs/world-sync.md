@@ -43,6 +43,11 @@ Guest to host: `State` (own ped), `Impact` (a hit on a host copy), `Collect` (as
 
 ### Gaps worth closing, most visible first
 
+All seven are built (protocol 8), each behind an experimental switch, and none is tried in the game
+yet. [testing-world-sync.md](testing-world-sync.md) is the two-player check. Not done: lights,
+indicators and horn are applied on the guest but not read on the host (no native found); wind
+direction is not sent (no reader); projectiles are sent but not drawn.
+
 1. **The guest's own world changes don't reach the host.** Explosions, grenades and rockets the guest
    causes are not sent (`objects.rs` notes this). Send them as a request, the host plays them for real,
    and the result comes back the usual way.
