@@ -674,3 +674,11 @@ Still to do: build the rows ourselves instead of copying Settings' (right now th
   **Result:** the Co-op tile opens a native phone screen with "Co-op / Play with friends", "Host a session", "Join a session", a "Players" section and two rows. It has the phone's own focus frame and SELECT/BACK prompts, and no crash.
 
 Next: see the CELLPHONE events the rows send and act on them in the mod; change a row's text while the screen is open (live text, such as player names); then turn the research probes (Tests 40–64) off.
+
+## Test 66: the Co-op menu's rows reach the mod
+
+While the phone is out, `evtrace::catch_events` keeps an execute watch (DR0) on the game's event sender (game+0x1b96760) in every thread. The sender's third word is the event's hash, which goes into a ring that `phone.rs` reads each tick. `CoopChoice::of_event` maps `COOP_HOST`, `COOP_JOIN`, `COOP_PLAYER_1` and `COOP_INVITE` to the menu's rows. `lib.rs` acts on them in normal play: Host starts hosting, Players and Invite show the status, and Join says the phone can't type an address yet. The probe's own presses aren't acted on, so the probe never hosts for real.
+
+The probe now taps real keys (Enter, then Down and Enter) in the game's window, and only while the game's window is in front. **Result (probe73, 2026-12-22):** the watch went on 188 threads. Enter on "Host a session" reached the mod as `COOP_HOST` 0.26 s later, and Down then Enter reached it as `COOP_JOIN`. The phone script ignores these hashes: the menu stays up, with the focus frame on "Join a session" (`probe-shot-coop-after.png`), and Back and Settings still work afterwards. All 7 test.ps1 steps passed.
+
+Next: live text (show players, the session state after Host), a way to join from the phone, and turning the research probes off.

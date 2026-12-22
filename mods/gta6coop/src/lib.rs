@@ -408,6 +408,16 @@ fn tick(m: &Mod, menu: &mut Menu, typing: &mut Option<Typing>) {
         let status = status_short(c);
         let free = c.me_state.as_ref().is_some_and(|s| s.activity == coop_net::activity::FREE && !s.scene && !s.dead);
         c.phone.tick(m, menu, c.settings.phone_app, c.settings.phone_screen, &status, free);
+        for choice in c.phone.take_choices() {
+            let result = match choice {
+                phone::CoopChoice::Host => run(m, Action::Host { port: None, code: None }),
+                phone::CoopChoice::Players | phone::CoopChoice::Invite => run(m, Action::Status),
+                phone::CoopChoice::Join => Err("Joining from the phone needs your partner's address, which the phone can't type yet: join from the Co-op menu".into()),
+            };
+            let text = result.unwrap_or_else(|e| e);
+            dlog!(Info, "phone", "Co-op menu {choice:?} -> {}", text.lines().next().unwrap_or(""));
+            m.notify(text.lines().next().unwrap_or(""), 8_000);
+        }
     }
     for action in actions {
         dlog!(Info, "menu", "{action:?}");

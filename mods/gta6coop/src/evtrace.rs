@@ -10,7 +10,7 @@
 //! addresses on the stack) and the reporter logs it. Everything is undone
 //! after a few minutes.
 
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
 use crate::debug::dlog;
 use crate::vicehook;
@@ -36,6 +36,16 @@ static EXEC: AtomicBool = AtomicBool::new(false);
 /// Per hit in that mode: the event's 24 bytes and the thread's game TLS
 /// field at +0x1478 (the sender branches on it; u64::MAX for no block).
 static EVT: [[AtomicU64; 4]; HITS] = [const { [const { AtomicU64::new(0) }; 4] }; HITS];
+/// The catcher (`catch_events`): the same execute watch on the sender, kept
+/// while the phone is out, noting only each event's hash.
+static CATCHING: AtomicBool = AtomicBool::new(false);
+static HANDLER: AtomicBool = AtomicBool::new(false);
+/// Caught hashes, a ring of `CAUGHT_LEN`; `CAUGHT_N` counts every one.
+const CAUGHT_LEN: usize = 64;
+static CAUGHT: [AtomicU32; CAUGHT_LEN] = [const { AtomicU32::new(0) }; CAUGHT_LEN];
+static CAUGHT_N: AtomicUsize = AtomicUsize::new(0);
+/// Hashes handed out by `take_caught` so far.
+static TAKEN: AtomicUsize = AtomicUsize::new(0);
 const EFLAGS_AT: usize = 0x44;
 const RESUME_FLAG: u32 = 0x1_0000;
 
@@ -114,6 +124,45 @@ pub fn start_sender_watch(sender: usize) {
         EXEC.store(true, Ordering::Release);
         watch(1, "send CELLPHONE events: open a stock app, then press the Co-op tile");
     });
+}
+
+/// Catches every `CELLPHONE` event the game sends while `on` (the phone
+/// is out): a press on a native screen's row sends its HashParameter
+/// this way (the Co-op menu's rows send `COOP_HOST` and the like). The
+/// watch goes on every thread on the first call with `on` and comes off
+/// with `on` false; calls that change nothing do nothing.
+pub fn catch_events(on: bool, sender: usize) {
+    if STARTED.load(Ordering::Relaxed) || CATCHING.load(Ordering::Relaxed) == on {
+        return;
+    }
+    CATCHING.store(on, Ordering::Relaxed);
+    let _ = std::thread::Builder::new().name("evcatch".into()).spawn(move || {
+        if on {
+            WATCHED[0].store(sender, Ordering::Relaxed);
+            EXEC.store(true, Ordering::Release);
+            if !HANDLER.swap(true, Ordering::Relaxed) {
+                // SAFETY: the handler acts only on single-step exceptions our
+                // watches raised (DR6 says which) and changes only the debug
+                // registers and RF.
+                unsafe { AddVectoredExceptionHandler(1, on_step) };
+            }
+            ARMED.store(true, Ordering::Release);
+            let threads = set_all(true);
+            dlog!(Info, "evtrace", "phone events: catching CELLPHONE events in {threads} thread(s)");
+        } else {
+            ARMED.store(false, Ordering::Release);
+            let threads = set_all(false);
+            dlog!(Info, "evtrace", "phone events: no longer caught ({threads} thread(s) cleared, {} caught in all)", CAUGHT_N.load(Ordering::Relaxed));
+        }
+    });
+}
+
+/// The event hashes caught since the last call, oldest first.
+pub fn take_caught() -> Vec<u32> {
+    let n = CAUGHT_N.load(Ordering::Acquire);
+    let from = TAKEN.swap(n, Ordering::Relaxed).max(n.saturating_sub(CAUGHT_LEN));
+    // A slot still 0 was being written as we read: that event is lost.
+    (from..n).map(|i| CAUGHT[i % CAUGHT_LEN].swap(0, Ordering::Acquire)).filter(|&h| h != 0).collect()
 }
 
 fn run() {
@@ -311,6 +360,16 @@ extern "system" fn on_step(pointers: *const usize) -> i32 {
         if !ARMED.load(Ordering::Acquire) {
             // Late: clear this thread's watches on the way out.
             std::ptr::write_unaligned(context.add(DR7_AT) as *mut u64, 0);
+            return CONTINUE_EXECUTION;
+        }
+        if CATCHING.load(Ordering::Relaxed) {
+            // The event's hash is its third word.
+            let ev = std::ptr::read_unaligned(context.add(0xB8) as *const u64) as usize;
+            if crate::glass::readable(ev, 24) {
+                let hash = std::ptr::read_unaligned((ev + 8) as *const u32);
+                let i = CAUGHT_N.fetch_add(1, Ordering::AcqRel);
+                CAUGHT[i % CAUGHT_LEN].store(hash, Ordering::Release);
+            }
             return CONTINUE_EXECUTION;
         }
         let n = HIT_COUNT.fetch_add(1, Ordering::Relaxed);

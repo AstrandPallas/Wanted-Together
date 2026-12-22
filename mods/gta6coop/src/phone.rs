@@ -428,9 +428,34 @@ const PHONE_HASHES: [u32; PHONE_CONTROLS.len()] = phone_hashes();
 /// The natives the app calls, to check against the game at load.
 pub const NATIVES: &[(&str, u64)] = &[("DISABLE_CONTROL_ACTION", n::DISABLE_CONTROL_ACTION), ("IS_CONTROL_PRESSED", n::IS_CONTROL_PRESSED)];
 
+/// A row of the Co-op app's native menu (`tools/rpf/phone_picture_app.py`
+/// names the CELLPHONE event each row sends when it is selected).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CoopChoice {
+    Host,
+    Join,
+    Players,
+    Invite,
+}
+
+impl CoopChoice {
+    /// The row whose select event is `hash`, if it is one of ours.
+    pub fn of_event(hash: u32) -> Option<CoopChoice> {
+        match hash {
+            h if h == joaat("COOP_HOST") => Some(CoopChoice::Host),
+            h if h == joaat("COOP_JOIN") => Some(CoopChoice::Join),
+            h if h == joaat("COOP_PLAYER_1") => Some(CoopChoice::Players),
+            h if h == joaat("COOP_INVITE") => Some(CoopChoice::Invite),
+            _ => None,
+        }
+    }
+}
+
 /// The co-op app on the phone, across ticks.
 #[derive(Default)]
 pub struct Phone {
+    /// Rows selected in the Co-op app's native menu, for the mod to act on.
+    choices: Vec<CoopChoice>,
     vise: Option<Vise>,
     next_try: u64,
     /// Why there is no app, as logged last (to log each reason once).
@@ -491,6 +516,12 @@ impl Phone {
         self.auto = p;
     }
 
+    /// The Co-op menu rows selected since the last call. The unattended
+    /// probe's presses are kept to itself (they would host for real).
+    pub fn take_choices(&mut self) -> Vec<CoopChoice> {
+        std::mem::take(&mut self.choices)
+    }
+
     /// `free`: this player stands in the world, free roaming (for the
     /// unattended phone probe).
     pub fn tick(&mut self, m: &Mod, menu: &mut Menu, wanted: bool, custom: Option<[u16; 4]>, status: &str, free: bool) {
@@ -514,9 +545,27 @@ impl Phone {
         if self.vise.is_none() {
             return;
         }
+        // The phone's own events (a row's select among them) while it is out.
+        let out = self.vise.as_ref().is_some_and(Vise::is_open);
+        if let Some(sender) = crate::uibind::phone_event_sender() {
+            crate::evtrace::catch_events(out, sender);
+        }
+        let mut chosen = Vec::new();
+        for hash in crate::evtrace::take_caught() {
+            match CoopChoice::of_event(hash) {
+                Some(c) => {
+                    dlog!(Info, "phone", "Co-op menu: {c:?} was selected (CELLPHONE {hash:#x})");
+                    chosen.push(c);
+                }
+                None => dlog!(Info, "phone", "phone event CELLPHONE {hash:#x}"),
+            }
+        }
         if self.auto.active() {
-            let open = self.vise.as_ref().is_some_and(Vise::is_open);
-            let want = self.auto.step(free, open, self.uibind.settings_up());
+            let open = out;
+            let want = self.auto.step(free, open, self.uibind.settings_up(), &chosen);
+            if let Some(key) = want.key {
+                crate::phoneprobe::press_key(key);
+            }
             for control in want.hold {
                 crate::phoneprobe::hold(m, control);
             }
@@ -532,6 +581,8 @@ impl Phone {
                     Err(e) => dlog!(Warn, "phoneprobe", "the phone event can't be sent: {e}"),
                 }
             }
+        } else {
+            self.choices.extend(chosen);
         }
         if let (Some(v), Some(tile)) = (self.vise.as_ref(), self.picture_app) {
             let mut opened = 0;
