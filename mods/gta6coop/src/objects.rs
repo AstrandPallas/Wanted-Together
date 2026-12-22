@@ -21,7 +21,10 @@
 //! counts it as theirs), `ADD_EXPLOSION` when there is no stand-in. It books
 //! it first, so its own watcher does not send it back as a `Boom`, and it
 //! makes nothing where one of its own is already going off (the guest's
-//! copy of a car the host blew up, say).
+//! copy of a car the host blew up, say). The guest notes each place it asks
+//! about for the crowd ([`crate::asked`], [`asked_boom_reach`] round it for
+//! 3 s), so the hurt its own blast did to copies of the host's people and
+//! cars is not reported as well: the host's real blast decides.
 //!
 //! **Fires and projectiles** (off by default, experimental: `hazards.rs`).
 //!
@@ -168,6 +171,21 @@ const BOOM_REAL: f32 = 1.0;
 /// guest's made on the host) is booked this long: the watcher sees it go off
 /// a frame or more later, and must not send it back.
 const BOOM_PLAYED_FOR: Duration = Duration::from_secs(3);
+/// How far round the guest's own explosion, asked of the host, the crowd
+/// sends no `Impact` for copies hurt ([`crate::asked`]), and for how long:
+/// the guest's blast has hurt them already, the host's real one decides.
+const ASKED_BOOM_M: f32 = 10.0;
+const ASKED_BIG_BOOM_M: f32 = 16.0;
+const ASKED_BOOM_HOLD: Duration = Duration::from_secs(3);
+/// Explosion types (GTA V's numbering, a guess for this build) that reach
+/// further: tank shell, car, plane, petrol pump, boat, ship, truck, train,
+/// blimp, tanker, plane rocket, gas tank.
+const BIG_BOOMS: &[i32] = &[5, 7, 8, 9, 15, 16, 17, 26, 29, 31, 32, 34];
+
+/// How far an explosion of `kind` (-1: not named) is noted round.
+fn asked_boom_reach(kind: i32) -> f32 {
+    if BIG_BOOMS.contains(&kind) { ASKED_BIG_BOOM_M } else { ASKED_BOOM_M }
+}
 
 /// Places where something (an explosion, a fire) was sent, played or asked
 /// for, each until a time: one seen again there before then is the same.
@@ -602,6 +620,9 @@ impl Objects {
                 self.counts.booms_sent += u64::from(sent);
                 dlog!(Info, "objects", "an explosion (type {kind}) at {} found in {calls} looks{}", crate::debug::a3(boom.pos), if sent { ": sent to the guest" } else { " [not sent]" });
             } else {
+                // Noted before sending, sent or not: the guest's blast hurt
+                // copies of the host's people and cars here already.
+                crate::asked::note(boom.pos, asked_boom_reach(kind), ASKED_BOOM_HOLD);
                 let sent = f.session.send_boom_ask(&boom);
                 self.counts.booms_asked += u64::from(sent);
                 dlog!(Info, "objects", "this player's own explosion (type {kind}) at {} found in {calls} looks{}", crate::debug::a3(boom.pos), if sent { ": asked the host to make it" } else { " [not sent]" });
@@ -1297,6 +1318,15 @@ mod tests {
 
     fn g(n: u64) -> Guid {
         Guid { low: n, high: 7 }
+    }
+
+    #[test]
+    fn an_asked_explosion_is_noted_round_its_reach() {
+        assert_eq!(asked_boom_reach(0), ASKED_BOOM_M, "a grenade");
+        assert_eq!(asked_boom_reach(-1), ASKED_BOOM_M, "not named");
+        assert_eq!(asked_boom_reach(7), ASKED_BIG_BOOM_M, "a car");
+        const { assert!(ASKED_BIG_BOOM_M > ASKED_BOOM_M) };
+        assert!(ASKED_BOOM_HOLD >= BOOM_PLAYED_FOR);
     }
 
     #[test]
