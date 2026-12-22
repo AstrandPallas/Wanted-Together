@@ -14,6 +14,7 @@
 //! F8 (or `mod coop mark <note>`) marks a moment in both players' logs, and
 //! `mod coop dump` writes everything the mod knows into it.
 
+mod asked;
 mod autotest;
 mod commands;
 mod companion;
@@ -289,6 +290,7 @@ fn start_session(c: &mut Coop, s: Session) {
 }
 
 fn end_session(m: &Mod, c: &mut Coop, why: &str) {
+    asked::clear();
     if let Some(mut s) = c.session.take() {
         drain_trace(&s);
         dlog!(Info, "net", "session over ({why}) after {:.0} s; totals: {}", c.session_started.map_or(0.0, |t| t.elapsed().as_secs_f32()), stats_line(&s.stats(), s.send_errors()));
