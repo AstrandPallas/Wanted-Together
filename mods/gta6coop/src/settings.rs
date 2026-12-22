@@ -56,6 +56,11 @@ fn default_keys() -> (u32, u32) {
     if vicehook::active() { (vk::F1, vk::HOME) } else { (vk::F7, vk::F8) }
 }
 
+/// Following the host's rain and wind is experimental: off until switched on.
+const AIR_SYNC_DEFAULT: bool = false;
+// Checked when built: switching it on by default needs it tested first.
+const _: () = assert!(!AIR_SYNC_DEFAULT);
+
 /// What is kept between games, in `settings.txt` in the mod's data folder.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Settings {
@@ -66,6 +71,9 @@ pub(crate) struct Settings {
     pub(crate) port: u16,
     pub(crate) last_join: Option<String>,
     pub(crate) world_sync: bool,
+    /// As a guest, also follow the host's rain and wind (experimental, off
+    /// by default; see `sync.rs`).
+    pub(crate) air_sync: bool,
     pub(crate) log_level: Level,
     pub(crate) menu_key: u32,
     pub(crate) mark_key: u32,
@@ -301,6 +309,7 @@ impl Settings {
             port: s.get_parsed("port").filter(|p| *p != 0).unwrap_or(DEFAULT_PORT),
             last_join: s.get("last_join").map(str::to_owned).filter(|a| !a.is_empty()),
             world_sync: s.get_parsed("world_sync").unwrap_or(true),
+            air_sync: s.get_parsed("air_sync").unwrap_or(AIR_SYNC_DEFAULT),
             log_level: s.get("log_level").and_then(Level::parse).unwrap_or(Level::Debug),
             menu_key: s.get("menu_key").and_then(key_by_name).unwrap_or(default_keys().0),
             mark_key: s.get("mark_key").and_then(key_by_name).unwrap_or(default_keys().1),
@@ -345,6 +354,7 @@ impl Settings {
         s.set("port", self.port);
         s.set("last_join", self.last_join.clone().unwrap_or_default());
         s.set("world_sync", self.world_sync);
+        s.set("air_sync", self.air_sync);
         s.set("log_level", self.log_level.name());
         s.set("menu_key", key_name(self.menu_key));
         s.set("mark_key", key_name(self.mark_key));
@@ -376,13 +386,14 @@ impl Settings {
     /// For the log. The session code itself is left out.
     pub(crate) fn describe(&self) -> String {
         format!(
-            "name {:?}, role {}, session code {}, port {}, last join {:?}, follow host world {}, log level {}, menu key {}, mark key {}, interact key {}, ping key {}, hud {}, down at {} health, bleed out {} s, spectate {}, catch up {}, phone app {}, phone screen {}, companion_perschar {}, follow_strict_vodka {}; rules when hosting: {}",
+            "name {:?}, role {}, session code {}, port {}, last join {:?}, follow host world {}, host rain and wind {}, log level {}, menu key {}, mark key {}, interact key {}, ping key {}, hud {}, down at {} health, bleed out {} s, spectate {}, catch up {}, phone app {}, phone screen {}, companion_perschar {}, follow_strict_vodka {}; rules when hosting: {}",
             self.name,
             role_word(self.role),
             if self.code.is_empty() { "none" } else { "set" },
             self.port,
             self.last_join,
             self.world_sync,
+            on_off(self.air_sync),
             self.log_level.name(),
             key_name(self.menu_key),
             key_name(self.mark_key),

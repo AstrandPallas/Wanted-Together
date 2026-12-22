@@ -745,7 +745,7 @@ fn frame(m: &Mod, c: &mut Coop) {
         c.features.mission_sync.saw_save(extras.save);
         c.world.host_tick_with(m, session, rules, extras);
     } else if c.settings.world_sync {
-        c.world.guest_tick(m, partner.and_then(|p| p.world.as_ref()), local_scene);
+        c.world.guest_tick(m, partner.and_then(|p| p.world.as_ref()), local_scene, c.settings.air_sync);
     }
 
     if let Some(p) = partner {

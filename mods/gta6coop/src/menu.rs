@@ -206,8 +206,12 @@ pub(crate) fn build_menu(ui: &mut larp_mod_api::menu::Ui, c: &mut Coop, actions:
         ui.info("Your health", format!("{} of {} (down at {at})", s.health, s.max_health));
     }
     let features = &mut c.features;
+    let mut air = c.settings.air_sync;
     ui.submenu("Experimental (may stutter or crash)", |ui| {
         ui.info("Note", "off by default; both players should match");
+        if ui.toggle("Follow the host's rain and wind", &mut air) {
+            actions.push(Action::AirSync(air));
+        }
         for f in features.all() {
             if f.experimental() {
                 f.menu(ui, connected);

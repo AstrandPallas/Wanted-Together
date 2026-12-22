@@ -19,6 +19,12 @@
 //! direction (none falls between `GET_CURR_WEATHER_STATE` and
 //! `GET_WIND_SPEED`), so the host sends none; a guest given one sets it with
 //! the unnamed row that falls where `SET_WIND_DIRECTION` would (a guess).
+//!
+//! The guest's side of rain and wind is experimental and off by default
+//! (`air_sync` in `settings.txt`, `mod coop sync air on|off`, the menu's
+//! Experimental > "Follow the host's rain and wind"): with it off the guest
+//! never calls those natives, and turning it off gives back what was set.
+//! When the host stops sending one of them, the guest lets go of it too.
 
 use std::time::{Duration, Instant};
 
@@ -418,6 +424,24 @@ enum Step {
     Set(f32),
     /// Stop setting and give the value back to the game.
     GiveUp,
+    /// Nothing of the host's to follow (it sent none, or following rain and
+    /// wind is switched off): give back what this game had set.
+    LetGo,
+}
+
+/// The next [`Hold`] and what to do, with following rain and wind switched
+/// `on` or not, the host's `want` (`None`: it sent none, or none that makes
+/// sense) and this game's own reading `mine`.
+fn plan(hold: Hold, on: bool, want: Option<f32>, mine: Option<f32>, t: Tune) -> (Hold, Step) {
+    match want.filter(|_| on) {
+        Some(want) => next(hold, mine, want, t),
+        None => match hold {
+            Hold::Set { .. } => (Hold::Own { off: 0 }, Step::LetGo),
+            Hold::Own { .. } => (Hold::Own { off: 0 }, Step::Leave),
+            // Given up: let go of already.
+            Hold::Off => (Hold::Off, Step::Leave),
+        },
+    }
 }
 
 /// The next [`Hold`] and what to do, from this game's own reading `mine`
@@ -494,19 +518,23 @@ impl Air {
         (rain, wind)
     }
 
-    /// On the guest, after the host's blend is set: the host's rain and wind.
-    fn guest(&mut self, m: &Mod, w: &WorldState) {
-        if let Some(want) = w.rain.and_then(rain_of) {
-            let mine = rain_level(m).and_then(rain_of);
-            let (hold, step) = next(self.rain, mine, want, RAIN);
-            self.rain = Self::apply(m, "SET_RAIN", n::SET_RAIN, "rain", (self.rain, hold), step, mine, want, &mut self.rain_told);
-        }
-        if let Some(want) = w.wind.and_then(wind_of) {
-            let mine = wind_speed(m).and_then(wind_of);
-            let (hold, step) = next(self.wind, mine, want, WIND);
-            self.wind = Self::apply(m, "SET_WIND_SPEED", n::SET_WIND_SPEED, "wind", (self.wind, hold), step, mine, want, &mut self.wind_told);
-        }
+    /// On the guest, after the host's blend is set: the host's rain and wind,
+    /// when following them is switched `on`. Off, nothing is read or set, and
+    /// only what this game had set is given back.
+    fn guest(&mut self, m: &Mod, w: &WorldState, on: bool) {
+        let want = w.rain.and_then(rain_of).filter(|_| on);
+        let mine = want.and_then(|_| rain_level(m).and_then(rain_of));
+        let (hold, step) = plan(self.rain, on, want, mine, RAIN);
+        self.rain = Self::apply(m, "SET_RAIN", n::SET_RAIN, "rain", (self.rain, hold), step, mine, want, &mut self.rain_told);
+        let want = w.wind.and_then(wind_of).filter(|_| on);
+        let mine = want.and_then(|_| wind_speed(m).and_then(wind_of));
+        let (hold, step) = plan(self.wind, on, want, mine, WIND);
+        self.wind = Self::apply(m, "SET_WIND_SPEED", n::SET_WIND_SPEED, "wind", (self.wind, hold), step, mine, want, &mut self.wind_told);
+        // The guessed native is only ever called for a direction the host
+        // sent (none so far: see the top of this file), never at load or on
+        // release.
         if let Some(want) = w.wind_dir.and_then(dir_of)
+            && on
             && !self.dir_off
             && dir_due(self.dir, want)
         {
@@ -533,10 +561,20 @@ impl Air {
         (was, hold): (Hold, Hold),
         step: Step,
         mine: Option<f32>,
-        want: f32,
+        want: Option<f32>,
         told: &mut bool,
     ) -> Hold {
+        let Some(want) = want else {
+            if step == Step::LetGo {
+                call(m, hash, name, &Args::new().float(LET_GO));
+                dlog!(Info, "world", "nothing of the host's {what} to follow (it sent none, or following it is off): {name}({LET_GO}), this game's own again");
+                // The first comparison is logged again when it comes back.
+                *told = false;
+            }
+            return hold;
+        };
         match step {
+            Step::LetGo => hold,
             Step::Leave => {
                 if !*told && hold == (Hold::Own { off: 0 }) {
                     *told = true;
@@ -577,7 +615,8 @@ impl Air {
         }
     }
 
-    /// Gives this game's own rain and wind back, where they were set.
+    /// Gives this game's own rain and wind back, where they were set, and
+    /// starts the guest's side afresh (the host's readers are kept).
     fn release(&mut self, m: &Mod) {
         for (hold, name, hash) in [(self.rain, "SET_RAIN", n::SET_RAIN), (self.wind, "SET_WIND_SPEED", n::SET_WIND_SPEED)] {
             if matches!(hold, Hold::Set { .. }) {
@@ -587,9 +626,16 @@ impl Air {
         }
         if self.dir.is_some() {
             // No reading to put back, and no known way to let go of it: the
-            // game's next weather change moves it, or it stays.
+            // game's next weather change moves it, or it stays. The guessed
+            // native is not called here.
             dlog!(Info, "world", "the wind's direction stays where the host's was (no way to give it back is known)");
         }
+        *self = self.fresh();
+    }
+
+    /// The guest's side as new, with the host's readers as they are.
+    fn fresh(&self) -> Air {
+        Air { rain_read: self.rain_read, wind_read: self.wind_read, ..Air::default() }
     }
 }
 
@@ -772,8 +818,9 @@ impl WorldSync {
     }
 
     /// On the guest: applies the host's world once a second, unless this
-    /// game shows a cutscene (the story sets its own time for those).
-    pub fn guest_tick(&mut self, m: &Mod, host: Option<&WorldState>, local_scene: bool) {
+    /// game shows a cutscene (the story sets its own time for those). The
+    /// host's rain and wind are followed only with `air` on (experimental).
+    pub fn guest_tick(&mut self, m: &Mod, host: Option<&WorldState>, local_scene: bool, air: bool) {
         let Some(w) = host else { return };
         if local_scene || self.last.is_some_and(|t| t.elapsed() < WORLD_EVERY) {
             return;
@@ -795,7 +842,7 @@ impl WorldSync {
             dlog!(Debug, "world", "SET_CURR_WEATHER_STATE refused {}", weather_text(w.weather));
         }
         self.guest_date(m, w.date);
-        self.air.guest(m, w);
+        self.air.guest(m, w, air);
         if !self.held {
             self.held = true;
             dlog!(Info, "world", "following the host's time and weather: {w:?}; this game had {mine:?}");
@@ -814,6 +861,12 @@ impl WorldSync {
         }
         dlog!(Trace, "world", "applied {w:?}");
         self.applied = Some(*w);
+    }
+
+    /// On the guest, when following the host's rain and wind is switched
+    /// off: gives back what this game had set of them, and nothing else.
+    pub fn release_air(&mut self, m: &Mod) {
+        self.air.release(m);
     }
 
     /// Gives the clock and weather back to this game.
@@ -1020,6 +1073,51 @@ mod tests {
         assert_eq!(next(held, Some(8.6), 8.3, WIND).1, Step::Leave);
         assert_eq!(next(held, Some(8.0), 9.0, WIND).1, Step::Set(9.0));
         assert_eq!(next(Hold::Own { off: 0 }, Some(4.5), 5.0, WIND).1, Step::Leave);
+    }
+
+    #[test]
+    fn switched_off_nothing_is_set_and_what_was_set_is_let_go() {
+        // Off: the host's rain is never set, however long this game's differs.
+        let mut hold = Hold::default();
+        for _ in 0..10 {
+            let (h, step) = plan(hold, false, Some(1.0), None, RAIN);
+            assert_eq!(step, Step::Leave);
+            hold = h;
+        }
+        assert_eq!(hold, Hold::Own { off: 0 });
+        // On, it is set as before; switched off again, it is let go once.
+        let (h, _) = plan(hold, true, Some(1.0), Some(0.0), RAIN);
+        let (h, step) = plan(h, true, Some(1.0), Some(0.0), RAIN);
+        assert_eq!((h, step), (Hold::Set { to: 1.0, misses: 0 }, Step::Set(1.0)));
+        let (h, step) = plan(h, false, Some(1.0), Some(1.0), RAIN);
+        assert_eq!((h, step), (Hold::Own { off: 0 }, Step::LetGo));
+        assert_eq!(plan(h, false, Some(1.0), Some(1.0), RAIN), (Hold::Own { off: 0 }, Step::Leave));
+    }
+
+    #[test]
+    fn the_host_sending_none_lets_go_of_what_was_set() {
+        let held = Hold::Set { to: 8.0, misses: 2 };
+        assert_eq!(plan(held, true, None, Some(8.0), WIND), (Hold::Own { off: 0 }, Step::LetGo));
+        // Not set by this game: nothing to give back, and the count starts over.
+        assert_eq!(plan(Hold::Own { off: 1 }, true, None, Some(0.0), WIND), (Hold::Own { off: 0 }, Step::Leave));
+        // Given up: let go of already.
+        assert_eq!(plan(Hold::Off, true, None, None, WIND), (Hold::Off, Step::Leave));
+        // When it comes back, it waits [`OFF_FOR`] seconds again before setting.
+        let (h, step) = plan(Hold::Own { off: 0 }, true, Some(8.0), Some(0.0), WIND);
+        assert_eq!((h, step), (Hold::Own { off: 1 }, Step::Leave));
+    }
+
+    #[test]
+    fn release_starts_the_guest_side_afresh_and_keeps_the_host_readers() {
+        let mut air = Air { rain: Hold::Set { to: 0.4, misses: 0 }, wind: Hold::Off, rain_told: true, dir: Some(90.0), ..Air::default() };
+        air.rain_read.off = true;
+        let reader = air.rain_read;
+        // `release` itself needs the game; what it leaves behind is this.
+        air = air.fresh();
+        assert_eq!(air.rain, Hold::Own { off: 0 });
+        assert_eq!(air.wind, Hold::Own { off: 0 });
+        assert!(!air.rain_told && air.dir.is_none());
+        assert_eq!(air.rain_read, reader);
     }
 
     #[test]
