@@ -307,3 +307,21 @@ the game freezes and its watchdog ends it 30 s later. ViceHook's
 `spawnVehicle` uses it to find what it made, so the mod calls neither: it
 queues `CREATE_VEHICLE` / `CREATE_PED` and finds the entity in the listing
 above (`world::listed_near`). Seen 2026-12-23 with a real street replayed.
+
+## Asking for an object's door
+
+`GET_DOOR_FROM_ENTITY` (`00d31bce46639701`, body at 0x3ce29f0) turns a door
+object's place in the map into a short id and looks that up (0x135ee10). A
+door-like object with no place in the map has id 0, the lookup answers null
+and the native reads `[null + 0x22]`: the fault leaves the native lock held
+and the game freezes. Seen 2026-12-23, the first time doors were listed for
+real. `vicehook::door_can_be_asked` walks the same steps first.
+
+## A car at rest does not take a speed
+
+`SET_ENTITY_VELOCITY` on a car copy that has come to rest does nothing: it is
+not frozen, not static, has collision round it, and still reads 0 m/s. After
+`ACTIVATE_PHYSICS` it takes the speed. Measured 2026-12-23 over about 26,000
+frames of the host's cars, as the share of frames it really moved in when it
+should: `ACTIVATE_PHYSICS` 99%, `SET_ENTITY_DYNAMIC` 99%,
+`SET_VEHICLE_FORWARD_SPEED` 98% (few frames), none of them 38% (few frames).

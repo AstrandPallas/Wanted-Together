@@ -665,6 +665,10 @@ impl Doors {
 
     /// The door of `entity`, or `None`; `Err` when the native can't be called.
     fn door_of(&mut self, m: &Mod, entity: Guid) -> Result<Option<u64>, ()> {
+        // Asked about the wrong object the native freezes the game.
+        if crate::vicehook::active() && !crate::vicehook::door_can_be_asked(entity).ok_or(())? {
+            return Ok(None);
+        }
         let r = call(m, GET_DOOR_FROM_ENTITY, "GET_DOOR_FROM_ENTITY", &Args::new().guid(entity)).map(|r| r.0[0]);
         self.checks.first(Nat::DoorOf, || format!("{r:x?} for object {entity}"));
         let raw = r.ok_or(())?;

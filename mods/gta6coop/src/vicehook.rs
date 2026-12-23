@@ -99,6 +99,60 @@ pub fn game_base() -> Option<usize> {
     vh().and_then(|v| v.base).map(|f| f()).filter(|&b| b != 0)
 }
 
+/// `GET_DOOR_FROM_ENTITY`'s body in the game build this was read from: it
+/// names the four functions below by their distance, so the same bytes at the
+/// same place mean the same build.
+const DOOR_OF_AT: usize = 0x3ce_29f0;
+const DOOR_OF: [u8; 122] = [
+    0x56, 0x48, 0x83, 0xec, 0x50, 0x48, 0x8b, 0x01, 0x48, 0x8b, 0x49, 0x08, 0x48, 0x89, 0x44, 0x24,
+    0x20, 0x48, 0x89, 0x4c, 0x24, 0x28, 0x48, 0x85, 0xc0, 0x74, 0x54, 0x48, 0x8d, 0x4c, 0x24, 0x20,
+    0xe8, 0xbb, 0x91, 0x65, 0xfd, 0x48, 0x85, 0xc0, 0x74, 0x45, 0x48, 0x8d, 0x74, 0x24, 0x20, 0x48,
+    0x89, 0xc1, 0x48, 0x89, 0xf2, 0xe8, 0x46, 0x82, 0x5e, 0x01, 0xc5, 0xf8, 0x28, 0x06, 0x48, 0x8d,
+    0x74, 0x24, 0x38, 0x48, 0x8d, 0x4c, 0x24, 0x40, 0x48, 0x89, 0xf2, 0xc5, 0xf8, 0x29, 0x01, 0xe8,
+    0x2c, 0x2c, 0x65, 0x01, 0x48, 0x8b, 0x36, 0x48, 0x89, 0xf1, 0xe8, 0xc1, 0xc3, 0x67, 0xfd, 0xf6,
+    0x40, 0x22, 0x02, 0x75, 0x0c, 0x48, 0x89, 0xf1, 0xe8, 0xd3, 0x7b, 0xae, 0xfd, 0xeb, 0x02, 0x31,
+    0xf6, 0x48, 0x89, 0xf0, 0x48, 0x83, 0xc4, 0x50, 0x5e, 0xc3,
+];
+
+/// Whether `GET_DOOR_FROM_ENTITY` can be asked about `entity`: it reads what
+/// it knows of the entity's place in the map without looking whether there is
+/// any, and faults with the lock every native takes held, which freezes the
+/// game (docs/game-map-notes.md). This walks the same steps, each of which
+/// takes only its own short lock, and looks. `None`: another game build.
+pub fn door_can_be_asked(entity: larp_mod_api::Guid) -> Option<bool> {
+    #[repr(C, align(16))]
+    struct Id([u64; 2]);
+    static SAME: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let base = game_base()?;
+    let at = base + DOOR_OF_AT;
+    // SAFETY: checked readable first.
+    let same = || crate::glass::readable(at, DOOR_OF.len()) && unsafe { std::ptr::read_unaligned(at as *const [u8; 122]) } == DOOR_OF;
+    if !*SAME.get_or_init(same) {
+        return None;
+    }
+    // SAFETY: the build is the one these were read from; they are called as
+    // the native calls them, on the thread natives are called from.
+    unsafe {
+        let entity_of: extern "C" fn(*const Id) -> usize = std::mem::transmute(base + 0x133_bbd0);
+        let map_id: extern "C" fn(usize, *mut Id) -> usize = std::mem::transmute(base + 0x52c_ac70);
+        let short_id: extern "C" fn(*const Id, *mut u64) -> usize = std::mem::transmute(base + 0x533_5670);
+        let known: extern "C" fn(u64) -> usize = std::mem::transmute(base + 0x135_ee10);
+        let guid = Id([entity.low, entity.high]);
+        if entity.low == 0 {
+            return Some(false);
+        }
+        let door = entity_of(&guid);
+        if door == 0 {
+            return Some(false);
+        }
+        let mut id = Id([0; 2]);
+        map_id(door, &mut id);
+        let mut short = 0u64;
+        short_id(&id, &mut short);
+        Some(short != 0 && known(short) != 0)
+    }
+}
+
 /// Has `watcher` told of each call a game script makes to native `id`
 /// (`nativeWatch`). False without ViceHook 0.10.0+, or when ViceHook
 /// refuses it. Call from the script fiber; a reload forgets the watchers.

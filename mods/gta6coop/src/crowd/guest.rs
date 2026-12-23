@@ -130,6 +130,8 @@ pub(super) struct Mirror {
     weapon_at: Option<Instant>,
     order: Option<(Instant, Order)>,
     seat_at: Option<Instant>,
+    /// A driver's: when it was last told to drive on.
+    drive_at: Option<Instant>,
     hit_at: Option<Instant>,
     /// Since when its model has been asked for without loading.
     loading_since: Option<Instant>,
@@ -156,6 +158,7 @@ impl Mirror {
             weapon_at: None,
             order: None,
             seat_at: None,
+            drive_at: None,
             hit_at: None,
             loading_since: None,
             look: None,
@@ -722,6 +725,12 @@ impl Crowd {
                     .and_then(|c| c.ent.car)
                     .and_then(|cid| self.copies.get(&cid))
                     .and_then(Mirror::have);
+                // Taken for this game's own street before it was found.
+                self.doomed.retain(|(d, _)| *d != g);
+                if self.hidden.remove(&g).is_some() {
+                    hide(m, g, false);
+                    dlog!(Debug, "crowd", "the copy of {id} had been hidden as this game's own: shown again");
+                }
                 self.setup(m, id, g, car, vehicle, now);
             }
             None if now.saturating_duration_since(since) > FIND_FOR => {
@@ -1354,6 +1363,22 @@ fn update_ped(
             {
                 c.seat_at = Some(now);
                 world::put_in(m, g, car, i32::from(c.ent.seat));
+                c.drive_at = None;
+            } else if c.ent.seat == -1 {
+                // Told to drive on, as the partner's stand-in is, so that it
+                // does not brake.
+                let speed = c.ent.vel[0].hypot(c.ent.vel[1]);
+                match c.drive_at {
+                    None => {
+                        c.drive_at = Some(now);
+                        world::drive_on(m, g, car, speed.max(5.0));
+                    }
+                    Some(t) if now.saturating_duration_since(t) >= SEAT_EVERY => {
+                        c.drive_at = Some(now);
+                        world::cruise_speed(m, g, speed.max(5.0));
+                    }
+                    Some(_) => {}
+                }
             }
             return;
         }
@@ -1477,6 +1502,24 @@ fn update_ped(
         Order::Hold => {}
     }
     c.order = Some((now, order));
+}
+
+/// Logs what the game says of a car copy left behind.
+fn note_stuck(m: &Mod, id: u16, g: Guid, me: Option<Guid>) {
+    let yes = |hash: u64, name: &'static str| call(m, hash, name, &Args::new().guid(g)).map(|r| r.bool());
+    let driver = world::ped_in_seat(m, g, -1);
+    let far = me.and_then(|me| world::coords(m, me)).zip(world::coords(m, g)).map(|(a, b)| world::flat_distance(a, b));
+    dlog!(
+        Debug,
+        "crowd",
+        "left behind {id}: static {:?}, frozen {:?}, collision round it {:?}, visible {:?}, driver {}, moving {:?}, {far:?} m from this player",
+        yes(n::IS_ENTITY_STATIC, "IS_ENTITY_STATIC"),
+        yes(n::_IS_ENTITY_FROZEN, "_IS_ENTITY_FROZEN"),
+        yes(n::HAS_COLLISION_LOADED_AROUND_ENTITY, "HAS_COLLISION_LOADED_AROUND_ENTITY"),
+        yes(n::IS_ENTITY_VISIBLE, "IS_ENTITY_VISIBLE"),
+        driver.is_some(),
+        world::velocity(m, g),
+    );
 }
 
 /// Counts a copy put in its place outright, and logs it (the first
@@ -1656,6 +1699,9 @@ fn update_vehicle(
     if gap > partner::car_snap_m(vel.x.hypot(vel.y)) || (car_at.z - at.z).abs() > SNAP_Z_M {
         counts.snaps_cars += 1;
         note_snap(counts, c, id, car_at, at);
+        if counts.snaps_cars <= SNAPS_LOGGED {
+            note_stuck(m, id, g, ctx.me);
+        }
         world::place(m, g, at, c.ent.rot[2]);
         world::set_rotation(m, g, v3(c.ent.rot));
         world::set_velocity(m, g, vel);
@@ -1672,6 +1718,10 @@ fn update_vehicle(
         vel.z + (at.z - car_at.z) * PULL,
     );
     world::set_rotation(m, g, v3(c.ent.rot));
+    if speed > 0.5 && world::velocity(m, g).is_none_or(|v| v.x.hypot(v.y) < 0.1) {
+        // A car at rest does not take a speed until its physics is woken.
+        nat!(m, ACTIVATE_PHYSICS, &Args::new().guid(g));
+    }
     world::set_velocity(m, g, corrected);
 }
 

@@ -125,6 +125,8 @@ pub struct Crowd {
     pub detail: bool,
     /// `crowd phone`: the walker before the last is on its phone.
     pub phoning: bool,
+    /// What it does there: PHONE, or COWER for `crowd cower`.
+    pub still_task: u8,
     /// Where on its round the phoner stopped to call (`t` then).
     pub phone_t: f32,
     /// Totals, for the status line.
@@ -150,6 +152,7 @@ impl Default for Crowd {
             shooting: false,
             detail: false,
             phoning: false,
+            still_task: ent::task::PHONE,
             phone_t: 0.0,
             sent: 0,
             packets: 0,
@@ -295,7 +298,7 @@ impl Crowd {
                         e.pos = self.player.map_or([c[0] + x, c[1] + y, c[2]], |p| [p[0], p[1] + PHONER_BESIDE, p[2]]);
                         e.rot = [0.0, 0.0, heading_of(vx, vy)];
                         e.vel = [0.0; 3];
-                        e.task = ent::task::PHONE;
+                        e.task = self.still_task;
                     }
                     out.push(e);
                 }

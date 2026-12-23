@@ -133,7 +133,7 @@ const CROWD_TOUR: &[Step] = &[
     Step { name: "pickup", cmds: &["crowd pickup"], secs: 20, see: "with objects on (mod coop objects on): the game's log looks for its own pickup 3 m east of you; walk over it and the bot prints COLLECTED" },
     Step { name: "crowd shooting", cmds: &["crowd 12", "crowd shoot"], secs: 10, see: "one walking person draws a pistol and shoots at you (aim and target sent: the copy's shots come your way)" },
     Step { name: "car detail", cmds: &["crowd lights"], secs: 12, see: "one car drives with its lights on full beam and the left indicator blinking, the driver's door and boot open, a burst tyre and a smashed window; its horn sounds one second in four" },
-    Step { name: "phoning", cmds: &["crowd phone"], secs: 8, see: "one walking person is on their phone" },
+    Step { name: "cowering", cmds: &["crowd cower"], secs: 8, see: "one person near you stops and cowers" },
     Step { name: "fire", cmds: &["crowd fire"], secs: 12, see: "a small fire 10 m south of you, from the host's hazards (fires sync on)" },
     Step { name: "door", cmds: &["crowd door"], secs: 10, see: "the game's log looks for its own door 4 m south-west of you and opens it (a made-up model: none is found unless you give crowd door HEX)" },
     Step { name: "weather", cmds: &["weather rain", "rain 0.8", "wind 12"], secs: 30, see: "heavy rain and a 12 m/s wind blowing west, from the host's world" },
@@ -346,6 +346,7 @@ enum CrowdCmd {
     Lights,
     /// A walker on its phone.
     Phone,
+    Cower,
     /// A small fire 10 m south of the player (a [`Hazard`] round).
     Fire,
     /// A door 4 m south-west of the player, open (of this model).
@@ -439,7 +440,7 @@ fn parse_door(s: &str) -> Option<(u64, [f32; 3])> {
 }
 
 fn parse_crowd(arg: &str) -> Result<CrowdCmd, String> {
-    const HOW: &str = "crowd [N], crowd off, crowd kill, crowd cops, crowd car HEX, crowd ped HEX, crowd pickup [HEX], crowd prop [HEX], crowd boom [TYPE], crowd shoot, crowd lights, crowd phone, crowd fire or crowd door [HEX]";
+    const HOW: &str = "crowd [N], crowd off, crowd kill, crowd cops, crowd car HEX, crowd ped HEX, crowd pickup [HEX], crowd prop [HEX], crowd boom [TYPE], crowd shoot, crowd lights, crowd phone, crowd cower, crowd fire or crowd door [HEX]";
     let (what, rest) = arg.split_once(char::is_whitespace).map_or((arg, ""), |(w, r)| (w, r.trim()));
     let hex = || parse_hex(rest).filter(|h| *h != 0).ok_or_else(|| format!("crowd {what} needs a hex model hash"));
     Ok(match what.to_ascii_lowercase().as_str() {
@@ -455,6 +456,7 @@ fn parse_crowd(arg: &str) -> Result<CrowdCmd, String> {
         "shoot" | "shooter" => CrowdCmd::Shoot,
         "lights" | "detail" => CrowdCmd::Lights,
         "phone" => CrowdCmd::Phone,
+        "cower" => CrowdCmd::Cower,
         "fire" => CrowdCmd::Fire,
         "door" | "gate" => CrowdCmd::Door(if rest.is_empty() { None } else { Some(hex()?) }),
         "boom" | "explosion" => CrowdCmd::Boom(if rest.is_empty() { None } else { Some(rest.parse::<i32>().ok().filter(|k| (-1..=coop_net::MAX_BOOM_KIND).contains(k)).ok_or("crowd boom TYPE: -1 to 255")?) }),
@@ -1364,10 +1366,12 @@ impl Bot {
                 }
                 None => self.log.say("crowd", "no car in the crowd to light up"),
             },
-            CrowdCmd::Phone => {
+            CrowdCmd::Phone | CrowdCmd::Cower => {
+                let (task, what) = if matches!(c, CrowdCmd::Cower) { (coop_net::ent::task::COWER, "cowers (task COWER)") } else { (coop_net::ent::task::PHONE, "is on its phone (task PHONE)") };
                 self.crowd.phoning = true;
+                self.crowd.still_task = task;
                 self.crowd.phone_t = self.crowd.t;
-                self.log.say("crowd", &format!("crowd ped #{} is on its phone (task PHONE)", crowd::walker_id(self.crowd.phoner())));
+                self.log.say("crowd", &format!("crowd ped #{} stands and {what}", crowd::walker_id(self.crowd.phoner())));
             }
             CrowdCmd::Fire | CrowdCmd::Door(_) => {
                 let Some(at) = self.anchor.as_ref().map(|a| a.pos) else {
@@ -2737,7 +2741,7 @@ mod tests {
         assert_eq!(
             names,
             [
-                "crowd", "crowd dead", "crowd police", "mission start", "mission passed", "mission again", "mission failed", "explosion", "pickup", "crowd shooting", "car detail", "phoning", "fire", "door",
+                "crowd", "crowd dead", "crowd police", "mission start", "mission passed", "mission again", "mission failed", "explosion", "pickup", "crowd shooting", "car detail", "cowering", "fire", "door",
                 "weather", "crowd off", "street", "done",
             ]
         );
@@ -2767,6 +2771,7 @@ mod tests {
         assert_eq!(parse_cmd("crowd shoot"), Ok(Cmd::Crowd(CrowdCmd::Shoot)));
         assert_eq!(parse_cmd("crowd lights"), Ok(Cmd::Crowd(CrowdCmd::Lights)));
         assert_eq!(parse_cmd("crowd phone"), Ok(Cmd::Crowd(CrowdCmd::Phone)));
+        assert_eq!(parse_cmd("crowd cower"), Ok(Cmd::Crowd(CrowdCmd::Cower)));
         assert_eq!(parse_cmd("crowd fire"), Ok(Cmd::Crowd(CrowdCmd::Fire)));
         assert_eq!(parse_cmd("crowd door"), Ok(Cmd::Crowd(CrowdCmd::Door(None))));
         assert_eq!(parse_cmd("crowd door 0xd00d"), Ok(Cmd::Crowd(CrowdCmd::Door(Some(0xd00d)))));

@@ -358,7 +358,7 @@ pub const EXPECTED: &[&str] = &[
 
 /// The steps of the bot's tour when it hosts with nobody at the keyboard.
 pub const GUEST_EXPECTED: &[&str] = &[
-    "crowd", "crowd dead", "crowd police", "mission start", "mission passed", "mission again", "mission failed", "explosion", "pickup", "crowd shooting", "car detail", "phoning", "fire", "door", "weather",
+    "crowd", "crowd dead", "crowd police", "mission start", "mission passed", "mission again", "mission failed", "explosion", "pickup", "crowd shooting", "car detail", "cowering", "fire", "door", "weather",
     "crowd off", "street", "done",
 ];
 
@@ -431,7 +431,7 @@ fn judge_world(t: &Tally) -> Option<Check> {
         },
         "crowd shooting" => pass_if(name, t.world_delta(|w| w.faced) > 0, "the shooter's copy turned to its target (drawn shots are off)", "no copy turned to its target"),
         "car detail" => pass_if(name, t.world_delta(|w| w.car_changes) > 0, "a car copy's doors, tyres, windows or lights were set", "no car copy was changed"),
-        "phoning" => pass_if(name, t.world_delta(|w| w.tasks) > 0, "a copy was given the host's task", "no copy was given a task"),
+        "cowering" => pass_if(name, t.world_delta(|w| w.tasks) > 0, "a copy was given the host's task", "no copy was given a task"),
         "fire" => match (most.fires, t.world_delta(|w| w.fires_burning)) {
             (0, _) => check(name, Verdict::Fail, "the host's fire was not copied"),
             (_, 0) => check(name, Verdict::Fail, "a copy was started, but the game counted no fire there"),
@@ -627,13 +627,16 @@ pub struct AutoTest {
     steps: Vec<Tally>,
     /// When the tour's last step began.
     last_step_at: Option<Instant>,
+    /// When the last mission event came: it may be here just before the mark
+    /// of the step it belongs to.
+    mission_at: Option<Instant>,
     last_press: Option<Instant>,
     result_path: PathBuf,
 }
 
 impl Default for AutoTest {
     fn default() -> AutoTest {
-        AutoTest { plan: Plan::default(), phase: Phase::Off, started: Instant::now(), steps: Vec::new(), last_step_at: None, last_press: None, result_path: PathBuf::new() }
+        AutoTest { plan: Plan::default(), phase: Phase::Off, started: Instant::now(), steps: Vec::new(), last_step_at: None, mission_at: None, last_press: None, result_path: PathBuf::new() }
     }
 }
 
@@ -678,7 +681,13 @@ impl AutoTest {
         // From the last step's end, not this one's first frame: what a step
         // asks for may already be done by then.
         let world_start = self.steps.last().filter(|t| t.world_start.is_some()).map(|t| t.world_end);
-        self.steps.push(Tally { world_start, ..Tally::new(name, counts, stand_in) });
+        let mut next = Tally { world_start, ..Tally::new(name, counts, stand_in) };
+        if self.mission_at.is_some_and(|t| t.elapsed() < MARK_LATE)
+            && let Some(last) = self.steps.last_mut()
+        {
+            take_early(last, &mut next);
+        }
+        self.steps.push(next);
     }
 
     /// One frame: what this game sees, and the partner's events this frame.
@@ -746,8 +755,14 @@ impl AutoTest {
                         t.boom_asks += 1;
                         t.ask_from(look.me, b.pos);
                     }
-                    Event::MissionStarted { .. } => t.missions_started += 1,
-                    Event::MissionEnded { outcome, .. } => t.missions_ended.push(*outcome),
+                    Event::MissionStarted { .. } => {
+                        t.missions_started += 1;
+                        self.mission_at = Some(now);
+                    }
+                    Event::MissionEnded { outcome, .. } => {
+                        t.missions_ended.push(*outcome);
+                        self.mission_at = Some(now);
+                    }
                     Event::HazardAsked(h) => {
                         t.fire_asks += 1;
                         t.ask_from(look.me, h.pos);
@@ -804,6 +819,23 @@ impl AutoTest {
         m.notify(&format!("co-op: unattended test {result}"), 10_000);
         want.push(Want::Leave);
         self.phase = Phase::Done;
+    }
+}
+
+/// How long before its step's mark a mission event may come.
+const MARK_LATE: Duration = Duration::from_millis(500);
+
+/// Moves the mission event that came just before `next`'s mark to it, if it
+/// is the kind that step is about and not what `last` was waiting for.
+fn take_early(last: &mut Tally, next: &mut Tally) {
+    let start = |n: &str| matches!(n, "mission start" | "mission again");
+    let end = |n: &str| matches!(n, "mission passed" | "mission failed");
+    if start(&next.name) && !start(&last.name) && last.missions_started > 0 {
+        last.missions_started -= 1;
+        next.missions_started += 1;
+    }
+    if end(&next.name) && !end(&last.name) {
+        next.missions_ended.extend(last.missions_ended.pop());
     }
 }
 
@@ -1027,7 +1059,7 @@ mod tests {
                     "pickup" => t.world_end.props_not_found = 1,
                     "crowd shooting" => t.world_end.faced = 3,
                     "car detail" => t.world_end.car_changes = 1,
-                    "phoning" => t.world_end.tasks = 1,
+                    "cowering" => t.world_end.tasks = 1,
                     "fire" => (t.world_most.fires, t.world_end.fires_burning) = (1, 1),
                     "door" => t.world_end.doors_heard = 4,
                     "weather" => {
@@ -1055,6 +1087,21 @@ mod tests {
         }
         let missing: Vec<Tally> = good_guest().into_iter().filter(|t| t.name != "fire").collect();
         assert_eq!(verdict_of(&judge(&missing, true), "fire"), Verdict::Fail);
+    }
+
+    #[test]
+    fn a_mission_event_just_before_its_mark_is_its_steps() {
+        let (mut police, mut start) = (tally("crowd police"), tally("mission start"));
+        police.missions_started = 1;
+        take_early(&mut police, &mut start);
+        assert_eq!((police.missions_started, start.missions_started), (0, 1));
+        // A start is no sign of the end.
+        let mut passed = tally("mission passed");
+        take_early(&mut start, &mut passed);
+        assert_eq!((start.missions_started, passed.missions_started, passed.missions_ended.len()), (1, 0, 0));
+        start.missions_ended.push(Outcome::Passed);
+        take_early(&mut start, &mut passed);
+        assert_eq!((start.missions_ended.len(), passed.missions_ended.len()), (0, 1));
     }
 
     #[test]
