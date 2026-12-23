@@ -84,6 +84,7 @@ const NATIVES: &[(&str, u64)] = &[
     ("DESTROY_ITEMSET", n::DESTROY_ITEMSET),
     ("GET_ITEMSET_SIZE", n::GET_ITEMSET_SIZE),
     ("GET_INDEXED_ITEM_IN_ITEMSET", n::GET_INDEXED_ITEM_IN_ITEMSET),
+    ("_GET_OBJECT_FROM_INDEXED_ITEM", n::_GET_OBJECT_FROM_INDEXED_ITEM),
     ("_GET_ENTITIES_NEAR_POINT", n::_GET_ENTITIES_NEAR_POINT),
     ("IS_ENTITY_AN_OBJECT", n::IS_ENTITY_AN_OBJECT),
     ("GET_CLOSEST_OBJECT_OF_TYPE", n::GET_CLOSEST_OBJECT_OF_TYPE),
@@ -758,7 +759,7 @@ impl Doors {
         };
         // Owned from here: destroyed with the listing, whatever happens.
         into.sets.push(ItemSet { id: set, size: 0, next: 0 });
-        let count = call(m, n::_GET_ENTITIES_NEAR_POINT, "_GET_ENTITIES_NEAR_POINT", &Args::new().vector(at).float(SCAN_RADIUS).int(set).int(0)).map(Result4::int);
+        let count = call(m, n::_GET_ENTITIES_NEAR_POINT, "_GET_ENTITIES_NEAR_POINT", &Args::new().vector(at).float(SCAN_RADIUS).int(set).int(world::LIST_OBJECTS)).map(Result4::int);
         let size = call(m, n::GET_ITEMSET_SIZE, "GET_ITEMSET_SIZE", &Args::new().int(set)).map(Result4::int);
         self.checks.first(Nat::NearPoint, || format!("{count:?} / {size:?}"));
         match size {
@@ -790,8 +791,7 @@ impl Doors {
     fn walk(&mut self, m: &Mod) -> bool {
         let Some(l) = self.listing.as_mut() else { return true };
         for (set, i) in next_items(&mut l.sets, LISTED_PER_FRAME) {
-            let item = call(m, n::GET_INDEXED_ITEM_IN_ITEMSET, "GET_INDEXED_ITEM_IN_ITEMSET", &Args::new().int(i).int(set));
-            if let Some(g) = item.map(Result4::guid).filter(|g| g.is_some()) {
+            if let Some(g) = world::listed_object(m, set, i) {
                 l.items.push(g);
             }
         }

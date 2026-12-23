@@ -289,3 +289,21 @@ how 0-2, time) writes the state itself. The mod calls both.
   `0xab46410`: another strength (0 or more overrides, negative lets go), not
   an angle. The mod no longer calls it, and no way to set the direction is
   known.
+
+## Listing what is near a point
+
+`_GET_ENTITIES_NEAR_POINT(point, radius, item set, kind)`: kind 1 is people, 2
+vehicles, 3 objects; 0 returns at once with nothing. An item set takes at most
+256. `GET_INDEXED_ITEM_IN_ITEMSET(index, set)` gives a number, not an entity
+id: `_GET_OBJECT_FROM_INDEXED_ITEM` (or the PED / VEHICLE one) makes the id.
+
+## Do not ask for the closest vehicle
+
+`GET_CLOSEST_VEHICLE` checks every vehicle of the model asked for, and faults
+(larp-image+0x4bebb60, null read) on one whose model is already let go of. In
+a busy street that comes sooner or later. ViceHook catches the fault, but the
+lock every native takes (`0xaad44e0`) stays held by the thread that faulted:
+the game freezes and its watchdog ends it 30 s later. ViceHook's
+`spawnVehicle` uses it to find what it made, so the mod calls neither: it
+queues `CREATE_VEHICLE` / `CREATE_PED` and finds the entity in the listing
+above (`world::listed_near`). Seen 2026-12-23 with a real street replayed.

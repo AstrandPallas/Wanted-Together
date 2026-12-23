@@ -45,8 +45,14 @@ pub const NATIVES: &[(&str, u64)] = &[
     ("GET_CLOCK_HOURS", n::GET_CLOCK_HOURS),
     ("GET_CLOCK_MINUTES", n::GET_CLOCK_MINUTES),
     ("GET_CLOCK_SECONDS", n::GET_CLOCK_SECONDS),
-    ("GET_CLOSEST_PED", n::GET_CLOSEST_PED),
-    ("GET_CLOSEST_VEHICLE", n::GET_CLOSEST_VEHICLE),
+    ("CREATE_ITEMSET", n::CREATE_ITEMSET),
+    ("DESTROY_ITEMSET", n::DESTROY_ITEMSET),
+    ("GET_ITEMSET_SIZE", n::GET_ITEMSET_SIZE),
+    ("GET_INDEXED_ITEM_IN_ITEMSET", n::GET_INDEXED_ITEM_IN_ITEMSET),
+    ("_GET_ENTITIES_NEAR_POINT", n::_GET_ENTITIES_NEAR_POINT),
+    ("_GET_OBJECT_FROM_INDEXED_ITEM", n::_GET_OBJECT_FROM_INDEXED_ITEM),
+    ("_GET_PED_FROM_INDEXED_ITEM", n::_GET_PED_FROM_INDEXED_ITEM),
+    ("_GET_VEHICLE_FROM_INDEXED_ITEM", n::_GET_VEHICLE_FROM_INDEXED_ITEM),
     ("GET_CURR_WEATHER_STATE", n::GET_CURR_WEATHER_STATE),
     ("GET_ENTITY_MODEL", n::GET_ENTITY_MODEL),
     ("GET_ENTITY_ROTATION", n::GET_ENTITY_ROTATION),
@@ -277,13 +283,11 @@ pub fn clone_ped(m: &Mod, ped: Guid) -> Spawned {
 }
 
 /// Queues `CREATE_VEHICLE` (a 60h-byte struct: +0 model, +20h position, +30h
-/// heading in radians, flags at +18h and +38h as the story sets them).
+/// heading in radians, flags at +18h and +38h as the story sets them): find
+/// the vehicle afterwards with [`closest_vehicle`]. ViceHook's `spawnVehicle`
+/// is not used: it finds what it made with `GET_CLOSEST_VEHICLE`, which
+/// froze the game (docs/game-map-notes.md).
 pub fn request_vehicle(m: &Mod, model: u64, at: Vector3, heading_degrees: f32) -> Spawned {
-    if crate::vicehook::active() {
-        let made = crate::vicehook::spawn_vehicle(model, at, heading_degrees);
-        crate::debug::native("spawnVehicle", made.is_some());
-        return made.map_or(Spawned::Refused, Spawned::Made);
-    }
     let mut s = Packed::new(14);
     s.u64(0, model)
         .u64(0x18, 0xffff_ffff_0000_0000)
@@ -294,31 +298,53 @@ pub fn request_vehicle(m: &Mod, model: u64, at: Vector3, heading_degrees: f32) -
     if nat!(m, CREATE_VEHICLE, &s.onto(Args::new())).is_some() { Spawned::Queued } else { Spawned::Refused }
 }
 
-/// The nearest ped to `at` within `radius`; the player counts.
-pub fn closest_ped(m: &Mod, at: Vector3, radius: f32) -> Option<Guid> {
-    let mut out = Guid::NONE;
-    let found = nat!(m, GET_CLOSEST_PED, &Args::new().vector(at).float(radius).bool(true).bool(true).ptr(&raw mut out).int(0).int(0).int(0).int(0))?
-        .bool();
-    (found && out.is_some()).then_some(out)
-}
-
-/// The nearest ped of `model` to `at`, other than any in `not`.
-///
-/// `GET_CLOSEST_PED` gives only the very nearest, so a ped of another model
-/// (or one of ours) standing closer hides the one asked for. This looks
-/// again a little to each side before giving up.
+/// The nearest ped of `model` to `at` within `radius`, none of `not`.
 pub fn closest_ped_of(m: &Mod, at: Vector3, radius: f32, model: u64, not: &[Guid]) -> Option<Guid> {
-    let probes = [(0.0, 0.0), (1.5, 0.0), (-1.5, 0.0), (0.0, 1.5), (0.0, -1.5)];
-    probes.iter().find_map(|(dx, dy)| {
-        let g = closest_ped(m, Vector3::new(at.x + dx, at.y + dy, at.z), radius)?;
-        (!not.contains(&g) && model_of(m, g) == Some(model)).then_some(g)
-    })
+    nearest_listed(m, at, radius, model, false, not)
 }
 
-/// The nearest vehicle of `model` (0: any) within `radius` of `at`.
+/// The people (or the vehicles) within `radius` of `at`, in no order: the
+/// game's own listing, which reads nothing of their models.
+pub fn listed_near(m: &Mod, at: Vector3, radius: f32, vehicles: bool) -> Vec<Guid> {
+    let Some(set) = nat!(m, CREATE_ITEMSET, &Args::new().bool(true)).map(|r| r.int()).filter(|s| *s != 0 && *s != -1) else {
+        return Vec::new();
+    };
+    let kind = if vehicles { 2 } else { 1 };
+    nat!(m, _GET_ENTITIES_NEAR_POINT, &Args::new().vector(at).float(radius).int(set).int(kind));
+    let size = nat!(m, GET_ITEMSET_SIZE, &Args::new().int(set)).map_or(0, |r| r.int()).clamp(0, 256);
+    let mut out = Vec::new();
+    for i in 0..size {
+        let Some(item) = nat!(m, GET_INDEXED_ITEM_IN_ITEMSET, &Args::new().int(i).int(set)).map(|r| r.int()).filter(|i| *i != 0) else {
+            continue;
+        };
+        let args = Args::new().int(item);
+        let g = if vehicles { nat!(m, _GET_VEHICLE_FROM_INDEXED_ITEM, &args) } else { nat!(m, _GET_PED_FROM_INDEXED_ITEM, &args) };
+        out.extend(g.map(|r| r.guid()).filter(|g| g.is_some()));
+    }
+    nat!(m, DESTROY_ITEMSET, &Args::new().int(set));
+    out
+}
+
+/// The nearest of `model` (0: any) in [`listed_near`], none of `not`.
+fn nearest_listed(m: &Mod, at: Vector3, radius: f32, model: u64, vehicles: bool, not: &[Guid]) -> Option<Guid> {
+    listed_near(m, at, radius, vehicles)
+        .into_iter()
+        .filter(|g| !not.contains(g) && (model == 0 || model_of(m, *g) == Some(model)))
+        .filter_map(|g| Some((g, coords(m, g)?.distance(at))))
+        .min_by(|a, b| a.1.total_cmp(&b.1))
+        .map(|(g, _)| g)
+}
+
+/// The nearest vehicle of `model` (0: any) within `radius` of `at`. Not
+/// `GET_CLOSEST_VEHICLE`: it faults on a vehicle whose model is already let
+/// go of, with the lock every native takes held.
 pub fn closest_vehicle(m: &Mod, at: Vector3, radius: f32, model: u64) -> Option<Guid> {
-    let g = nat!(m, GET_CLOSEST_VEHICLE, &Args::new().vector(at).float(radius).u64(model).int(70))?.guid();
-    g.is_some().then_some(g)
+    nearest_listed(m, at, radius, model, true, &[])
+}
+
+/// The same, none of `not`.
+pub fn closest_vehicle_of(m: &Mod, at: Vector3, radius: f32, model: u64, not: &[Guid]) -> Option<Guid> {
+    nearest_listed(m, at, radius, model, true, not)
 }
 
 pub fn exists(m: &Mod, entity: Guid) -> bool {
@@ -864,6 +890,20 @@ pub fn set_body(m: &Mod, vehicle: Guid, read: f32) {
 /// Not live-tested (laid out from IDA).
 pub fn siren_on(m: &Mod, vehicle: Guid) -> bool {
     nat!(m, IS_VEHICLE_SIREN_ON, &Args::new().guid(vehicle)).is_some_and(|r| r.bool())
+}
+
+/// The kind `_GET_ENTITIES_NEAR_POINT` lists: 1 people, 2 vehicles, 3
+/// objects; 0 lists nothing at all. It stops at 256 items.
+pub const LIST_OBJECTS: i32 = 3;
+
+/// Item `i` of an item set of objects. The set gives a number, which is no
+/// entity id until the second call makes it one.
+pub fn listed_object(m: &Mod, set: i32, i: i32) -> Option<Guid> {
+    let item = nat!(m, GET_INDEXED_ITEM_IN_ITEMSET, &Args::new().int(i).int(set))?.int();
+    if item == 0 {
+        return None;
+    }
+    nat!(m, _GET_OBJECT_FROM_INDEXED_ITEM, &Args::new().int(item)).map(|r| r.guid()).filter(|g| g.is_some())
 }
 
 /// The lights bit, and the siren's own state (0 off, 1 to 5 its sounds),

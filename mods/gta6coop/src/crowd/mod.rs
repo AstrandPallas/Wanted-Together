@@ -638,6 +638,8 @@ pub struct Crowd {
     thinned: bool,
     thinned_at: Option<Instant>,
     last_spawn: Option<Instant>,
+    /// Who stood where the copy asked for last was to come.
+    asked_beside: Vec<Guid>,
     turn: usize,
     doomed: VecDeque<(Guid, bool)>,
     /// This game's own entities hidden near the host (whether a vehicle).
@@ -689,6 +691,7 @@ impl Default for Crowd {
             thinned: false,
             thinned_at: None,
             last_spawn: None,
+            asked_beside: Vec::new(),
             turn: 0,
             doomed: VecDeque::new(),
             hidden: HashMap::new(),

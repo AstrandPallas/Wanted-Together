@@ -250,6 +250,8 @@ impl Tally {
             most.sirens = most.sirens.max(w.sirens);
             most.fires = most.fires.max(w.fires);
             most.blips = most.blips.max(w.blips);
+            most.rain = w.rain.into_iter().chain(most.rain).reduce(f32::max);
+            most.wind = w.wind.into_iter().chain(most.wind).reduce(f32::max);
         }
         if look.them_age.is_some_and(|a| a < Duration::from_secs(1)) {
             self.fresh += 1;
@@ -363,9 +365,13 @@ pub const GUEST_EXPECTED: &[&str] = &[
 /// The bot's crowd of 12: walkers and drivers, and their cars.
 const CROWD_PEDS: usize = 12;
 const CROWD_CARS: usize = 6;
-/// The bot's `weather` step, and how near this game's reading has to be.
+/// The bot's `weather` step: this much rain read here counts as raining.
+const RAINS: f32 = 0.15;
 const RAIN_SENT: f32 = 0.8;
 const WIND_SENT: f32 = 12.0;
+/// How much the wind has to rise in the step (m/s): this game's own may be
+/// near the host's before anything is set.
+const WIND_RISE: f32 = 0.3;
 
 /// One step of the guest's test. `None`: nothing to judge (`done`).
 fn judge_world(t: &Tally) -> Option<Check> {
@@ -438,9 +444,18 @@ fn judge_world(t: &Tally) -> Option<Check> {
             _ => check(name, Verdict::Fail, "this game found its own door, but did not set it"),
         },
         "weather" => {
-            let says = format!("this game reads rain {:?} and wind {:?}, the host's are {RAIN_SENT} and {WIND_SENT}", end.rain, end.wind);
-            let rain = end.rain.is_some_and(|r| (r - RAIN_SENT).abs() <= 0.25);
-            let wind = end.wind.is_some_and(|w| (w - WIND_SENT).abs() <= 4.0);
+            // The most, not the last: the next step's weather may be here
+            // before its mark. How hard it rains is up to the game's own
+            // rain weather, which the bot only makes up a level for.
+            // Both have to rise in the step: what was so before proves nothing.
+            let start = t.world_start.unwrap_or_default();
+            let rose = |from: Option<f32>, to: Option<f32>, by: f32| from.zip(to).is_some_and(|(a, b)| b - a >= by);
+            let says = format!(
+                "rain went from {:?} to {:?} (the bot's {RAIN_SENT} is not matched, only that it rains), wind from {:?} to {:?} m/s (the host's {WIND_SENT})",
+                start.rain, most.rain, start.wind, most.wind
+            );
+            let rain = rose(start.rain, most.rain, RAINS);
+            let wind = rose(start.wind, most.wind, WIND_RISE) && most.wind.is_some_and(|w| (w - WIND_SENT).abs() <= 4.0);
             check(name, if rain && wind { Verdict::Pass } else if rain || wind { Verdict::Warn } else { Verdict::Fail }, says)
         }
         "crowd off" => {
@@ -1015,7 +1030,10 @@ mod tests {
                     "phoning" => t.world_end.tasks = 1,
                     "fire" => (t.world_most.fires, t.world_end.fires_burning) = (1, 1),
                     "door" => t.world_end.doors_heard = 4,
-                    "weather" => (t.world_end.rain, t.world_end.wind) = (Some(0.8), Some(11.5)),
+                    "weather" => {
+                        t.world_start = Some(World { rain: Some(0.0), wind: Some(8.7), ..World::default() });
+                        (t.world_most.rain, t.world_most.wind) = (Some(0.31), Some(9.2));
+                    }
                     "crowd off" => t.world_end.rain = Some(0.0),
                     "street" => (t.world_most.peds, t.world_most.cars, t.secs) = (9, 14, 40.0),
                     _ => {}
@@ -1051,7 +1069,9 @@ mod tests {
         assert_eq!(with("explosion", &|t| t.world_end.booms_shown = 2), Verdict::Warn, "twice");
         assert_eq!(with("mission passed", &|t| t.world_end.blips = 1), Verdict::Fail, "a blip stayed");
         assert_eq!(with("mission passed", &|t| t.missions_ended = vec![Outcome::Failed]), Verdict::Fail);
-        assert_eq!(with("weather", &|t| t.world_end.wind = Some(1.0)), Verdict::Warn, "rain only");
+        assert_eq!(with("weather", &|t| t.world_most.wind = Some(1.0)), Verdict::Warn, "rain only");
+        assert_eq!(with("weather", &|t| t.world_most.wind = Some(8.7)), Verdict::Warn, "near the host's wind before the step");
+        assert_eq!(with("weather", &|t| t.world_start = Some(World { rain: Some(0.31), wind: Some(9.2), ..World::default() })), Verdict::Fail, "so before the step");
         assert_eq!(with("street", &|t| t.world_most = World::default()), Verdict::Skip);
         assert_eq!(with("street", &|t| t.world_end.snaps = 1000), Verdict::Fail, "jumping about");
         assert_eq!(with("crowd off", &|t| t.world_end.peds = 1), Verdict::Fail, "a copy stayed");

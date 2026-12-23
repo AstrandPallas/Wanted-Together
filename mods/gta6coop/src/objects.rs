@@ -93,6 +93,7 @@ const NATIVES: &[(&str, u64)] = &[
     ("DESTROY_ITEMSET", n::DESTROY_ITEMSET),
     ("GET_ITEMSET_SIZE", n::GET_ITEMSET_SIZE),
     ("GET_INDEXED_ITEM_IN_ITEMSET", n::GET_INDEXED_ITEM_IN_ITEMSET),
+    ("_GET_OBJECT_FROM_INDEXED_ITEM", n::_GET_OBJECT_FROM_INDEXED_ITEM),
     ("_GET_ENTITIES_NEAR_POINT", n::_GET_ENTITIES_NEAR_POINT),
     ("IS_ENTITY_AN_OBJECT", n::IS_ENTITY_AN_OBJECT),
     ("DOES_PICKUP_OBJECT_EXIST", n::DOES_PICKUP_OBJECT_EXIST),
@@ -648,15 +649,15 @@ impl Objects {
             Some(s) if s == 0 || s == -1 => return Err(format!("CREATE_ITEMSET gave {s}")),
             Some(s) => s,
         };
-        let count = nat!(m, _GET_ENTITIES_NEAR_POINT, &Args::new().vector(at).float(SCAN_RADIUS).int(set).int(0)).map(|r| r.int());
+        let count = nat!(m, _GET_ENTITIES_NEAR_POINT, &Args::new().vector(at).float(SCAN_RADIUS).int(set).int(world::LIST_OBJECTS)).map(|r| r.int());
         let size = nat!(m, GET_ITEMSET_SIZE, &Args::new().int(set)).map(|r| r.int());
         self.firsts.log(NEAR_POINT, "_GET_ENTITIES_NEAR_POINT / GET_ITEMSET_SIZE", || format!("{count:?} / {size:?}"));
         let mut out = Vec::new();
         if let Some(size) = size.filter(|s| (0..=MAX_LISTED).contains(s)) {
             for i in 0..size {
-                let item = nat!(m, GET_INDEXED_ITEM_IN_ITEMSET, &Args::new().int(i).int(set));
-                self.firsts.log(ITEM, "GET_INDEXED_ITEM_IN_ITEMSET", || format!("{:x?}", item.map(|r| r.0)));
-                if let Some(g) = item.map(Result4::guid).filter(|g| g.is_some()) {
+                let item = world::listed_object(m, set, i);
+                self.firsts.log(ITEM, "GET_INDEXED_ITEM_IN_ITEMSET / _GET_OBJECT_FROM_INDEXED_ITEM", || format!("{item:?}"));
+                if let Some(g) = item {
                     out.push(g);
                 }
             }

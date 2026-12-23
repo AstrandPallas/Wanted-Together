@@ -157,6 +157,9 @@ impl Default for Crowd {
     }
 }
 
+/// How far north of the player `crowd phone`'s walker stands (m).
+const PHONER_BESIDE: f32 = 2.5;
+
 impl Crowd {
     /// Starts (or resizes) the crowd.
     pub fn start(&mut self, n: usize) {
@@ -287,8 +290,9 @@ impl Crowd {
                         e.aim = self.player.map(|p| [p[0], p[1], p[2] + 0.5]);
                     } else if self.phoning && j == self.phoner() {
                         // It stands still to call, as people do.
+                        // Beside the player, where a person can be.
                         let ([x, y], [vx, vy]) = orbit(j, walkers, WALK_SPEED, self.phone_t, 0.4);
-                        e.pos = [c[0] + x, c[1] + y, c[2]];
+                        e.pos = self.player.map_or([c[0] + x, c[1] + y, c[2]], |p| [p[0], p[1] + PHONER_BESIDE, p[2]]);
                         e.rot = [0.0, 0.0, heading_of(vx, vy)];
                         e.vel = [0.0; 3];
                         e.task = ent::task::PHONE;

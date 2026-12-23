@@ -76,7 +76,6 @@ struct Vh {
     notify: extern "C" fn(*const c_char),
     log_line: extern "C" fn(*const c_char),
     spawn_ped: extern "C" fn(u64, VhVector3, f32, *mut Guid) -> i32,
-    spawn_vehicle: extern "C" fn(u64, VhVector3, f32, *mut Guid) -> i32,
     hook_version: extern "C" fn() -> u32,
     game_version: extern "C" fn() -> u32,
     /// Newer than ViceHook 0.3.2.
@@ -259,7 +258,6 @@ fn resolve(module: Module) -> Option<Vh> {
         notify: f!(c"showNotification"),
         log_line: f!(c"logLine"),
         spawn_ped: f!(c"spawnPed"),
-        spawn_vehicle: f!(c"spawnVehicle"),
         hook_version: f!(c"getHookVersion"),
         game_version: f!(c"getGameVersion"),
         // SAFETY: as above.
@@ -347,10 +345,6 @@ fn spawn(f: extern "C" fn(u64, VhVector3, f32, *mut Guid) -> i32, model: u64, at
 /// create, with the task type it needs). Only from a tick.
 pub fn spawn_ped(model: u64, at: Vector3, heading_degrees: f32) -> Option<Guid> {
     spawn(vh()?.spawn_ped, model, at, heading_degrees)
-}
-
-pub fn spawn_vehicle(model: u64, at: Vector3, heading_degrees: f32) -> Option<Guid> {
-    spawn(vh()?.spawn_vehicle, model, at, heading_degrees)
 }
 
 // ---- Input ----------------------------------------------------------------

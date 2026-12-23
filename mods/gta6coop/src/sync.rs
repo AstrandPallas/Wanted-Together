@@ -367,17 +367,17 @@ impl Reader {
 struct Tune {
     off_by: f32,
     step: f32,
+    /// Sets in a row (a second apart) that do not read back before the
+    /// guest stops setting.
+    tries: u8,
 }
 
-const RAIN: Tune = Tune { off_by: 0.1, step: 0.05 };
-/// Metres a second.
-const WIND: Tune = Tune { off_by: 1.0, step: 0.5 };
+const RAIN: Tune = Tune { off_by: 0.1, step: 0.05, tries: 5 };
+/// Metres a second. The game eases towards a set wind over many seconds.
+const WIND: Tune = Tune { off_by: 1.0, step: 0.5, tries: 60 };
 /// Seconds in a row the guest's own value must be off the host's before it
 /// is set: the blend set this second may not have reached it yet.
 const OFF_FOR: u8 = 2;
-/// Sets in a row (a second apart) that do not read back before the guest
-/// stops setting: the game eases towards a set value over many seconds.
-const SET_TRIES: u8 = 60;
 
 /// What the guest does about one of the host's values (rain or wind speed).
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -446,7 +446,7 @@ fn next(hold: Hold, mine: Option<f32>, want: f32, t: Tune) -> (Hold, Step) {
                 } else {
                     (Hold::Set { to: want, misses: 0 }, Step::Set(want))
                 }
-            } else if misses + 1 >= SET_TRIES {
+            } else if misses + 1 >= t.tries {
                 (Hold::Off, Step::GiveUp)
             } else {
                 (Hold::Set { to: want, misses: misses + 1 }, Step::Set(want))
@@ -563,7 +563,7 @@ impl Air {
                 dlog!(
                     Warn,
                     "world",
-                    "{name} did not take {SET_TRIES} times (this game reads {mine:?}, the host {want}): no longer setting the {what}, {name}({LET_GO})"
+                    "{name} did not take (this game reads {mine:?}, the host {want}): no longer setting the {what}, {name}({LET_GO})"
                 );
                 call(m, hash, name, &Args::new().float(LET_GO));
                 hold
@@ -988,7 +988,7 @@ mod tests {
     fn rain_that_does_not_take_is_given_up() {
         let mut hold = Hold::Set { to: 1.0, misses: 0 };
         let mut steps = Vec::new();
-        for _ in 0..SET_TRIES {
+        for _ in 0..RAIN.tries {
             let (h, step) = next(hold, Some(0.0), 1.0, RAIN);
             steps.push(step);
             hold = h;

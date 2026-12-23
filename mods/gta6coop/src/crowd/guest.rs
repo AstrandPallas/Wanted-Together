@@ -60,8 +60,8 @@ const HOST_QUIET: Duration = Duration::from_secs(1);
 const FIND_RADIUS: f32 = 4.0;
 /// Copies moved, checked and hurt-tested each frame, in turn.
 const MOVE_BUDGET: usize = 24;
-/// A vehicle copy further than this from the host's is put there (m).
-const CAR_SNAP_M: f32 = 8.0;
+/// Copies put in place that are each logged; after them, every hundredth.
+const SNAPS_LOGGED: u64 = 1500;
 const SNAP_Z_M: f32 = 3.0;
 /// How hard a vehicle copy is pulled toward the host's place (1/s).
 const PULL: f32 = 1.5;
@@ -187,6 +187,8 @@ pub(super) struct Orphan {
     model: u64,
     at: Vector3,
     since: Instant,
+    /// Who stood there before it was asked for.
+    beside: Vec<Guid>,
 }
 
 /// The copies not heard of for too long.
@@ -663,10 +665,13 @@ impl Crowd {
                 .map_or(v3(pos), |p| Vector3::new(p.x, p.y, p.z + 2.0));
             self.last_spawn = Some(now);
             let vehicle = kind == ent::VEHICLE;
+            // Whoever stands there already is not the copy.
+            self.asked_beside = world::listed_near(m, at, FIND_RADIUS, vehicle);
             let got = if vehicle {
                 world::request_vehicle(m, model, at, heading)
             } else {
-                world::request_ped(m, model, at, heading)
+                // Not spawnPed (`request_ped`): its peds are not drawn.
+                world::create_ped(m, model, at, heading)
             };
             if let Some(c) = self.copies.get_mut(&id) {
                 c.loading_since = None;
@@ -703,8 +708,9 @@ impl Crowd {
     ) {
         let mut known: Vec<Guid> = self.copies.values().filter_map(Mirror::have).collect();
         known.extend(self.reaper.protect.iter().copied());
+        known.extend(self.asked_beside.iter().copied());
         let found = if vehicle {
-            world::closest_vehicle(m, at, FIND_RADIUS, model).filter(|g| !known.contains(g))
+            world::closest_vehicle_of(m, at, FIND_RADIUS, model, &known)
         } else {
             world::closest_ped_of(m, at, FIND_RADIUS, model, &known)
         };
@@ -735,6 +741,7 @@ impl Crowd {
                     model,
                     at,
                     since: now,
+                    beside: self.asked_beside.clone(),
                 });
             }
             None => {}
@@ -1150,6 +1157,7 @@ impl Crowd {
                 model: c.ent.model,
                 at,
                 since: Instant::now(),
+                beside: self.asked_beside.clone(),
             }),
             _ => {}
         }
@@ -1182,6 +1190,7 @@ impl Crowd {
                         model: c.ent.model,
                         at,
                         since: now,
+                        beside: self.asked_beside.clone(),
                     }),
                     _ => {}
                 }
@@ -1213,9 +1222,10 @@ impl Crowd {
             .filter_map(Mirror::have)
             .chain(me)
             .chain(self.reaper.protect.iter().copied())
+            .chain(o.beside.iter().copied())
             .collect();
         let found = if o.vehicle {
-            world::closest_vehicle(m, o.at, FIND_RADIUS, o.model).filter(|g| !not.contains(g))
+            world::closest_vehicle_of(m, o.at, FIND_RADIUS, o.model, &not)
         } else {
             world::closest_ped_of(m, o.at, FIND_RADIUS, o.model, &not)
         };
@@ -1439,7 +1449,7 @@ fn update_ped(
     if c.task != ent::task::NONE {
         // Busy in place: only a snap (far off) moves it.
         if let Order::Snap { at: to, heading } = order {
-            note_snap(counts, id, at, to);
+            note_snap(counts, c, id, at, to);
             world::place(m, g, to, heading);
             c.task = ent::task::NONE;
             c.task_at = None;
@@ -1454,7 +1464,7 @@ fn update_ped(
     }
     match order {
         Order::Snap { at: to, heading } => {
-            note_snap(counts, id, at, to);
+            note_snap(counts, c, id, at, to);
             world::place(m, g, to, heading);
         }
         Order::Go { to, speed, heading } => {
@@ -1469,14 +1479,16 @@ fn update_ped(
     c.order = Some((now, order));
 }
 
-/// Counts a copy put in its place outright, and logs the first ones and
-/// every hundredth.
-fn note_snap(counts: &mut Counts, id: u16, from: Vector3, to: Vector3) {
+/// Counts a copy put in its place outright, and logs it (the first
+/// [`SNAPS_LOGGED`], then every hundredth).
+fn note_snap(counts: &mut Counts, c: &Mirror, id: u16, from: Vector3, to: Vector3) {
     counts.snaps += 1;
     let up = from.z - to.z;
     counts.snaps_height += u64::from(up.abs() > SNAP_Z_M);
-    if counts.snaps <= 20 || counts.snaps.is_multiple_of(100) {
-        dlog!(Debug, "crowd", "snap {}: the copy of {id} was {:.1} m away ({up:.1} m up/down) from {to}", counts.snaps, world::flat_distance(from, to));
+    if counts.snaps <= SNAPS_LOGGED || counts.snaps.is_multiple_of(100) {
+        let what = if c.vehicle() { "car" } else if c.ent.car.is_some() { "rider" } else { "person" };
+        let speed = c.ent.vel[0].hypot(c.ent.vel[1]);
+        dlog!(Debug, "crowd", "snap {}: the {what} copy of {id} was {:.1} m away ({up:.1} m up/down) from {to}, theirs at {speed:.1} m/s, heard {} ms ago", counts.snaps, world::flat_distance(from, to), c.heard.elapsed().as_millis());
     }
 }
 
@@ -1641,9 +1653,9 @@ fn update_vehicle(
     let at = lead(c.ent.pos, c.ent.vel, age.as_secs_f32() + ctx.lead);
     let vel = v3(c.ent.vel);
     let gap = world::flat_distance(car_at, at);
-    if gap > CAR_SNAP_M || (car_at.z - at.z).abs() > SNAP_Z_M {
+    if gap > partner::car_snap_m(vel.x.hypot(vel.y)) || (car_at.z - at.z).abs() > SNAP_Z_M {
         counts.snaps_cars += 1;
-        note_snap(counts, id, car_at, at);
+        note_snap(counts, c, id, car_at, at);
         world::place(m, g, at, c.ent.rot[2]);
         world::set_rotation(m, g, v3(c.ent.rot));
         world::set_velocity(m, g, vel);
