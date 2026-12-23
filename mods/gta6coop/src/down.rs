@@ -90,7 +90,7 @@ impl Down {
         }
         match act {
             Act::Nothing => {}
-            Act::KnockOut => world::knock_out(m, ped, OUT_MS),
+            Act::KnockOut => world::knock_out(m, ped, OUT_MS, false),
             Act::Kneel => world::duck(m, ped, KNEEL_MS),
         }
     }

@@ -113,6 +113,7 @@ pub const NATIVES: &[(&str, u64)] = &[
     ("TASK_CLIMB", n::TASK_CLIMB),
     ("TASK_DUCK", n::TASK_DUCK),
     ("TASK_KNOCKED_OUT", n::TASK_KNOCKED_OUT),
+    ("WAS_PED_KNOCKED_OUT", n::WAS_PED_KNOCKED_OUT),
     ("GET_ENTITY_HEALTH", n::GET_ENTITY_HEALTH),
     ("GET_ENTITY_MAX_HEALTH", n::GET_ENTITY_MAX_HEALTH),
     ("SET_ENTITY_HEALTH", n::SET_ENTITY_HEALTH),
@@ -831,9 +832,16 @@ pub fn duck(m: &Mod, ped: Guid, ms: i32) {
 }
 
 /// Knocks `ped` out for `ms` from now, or sets the time left when it already
-/// is (`TASK_KNOCKED_OUT(ped, ms, permanent)`).
-pub fn knock_out(m: &Mod, ped: Guid, ms: i32) {
-    nat!(m, TASK_KNOCKED_OUT, &Args::new().guid(ped).int(ms).bool(false));
+/// is (`TASK_KNOCKED_OUT(ped, ms, permanent)`). Not `permanent`, it also
+/// counts the knock-out on the ped (title+0x44e320d).
+pub fn knock_out(m: &Mod, ped: Guid, ms: i32, permanent: bool) {
+    nat!(m, TASK_KNOCKED_OUT, &Args::new().guid(ped).int(ms).bool(permanent));
+}
+
+/// The game counts `ped` as knocked out: life state 4, beside 5 and 6 for
+/// dying and dead (title+0x4e71090).
+pub fn is_knocked_out(m: &Mod, ped: Guid) -> bool {
+    nat!(m, WAS_PED_KNOCKED_OUT, &Args::new().guid(ped)).is_some_and(|r| r.bool())
 }
 
 pub fn is_ragdoll(m: &Mod, ped: Guid) -> bool {

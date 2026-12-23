@@ -13,6 +13,9 @@
 //!   and generators are judged by the new vehicles that turn up near this
 //!   player with them on and off. `stop` ends it and switches traffic and
 //!   generators back on.
+//! - `limp`: knocks this player out in four ways, [`LIMP_FOR`] each, and logs
+//!   whether the game counts it as a knock-out and answers with a scene, a
+//!   fade or a respawn. Stops at the first that does.
 //! - `native <hash> [arg...]`: any native of this build, with `me`, `car`,
 //!   `ped` (the nearest other ped), `here` (this player's place), `i:N`,
 //!   `f:X`, `b:0|1`, `h:HEX` (a 32-bit hash) or `q:HEX` (64 bits) as
@@ -56,6 +59,7 @@ pub(crate) enum Job {
     Clothes,
     Native { hash: u64, args: Vec<Arg> },
     Auto,
+    Limp,
     Stop,
 }
 
@@ -66,7 +70,38 @@ pub(crate) enum Step {
     Run(Job),
     /// Count the new vehicles that turn up near this player for a while.
     Watch(&'static str, Duration),
+    /// This player knocked out: `permanent`, and with ped flag 378 set (the
+    /// game's scripts set it before they knock the player out themselves).
+    Limp { permanent: bool, flag: bool },
+    /// On their feet again for a while.
+    Rest(Duration),
     Summary,
+}
+
+/// How long each way of `probe limp` is held: the respawn seen on 2026-12-23
+/// began to fade 11 s after going down and moved the player after 13.
+pub(crate) const LIMP_FOR: Duration = Duration::from_secs(16);
+/// The knock-out given again this often, as while down.
+const LIMP_AGAIN: Duration = Duration::from_millis(1400);
+
+/// The steps of `probe limp`: the ways that most likely upset the game last.
+pub(crate) fn limp_plan() -> Vec<Step> {
+    [(true, true), (true, false), (false, true), (false, false)]
+        .into_iter()
+        .flat_map(|(permanent, flag)| [Step::Limp { permanent, flag }, Step::Rest(Duration::from_secs(5))])
+        .collect()
+}
+
+/// What one way of `probe limp` showed.
+#[derive(Default)]
+struct Limp {
+    from: Option<Vector3>,
+    last: Option<Instant>,
+    state: Option<(bool, bool, bool)>,
+    samples: u32,
+    limp: u32,
+    counted: u32,
+    scene: bool,
 }
 
 /// How long each traffic window counts new vehicles.
@@ -114,6 +149,7 @@ struct Auto {
     next_sample: Option<Instant>,
     counts: Vec<(&'static str, usize)>,
     lines: Vec<String>,
+    limp: Limp,
 }
 
 #[derive(Default)]
@@ -125,7 +161,7 @@ pub struct Probe {
     auto: Option<Auto>,
 }
 
-const USAGE: &str = "probe auto | probe stop | probe traffic off [a b] | probe traffic on | probe generators off|on [radius] | probe clothes | probe native <hash> [me|car|ped|here|i:N|f:X|b:0|1|h:HEX|q:HEX ...]";
+const USAGE: &str = "probe auto | probe limp | probe stop | probe traffic off [a b] | probe traffic on | probe generators off|on [radius] | probe clothes | probe native <hash> [me|car|ped|here|i:N|f:X|b:0|1|h:HEX|q:HEX ...]";
 
 fn hex(s: &str) -> Option<u64> {
     u64::from_str_radix(s.trim_start_matches("0x"), 16).ok()
@@ -174,6 +210,7 @@ pub(crate) fn parse(words: &[&str]) -> Result<Job, String> {
         },
         ["clothes"] => Job::Clothes,
         ["auto"] => Job::Auto,
+        ["limp"] => Job::Limp,
         ["stop"] | ["auto", "stop"] => Job::Stop,
         ["native", h, args @ ..] => Job::Native {
             hash: hex(h).ok_or("native <hash in hex> [args]")?,
@@ -274,6 +311,53 @@ impl Probe {
                 }
                 over
             }
+            Step::Limp { permanent, flag } => {
+                if first {
+                    a.limp = Limp { from: world::coords(m, me), ..Limp::default() };
+                    call(m, n::SET_PED_CONFIG_FLAG, &Args::new().guid(me).int(378).bool(flag));
+                    dlog!(Info, "probe", "limp {}/{total}: permanent {permanent}, flag 378 {flag}", a.at + 1);
+                    debug::flush();
+                }
+                let l = &mut a.limp;
+                if l.last.is_none_or(|t| now.duration_since(t) >= LIMP_AGAIN) {
+                    l.last = Some(now);
+                    world::knock_out(m, me, 5000, permanent);
+                }
+                let s = (world::is_ragdoll(m, me), world::is_knocked_out(m, me), world::watching_scene(m));
+                l.samples += 1;
+                l.limp += u32::from(s.0);
+                l.counted += u32::from(s.1);
+                l.scene |= s.2;
+                let after = now.duration_since(entered);
+                if l.state != Some(s) {
+                    l.state = Some(s);
+                    dlog!(Info, "probe", "limp: after {:.2} s: ragdoll {}, counted as knocked out {}, scene or fade {}", after.as_secs_f32(), s.0, s.1, s.2);
+                }
+                let moved = l.from.zip(world::coords(m, me)).map_or(0.0, |(a, b)| world::flat_distance(a, b));
+                let respawned = moved > 50.0;
+                let over = after >= LIMP_FOR || respawned;
+                if over {
+                    dlog!(Info, "probe", "limp result: permanent {permanent}, flag 378 {flag}: ragdoll {}/{n}, counted as knocked out {}/{n}, scene or fade {}, moved {moved:.1} m, {:.1} s", l.limp, l.counted, l.scene, after.as_secs_f32(), n = l.samples);
+                    call(m, n::SET_PED_CONFIG_FLAG, &Args::new().guid(me).int(378).bool(false));
+                    world::stop(m, me);
+                    debug::flush();
+                }
+                if respawned || (over && l.scene) {
+                    dlog!(Info, "probe", "limp done: stopped there, the game answered with a scene");
+                    return false;
+                }
+                over
+            }
+            Step::Rest(long) => {
+                let over = now.duration_since(entered) >= long;
+                if over {
+                    dlog!(Info, "probe", "limp: on their feet: ragdoll {}, counted as knocked out {}", world::is_ragdoll(m, me), world::is_knocked_out(m, me));
+                    if a.at + 1 == a.steps.len() {
+                        dlog!(Info, "probe", "limp done");
+                    }
+                }
+                over
+            }
             Step::Summary => {
                 let on = a.counts.iter().find(|(l, _)| *l == "traffic on").map_or(0, |c| c.1);
                 let mut out = vec![format!("{} probes run", a.lines.len())];
@@ -333,9 +417,10 @@ impl Probe {
                 let model = world::model_of(m, other).map_or("?".into(), |h| format!("{h:016x}"));
                 format!("this player's inventory {mine:#x?}; nearest ped {other} (model {model}) inventory {theirs:#x?}")
             }
-            Job::Auto => {
+            Job::Auto | Job::Limp => {
+                let steps = if *job == Job::Limp { limp_plan() } else { plan() };
                 self.auto = Some(Auto {
-                    steps: plan(),
+                    steps,
                     at: 0,
                     entered: None,
                     start: HashSet::new(),
@@ -343,7 +428,11 @@ impl Probe {
                     next_sample: None,
                     counts: Vec::new(),
                     lines: Vec::new(),
+                    limp: Limp::default(),
                 });
+                if *job == Job::Limp {
+                    return "limp test started (about 85 s): stay on foot".into();
+                }
                 format!(
                     "auto test started (about {} s): stay put beside a busy road. `probe stop` ends it",
                     3 * WATCH.as_secs()
@@ -472,6 +561,15 @@ mod tests {
         assert_eq!(parse(&["auto"]), Ok(Job::Auto));
         assert_eq!(parse(&["stop"]), Ok(Job::Stop));
         assert_eq!(parse(&["auto", "stop"]), Ok(Job::Stop));
+    }
+
+    #[test]
+    fn the_likeliest_respawn_is_tried_last() {
+        let steps = limp_plan();
+        assert_eq!(steps.first(), Some(&Step::Limp { permanent: true, flag: true }));
+        assert_eq!(steps[steps.len() - 2], Step::Limp { permanent: false, flag: false });
+        assert_eq!(parse(&["limp"]), Ok(Job::Limp));
+        assert!(LIMP_FOR > Duration::from_secs(13));
     }
 
     #[test]
