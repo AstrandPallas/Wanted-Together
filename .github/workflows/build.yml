@@ -8,6 +8,7 @@
 #   the commit `v<version>` and publishes a GitHub Release with the zip and
 #   the commits since the previous release. `tools\release.ps1` bumps the
 #   version. Pushing a `v*` tag by hand also publishes one.
+#   `.github/release-notes/v<version>.md`, if it exists, opens the notes.
 name: build
 
 on:
@@ -66,7 +67,11 @@ jobs:
           # The commits since the previous release, for the notes.
           $previous = git tag --list "v*" --sort=-v:refname | Where-Object { $_ -ne $tag } | Select-Object -First 1
           $range = if ($previous) { "$previous..HEAD" } else { "HEAD" }
-          $notes = "## Wanted Together $version`n`nDownload the zip below and read INSTALL.txt. Both players need the same version.`n`n### Changes"
+          $notes = "## Wanted Together $version`n`nDownload the zip below and read INSTALL.txt. Both players need the same version."
+          # What this version is about, in plain words, if somebody wrote it.
+          $about = ".github/release-notes/$tag.md"
+          if (Test-Path $about) { $notes += "`n`n" + (Get-Content -Raw -Encoding utf8 $about).Trim() }
+          $notes += "`n`n### Changes"
           if ($previous) { $notes += " since $previous" }
           $notes += "`n`n" + ((git log $range --no-merges --pretty="format:- %s") -join "`n")
           Set-Content -Path release-notes.md -Value $notes -Encoding utf8

@@ -7,7 +7,7 @@
 <p align="center"><b>Play GTA VI's story with a friend: two-player co-op for the VODKA and Larp PC runners.</b></p>
 
 <p align="center">
-  <a href="https://github.com/TalonEye/gta6coop/releases/latest">Download</a> ·
+  <a href="https://github.com/TalonEye/Wanted-Together/releases/latest">Download</a> ·
   <a href="#install">Install</a> ·
   <a href="#play">Play</a> ·
   <a href="docs/guide.md">Full guide</a> ·
@@ -38,7 +38,7 @@ Wanted Together used to be called **gta6coop**. The mod's files and folders stil
 
 **Experimental: the host's world on the guest's screen**
 
-These start off. Turn them on in both games, under **Co-op menu > Experimental**. Fires, doors, rain and wind need a build newer than v0.3.0.
+These start off. Turn them on in both games, under **Co-op menu > Experimental**. Fires, doors, rain and wind need v0.4.0 or newer.
 
 | Shared | How far it is |
 |---|---|
@@ -49,7 +49,7 @@ These start off. Turn them on in both games, under **Co-op menu > Experimental**
 | Rain and wind | Rain falls for both, but its strength isn't matched. |
 | The host's save, loaded by the guest | Little tested. |
 
-**How it was tested:** "works" means in the real game, with a [bot](docs/development.md#testing-alone) as the second player. Two real players have only tried an early version (0.2.0), and never the shared world as it is now. Riding together is the one main feature the bot hasn't checked. If you try any of it, please [say what you find](#something-went-wrong).
+**How it was tested:** "works" means in the real game, with a [bot](docs/development.md#testing-alone) as the second player. Two real players have only tried an early version (0.2.0), and never the shared world as it is now. Riding together was checked by driving the bot around; how it looks to the passenger hasn't been. If you try any of it, please [say what you find](#something-went-wrong).
 
 **Not there yet**
 
@@ -61,7 +61,7 @@ The full list is in the [guide](docs/guide.md#not-yet).
 
 ## Install
 
-Both players need the **same version**. Download the latest zip from [Releases](https://github.com/TalonEye/gta6coop/releases/latest), and close the game first.
+Both players need the **same version**. Download the latest zip from [Releases](https://github.com/TalonEye/Wanted-Together/releases/latest), and close the game first.
 
 ### Install on VODKA
 
@@ -114,7 +114,7 @@ Change them under **Settings** in the menu. The host also chooses the [rules](do
 
 - **Stuck, frozen or can't die?** Pick **Reset my player** in the menu.
 - **Can't connect?** Check that both versions match, then read the notice on screen: it says what to try.
-- **Saw a bug?** Press **Home** (**F8** on Larp) the moment it happens. Then [open an issue](https://github.com/TalonEye/gta6coop/issues) with what you saw.
+- **Saw a bug?** Press **Home** (**F8** on Larp) the moment it happens. Then [open an issue](https://github.com/TalonEye/Wanted-Together/issues) with what you saw.
 
 The logs are in the mod's `logs` folder. **They contain both players' IP addresses**, so remove those before posting a log in public.
 
