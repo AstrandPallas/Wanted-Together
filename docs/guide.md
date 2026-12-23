@@ -17,7 +17,7 @@ Every feature, command and setting. To install the mod and start a session, see 
 **Everything else is under Co-op menu > Experimental, and starts off:** the host's street on the guest, explosions, fires, objects and pickups, doors, rain and wind, the story companion, the host's save, and notices when a script starts in only one game. Turn each on in both games. The choice is kept between games, in `extras.txt` in the mod's data folder. The street copies make the guest's game stutter on VODKA: each copy holds the game for a moment (about 0.4 s when it was measured) while it's made.
 
 - **Host or join** over UDP: one player hosts, the other joins by address. An optional session code keeps strangers out. A third player is refused.
-- **Roles.** Your role follows the character your save plays (Jason or Lucia), or you can choose it. If you both play the same one, the mod warns you.
+- **Roles.** Your role follows the character your save plays (Jason or Lucia), or you can choose it. If you both play the same one, the mod warns you. You can still play, but on VODKA your partner is shown empty-handed.
 - **Your partner in your world:** a stand-in of their character that walks, runs and sprints as they do, jumps and climbs when they do, and snaps to them when it falls too far behind.
 - **Weapons:** the stand-in holds their weapon, raises it where they aim, and fires when they fire, with muzzle flash, tracer and sound. Those shots never hurt anyone in your game; their own game decides what they hit.
 - **Health and death:** your partner's health shows in the corner panel, the stand-in dies when they die, and it comes back when they respawn.
