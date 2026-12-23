@@ -580,7 +580,8 @@ impl Team {
         if c.interact {
             self.counts.revives_given += 1;
             let sent = session.send_revive();
-            world::duck(m, me, 1200);
+            // No TASK_DUCK as a gesture: it left this player crouched for
+            // good, unable to jump, punch or get in a car (2026-12-23).
             dlog!(Info, "team", "you revive {} (sent {sent})", c.name);
             m.notify(&format!("co-op: reviving {}", c.name), 3000);
         }

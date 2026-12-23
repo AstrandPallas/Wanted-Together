@@ -826,7 +826,8 @@ pub fn climb(m: &Mod, ped: Guid) -> bool {
     nat!(m, TASK_CLIMB, &Args::new().guid(ped).bool(true)).is_some()
 }
 
-/// Kneels `ped` for `ms` (`TASK_DUCK`).
+/// Kneels `ped` for `ms` (`TASK_DUCK`). On the player, only with a
+/// [`stop`] to follow: given to them alone, they stayed crouched.
 pub fn duck(m: &Mod, ped: Guid, ms: i32) {
     nat!(m, TASK_DUCK, &Args::new().guid(ped).int(ms));
 }
