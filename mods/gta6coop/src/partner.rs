@@ -53,6 +53,15 @@ fn create_crashed_before() -> bool {
     crashed.exists()
 }
 
+/// Whether a partner who plays this player's own character is shown as a
+/// copy of the player (`CLONE_PED`). Not under ViceHook: the copy crashed
+/// the game there (2026-12-18, and a guest's game on 2026-12-23, seconds
+/// after joining), while the game's own `CREATE_PED` made the same model
+/// and the game lived on.
+fn copies_the_player(same_character: bool, vicehook: bool, failed_before: bool) -> bool {
+    same_character && !vicehook && !failed_before
+}
+
 /// How long the phone must be away before the player is copied.
 const PHONE_SETTLE: Duration = Duration::from_secs(3);
 
@@ -900,10 +909,15 @@ impl Partner {
                 if let Some((_, since)) = self.loading.take() {
                     dlog!(Debug, "partner", "model {model:016x} loaded in {:.2} s", since.elapsed().as_secs_f32());
                 }
-                // They play the same character as this player: a fresh ped
-                // of the player's own model comes out invisible, so copy
-                // the player instead. The copy turns up where they stand.
-                let same = me.filter(|&p| world::model_of(m, p) == Some(model));
+                // They play the same character as this player: on Larp, copy
+                // the player. The copy turns up where they stand. Under
+                // ViceHook they get a fresh ped like anyone else.
+                let hook = crate::vicehook::active();
+                let same_character = me.filter(|&p| world::model_of(m, p) == Some(model));
+                if same_character.is_some() && hook {
+                    dlog!(Info, "partner", "you both play the same character ({model:016x}): a fresh one for the stand-in, not a copy of you (the copy crashed the game)");
+                }
+                let same = same_character.filter(|_| copies_the_player(true, hook, false));
                 if same.is_some() && !self.no_clone && self.clone_marked.is_none() && clone_crashed_before() {
                     dlog!(Warn, "partner", "CLONE_PED crashed the game before ({} found): plain stand-ins from now, which may be invisible while you both play the same character; delete {} to try copying again", CLONE_MARK, CLONE_CRASHED);
                     self.no_clone = true;
@@ -917,7 +931,7 @@ impl Partner {
                     }
                     return false;
                 }
-                let mine = same.filter(|_| !self.no_clone).and_then(|p| world::coords(m, p).map(|c| (p, c)));
+                let mine = same.filter(|_| copies_the_player(true, hook, self.no_clone)).and_then(|p| world::coords(m, p).map(|c| (p, c)));
                 let spot = mine.map_or(at, |(_, c)| c);
                 let before = world::closest_ped_of(m, spot, FIND_RADIUS, model, &not);
                 if let Some(b) = before {
@@ -1665,6 +1679,14 @@ mod tests {
         let walk = PlayerState { vel: [0.0, 3.0, 0.0], flags: flags::WALKING, ..Default::default() };
         assert!(matches!(foot_order(Vector3::new(0.0, 0.0, 0.0), 0.0, &walk), Order::Go { speed, .. } if speed == 1.0));
         assert_eq!(gait_of(&PlayerState { flags: flags::SPRINTING, ..Default::default() }, 0.0), 3.0);
+    }
+
+    #[test]
+    fn the_player_is_never_copied_under_vicehook() {
+        assert!(!copies_the_player(true, true, false), "the copy crashed a guest's game");
+        assert!(copies_the_player(true, false, false));
+        assert!(!copies_the_player(true, false, true), "it failed once: not again");
+        assert!(!copies_the_player(false, false, false));
     }
 
     #[test]
