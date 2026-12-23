@@ -497,6 +497,8 @@ struct Counts {
     booms_made: u64,
     booms_refused: u64,
     scans: u64,
+    /// Left out: the game had no room.
+    no_room: u64,
     rounds: u64,
     sent: u64,
     collects_taken: u64,
@@ -573,6 +575,8 @@ impl Objects {
     fn host_step(&mut self, m: &Mod, f: &Frame) {
         let now = Instant::now();
         let Some(me) = f.me else { return };
+        let slow = |g: &Guid| world::velocity(m, *g).is_none_or(|v| v.x.hypot(v.y) < world::TOO_FAST_TO_LIST);
+        let listed_round: Vec<Vector3> = [Some(me), f.stand_in].into_iter().flatten().filter(slow).filter_map(|g| world::coords(m, g)).collect();
         let anchors: Vec<Vector3> = [Some(me), f.stand_in].into_iter().flatten().filter_map(|g| world::coords(m, g)).collect();
         if self.booms() && self.last_boom.is_none_or(|t| now.saturating_duration_since(t) >= BOOM_EVERY) {
             self.last_boom = Some(now);
@@ -580,7 +584,14 @@ impl Objects {
         }
         if self.props() && self.last_scan.is_none_or(|t| now.saturating_duration_since(t) >= SAMPLE_EVERY) {
             self.last_scan = Some(now);
-            self.scan(m, f, &anchors, now);
+            if world::room_to_list() {
+                self.scan(m, f, &listed_round, now);
+            } else {
+                self.counts.no_room += 1;
+            }
+            if self.counts.scans.is_multiple_of(30) {
+                dlog!(Debug, "objects", "free holds on entities: {:?}; listings left out {}", crate::vicehook::free_holds(100_000), self.counts.no_room);
+            }
         }
         self.hazards.host_step(m, f, &anchors, now);
     }

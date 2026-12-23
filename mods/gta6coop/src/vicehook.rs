@@ -153,6 +153,50 @@ pub fn door_can_be_asked(entity: larp_mod_api::Guid) -> Option<bool> {
     }
 }
 
+/// Where the game takes a script's hold on an entity from its pool (the pool's
+/// address, how a slot is taken and what an empty pool looks like), in the
+/// game build this was read from.
+const HOLD_AT: usize = 0xd3_bb32;
+const HOLD: [u8; 61] = [
+    0x48, 0x8b, 0x0d, 0x67, 0xc9, 0xbb, 0x08, 0x49, 0xb8, 0x00, 0x00, 0x00, 0x00, 0xff, 0xff, 0xff,
+    0xff, 0x48, 0x8b, 0x41, 0x20, 0x3d, 0xfe, 0xff, 0xff, 0x00, 0x0f, 0x84, 0x9d, 0x00, 0x00, 0x00,
+    0x4c, 0x8b, 0x59, 0x28, 0x41, 0x89, 0xc1, 0x49, 0x89, 0xc2, 0x89, 0xc2, 0x4d, 0x21, 0xc2, 0x47,
+    0x8b, 0x1c, 0x8b, 0x41, 0x81, 0xe3, 0xff, 0xff, 0xff, 0x00, 0x4d, 0x09, 0xd3,
+];
+const HOLDS_AT: usize = 0x98f_84a0;
+const NO_SLOT: u32 = 0xff_fffe;
+
+/// How many holds on entities are free, counted up to `most`. Listing what is
+/// near a point takes one for each thing found, and the game ends itself when
+/// none is left (docs/game-map-notes.md). `None`: another game build.
+pub fn free_holds(most: usize) -> Option<usize> {
+    static SAME: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let base = game_base()?;
+    let at = base + HOLD_AT;
+    // SAFETY: checked readable first.
+    let same = || crate::glass::readable(at, HOLD.len()) && unsafe { std::ptr::read_unaligned(at as *const [u8; HOLD.len()]) } == HOLD;
+    if !*SAME.get_or_init(same) {
+        return None;
+    }
+    // SAFETY: the build is the one this was read from. The free slots are a
+    // chain of numbers in one array that lives as long as the game; another
+    // thread taking one meanwhile only makes the count a little wrong.
+    unsafe {
+        let pool = std::ptr::read_volatile((base + HOLDS_AT) as *const usize);
+        if pool == 0 {
+            return None;
+        }
+        let next = std::ptr::read_volatile((pool + 0x28) as *const usize) as *const u32;
+        let mut slot = std::ptr::read_volatile((pool + 0x20) as *const u32) & 0xff_ffff;
+        let mut free = 0;
+        while free < most && slot < NO_SLOT {
+            free += 1;
+            slot = std::ptr::read_volatile(next.add(slot as usize)) & 0xff_ffff;
+        }
+        Some(free)
+    }
+}
+
 /// Has `watcher` told of each call a game script makes to native `id`
 /// (`nativeWatch`). False without ViceHook 0.10.0+, or when ViceHook
 /// refuses it. Call from the script fiber; a reload forgets the watchers.

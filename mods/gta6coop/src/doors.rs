@@ -831,14 +831,15 @@ impl Doors {
     fn host_step(&mut self, m: &Mod, f: &Frame) {
         let now = Instant::now();
         let Some(me) = f.me else { return };
-        let mut anchors: Vec<[f32; 3]> = world::coords(m, me).map(arr).into_iter().collect();
-        if let Some(them) = f.them {
+        let slow = |v: [f32; 3]| v[0].hypot(v[1]) < world::TOO_FAST_TO_LIST;
+        let mut anchors: Vec<[f32; 3]> = world::coords(m, me).map(arr).into_iter().filter(|_| world::velocity(m, me).is_none_or(|v| slow(arr(v)))).collect();
+        if let Some(them) = f.them.filter(|t| slow(t.vel)) {
             anchors.push(them.pos);
         }
         if anchors.is_empty() {
             return;
         }
-        if self.listing.is_none() && self.last_scan.is_none_or(|t| now.saturating_duration_since(t) >= SCAN_EVERY) {
+        if self.listing.is_none() && world::room_to_list() && self.last_scan.is_none_or(|t| now.saturating_duration_since(t) >= SCAN_EVERY) {
             self.last_scan = Some(now);
             if let Err(why) = self.start_listing(m, &anchors) {
                 self.give_up(m, why);

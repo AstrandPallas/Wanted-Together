@@ -352,3 +352,14 @@ Six ways tried on one real door, its ratio read every 250 ms (2026-12-23):
 in about 2 s, and it stays. `d86113579ec79365` (the scripts' usual one) and
 `63a4c87d28a78abd` swing it to -1.0, the other way. The int at 1 with
 `d86113579ec79365` moves it at once, but it drifts shut after 3 s.
+
+## Listing near a point can end the game
+
+`_GET_ENTITIES_NEAR_POINT` takes a slot of a fixed pool for each thing it
+finds (up to 256), given back some time after. With none left the game stops
+on a check of its own: crash 0x80000003 at +0xd3bbef, seen as host while the
+partner's car went round at 35 m/s, each listing finding all new objects.
+The pool is at +0x98f84a0: first free slot +20h, the chain of slot numbers
++28h, ended by 0xfffffe. `vicehook::free_holds` counts it.
+Read over three host runs: 800 to 1,000 free as a rule, some 500 fewer just
+after a round of listings, 246 at the lowest.

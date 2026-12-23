@@ -317,7 +317,24 @@ pub fn listed_near(m: &Mod, at: Vector3, radius: f32, vehicles: bool) -> Vec<Gui
     listed(m, at, radius, if vehicles { 2 } else { 1 })
 }
 
+/// Free holds on entities (`vicehook::free_holds`) below which nothing is
+/// listed: a round of listings, one near each player, takes up to 512, and the game
+/// needs some too.
+const HOLDS_KEPT: usize = 700;
+
+/// Whether the game has room for another listing.
+pub fn room_to_list() -> bool {
+    !crate::vicehook::active() || crate::vicehook::free_holds(HOLDS_KEPT).is_none_or(|n| n >= HOLDS_KEPT)
+}
+
+/// Faster than this (m/s) nobody has the objects round them listed: each
+/// listing finds all new ones, passed in a moment.
+pub const TOO_FAST_TO_LIST: f32 = 15.0;
+
 fn listed(m: &Mod, at: Vector3, radius: f32, kind: i32) -> Vec<Guid> {
+    if !room_to_list() {
+        return Vec::new();
+    }
     let Some(set) = nat!(m, CREATE_ITEMSET, &Args::new().bool(true)).map(|r| r.int()).filter(|s| *s != 0 && *s != -1) else {
         return Vec::new();
     };

@@ -34,6 +34,11 @@ Follow [testing-world-sync.md](testing-world-sync.md). What matters most:
 - [ ] A real mission and a real police chase: stars come and go together.
 - [ ] The host's people shooting, seen by the guest.
 
+- [ ] **Drive around together for ten minutes or more, both fast.** The game crashed once in the
+      bot's fast-car step (`0x80000003` at `+0xd3bbef`): too many objects listed at once. The cause
+      is dealt with and no run has crashed since, but it was rare to begin with. If it happens
+      again, send the log. The line `free holds on entities` shows how close it came.
+
 ## Known not to work yet
 
 - People on the phone are shown just standing: no call for the phone pose is known.
