@@ -110,6 +110,15 @@ fn due_to_send(still_and_same: bool, since_sent: Option<Duration>) -> bool {
     !still_and_same || since_sent.is_none_or(|d| d >= RESEND_STILL)
 }
 
+/// Faster than anyone runs (m/s).
+const NOT_ON_FOOT: f32 = 9.0;
+
+/// Whether a ped without a vehicle to send is carried by one all the same (a
+/// train's passenger): sent alone, its copy would run after it in the air.
+fn carried(unseated: bool, vel: [f32; 3]) -> bool {
+    unseated || vel[0].hypot(vel[1]) > NOT_ON_FOOT
+}
+
 /// Which candidates to send, at most `cap`: peds on foot and vehicles with
 /// people in them first, then parked vehicles, the nearest first within
 /// each (those sent last time favoured, see [`rank_dist`]). A vehicle goes with everyone in it, or not at all; a ped in a
@@ -152,6 +161,8 @@ pub(super) struct Detail {
     pub(super) flags: u16,
     car: Option<Guid>,
     seat: i8,
+    /// A ped in something whose seat is not known (a train, say).
+    unseated: bool,
     weapon: u32,
     /// A vehicle with someone at the wheel.
     driven: bool,
@@ -484,9 +495,13 @@ impl Crowd {
                 },
                 _ => None,
             };
+            if t.kind == ent::PED && d.car.is_none() && carried(d.unseated, t.vel) {
+                keep[i] = false;
+            }
             let sent = self.host.chosen.contains(&t.id);
             cands.push(Cand {
-                dist: world::flat_distance(v3(t.pos), guest_at),
+                // One not sent takes no one's place.
+                dist: if keep[i] { world::flat_distance(v3(t.pos), guest_at) } else { f32::INFINITY },
                 vehicle: t.kind == ent::VEHICLE,
                 occupied: d.driven,
                 car,
@@ -663,6 +678,7 @@ impl Crowd {
             health: world::health(m, g).unwrap_or(0).clamp(0, 100_000),
             flags,
             car: car.filter(|_| seat.is_some()),
+            unseated: car.is_some() && seat.is_none(),
             seat: seat.unwrap_or(0),
             weapon,
             target,
@@ -923,6 +939,13 @@ mod tests {
             car: None,
             sent: false,
         }
+    }
+
+    #[test]
+    fn a_trains_passengers_are_not_sent_on_foot() {
+        assert!(carried(true, [0.0; 3]), "in something, no seat found");
+        assert!(carried(false, [12.0, 11.0, 0.0]));
+        assert!(!carried(false, [5.0, 5.0, -20.0]), "running, or falling");
     }
 
     #[test]

@@ -57,6 +57,7 @@ pub const NATIVES: &[(&str, u64)] = &[
     ("GET_ENTITY_MODEL", n::GET_ENTITY_MODEL),
     ("GET_ENTITY_ROTATION", n::GET_ENTITY_ROTATION),
     ("GET_ENTITY_VELOCITY", n::GET_ENTITY_VELOCITY),
+    ("ACTIVATE_PHYSICS", n::ACTIVATE_PHYSICS),
     ("GET_GROUND_Z_AND_NORMAL_FOR_3D_COORD", n::GET_GROUND_Z_AND_NORMAL_FOR_3D_COORD),
     ("GET_PED_IN_VEHICLE_SEAT", n::GET_PED_IN_VEHICLE_SEAT),
     ("GET_SAFE_COORD_FOR_PED", n::GET_SAFE_COORD_FOR_PED),
@@ -475,6 +476,15 @@ pub fn set_velocity(m: &Mod, entity: Guid, v: Vector3) {
     nat!(m, SET_ENTITY_VELOCITY, &Args::new().guid(entity).vector(v));
 }
 
+/// [`set_velocity`] for a vehicle that is to move at `speed`: one at rest
+/// does not take a velocity until its physics is woken.
+pub fn drive_at(m: &Mod, vehicle: Guid, v: Vector3, speed: f32) {
+    if speed > 0.5 && velocity(m, vehicle).is_none_or(|v| v.x.hypot(v.y) < 0.1) {
+        nat!(m, ACTIVATE_PHYSICS, &Args::new().guid(vehicle));
+    }
+    set_velocity(m, vehicle, v);
+}
+
 /// (pitch, roll, yaw) in degrees.
 pub fn rotation(m: &Mod, entity: Guid) -> Option<Vector3> {
     let r = nat!(m, GET_ENTITY_ROTATION, &Args::new().guid(entity).int(2))?.vector();
@@ -502,9 +512,9 @@ pub fn ped_in_seat(m: &Mod, vehicle: Guid, seat: i32) -> Option<Guid> {
     g.is_some().then_some(g)
 }
 
-/// The seat `ped` sits in, trying the driver's and the first few others.
+/// The seat `ped` sits in, trying them all.
 pub fn seat_of(m: &Mod, ped: Guid, vehicle: Guid) -> Option<i8> {
-    (-1..8).find(|&seat| ped_in_seat(m, vehicle, i32::from(seat)) == Some(ped))
+    (-1..passenger_seats(m, vehicle) as i8).find(|&seat| ped_in_seat(m, vehicle, i32::from(seat)) == Some(ped))
 }
 
 /// Puts `ped` straight into `seat` (`SET_PED_INTO_VEHICLE`), if both are

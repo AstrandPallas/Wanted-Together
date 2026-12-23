@@ -1704,7 +1704,7 @@ fn update_vehicle(
         }
         world::place(m, g, at, c.ent.rot[2]);
         world::set_rotation(m, g, v3(c.ent.rot));
-        world::set_velocity(m, g, vel);
+        world::drive_at(m, g, vel, vel.x.hypot(vel.y));
         return;
     }
     let speed = (vel.x * vel.x + vel.y * vel.y).sqrt();
@@ -1718,11 +1718,7 @@ fn update_vehicle(
         vel.z + (at.z - car_at.z) * PULL,
     );
     world::set_rotation(m, g, v3(c.ent.rot));
-    if speed > 0.5 && world::velocity(m, g).is_none_or(|v| v.x.hypot(v.y) < 0.1) {
-        // A car at rest does not take a speed until its physics is woken.
-        nat!(m, ACTIVATE_PHYSICS, &Args::new().guid(g));
-    }
-    world::set_velocity(m, g, corrected);
+    world::drive_at(m, g, corrected, speed);
 }
 
 #[cfg(test)]
