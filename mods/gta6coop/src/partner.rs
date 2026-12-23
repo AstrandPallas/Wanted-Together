@@ -8,7 +8,7 @@
 //! is heading and snap it into place when it falls too far behind. On top:
 //! their gait, jumps and climbs, the weapon in their hand, their aim and
 //! their shots (seen and heard, never hurting anyone here), their death, and
-//! kneeling while they are down.
+//! lying knocked out while they are down.
 //!
 //! Cars: a copy of theirs follows theirs, with its doors, engine, body and
 //! siren. When they sit beside you in your own car, their stand-in sits in
@@ -142,8 +142,6 @@ const RIDE_LAG_S: f32 = 0.75;
 const RIDE_KEEP_MAX_M: f32 = 45.0;
 /// How often a copy's doors, engine, body and siren are put right again.
 const LOOKS_EVERY: Duration = Duration::from_secs(3);
-/// While they are down, the stand-in kneels again this often.
-const KNEEL_EVERY: Duration = Duration::from_millis(1400);
 /// Both games may put their own player at the wheel of the same car for
 /// this long (a driver swap under way: one player has moved over, the
 /// other's state has not caught up) before a copy of theirs is made after
@@ -437,7 +435,8 @@ pub struct Partner {
     bare_logged: bool,
     /// Their death is shown (the stand-in was let die).
     shown_dead: bool,
-    last_kneel: Option<Instant>,
+    /// Lying there while they are down.
+    lying: crate::down::Down,
     /// Friendly fire: the stand-in can be hurt, and the health it is kept at.
     vulnerable: Option<i32>,
     /// Hits this player landed on the stand-in, for lib to send.
@@ -492,7 +491,7 @@ impl Default for Partner {
             bare: false,
             bare_logged: false,
             shown_dead: false,
-            last_kneel: None,
+            lying: crate::down::Down::default(),
             vulnerable: None,
             hits: Vec::new(),
             looks: None,
@@ -842,7 +841,7 @@ impl Partner {
         self.shown_dead = false;
         self.vulnerable = None;
         self.airborne_until = None;
-        self.last_kneel = None;
+        self.lying.end();
     }
 
     /// Spawns (or respawns, if the model changed) the stand-in ped. True
@@ -1152,23 +1151,18 @@ impl Partner {
         crate::moves::log_changes(self.prev_flags, s.flags);
         // In the water a go-to cannot follow them down: see moves.rs.
         let order = crate::moves::water_order(at, s).unwrap_or_else(|| foot_order(at, heading, s));
-        // Down: kneel where they are.
+        // Down: knocked out where they are.
         if s.has(flags::DOWNED) {
             if let Order::Snap { at: to, heading } = order {
                 world::stop(m, ped);
                 world::place(m, ped, to, heading);
+                self.lying.moved();
             }
-            if self.last_kneel.is_none_or(|t| t.elapsed() >= KNEEL_EVERY) {
-                if self.last_kneel.is_none() {
-                    dlog!(Info, "partner", "they are down: the stand-in kneels");
-                }
-                self.last_kneel = Some(Instant::now());
-                world::duck(m, ped, 2000);
-            }
+            self.lying.hold(m, ped, "the stand-in", false);
             self.last_order = None;
             return;
         }
-        if self.last_kneel.take().is_some() {
+        if self.lying.end() {
             dlog!(Info, "partner", "they are up again");
             world::stop(m, ped);
         }

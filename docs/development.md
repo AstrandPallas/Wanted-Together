@@ -170,7 +170,7 @@ For a session with a partner, follow [TESTING.md](../TESTING.md): 15 minutes on 
    - the siren.
 
    Each result shows top right as **ok** or **NO**, and goes in the log. A **NO** tells you which feature won't work before you go looking for it. Don't run it in the middle of a mission: it really does call the police on you for a moment.
-2. **If you ever get stuck** (frozen, kneeling or unkillable), choose **Reset my player**.
+2. **If you ever get stuck** (frozen, stuck on the ground or unkillable), choose **Reset my player**.
 
 ## The field test (with a real partner)
 

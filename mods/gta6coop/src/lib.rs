@@ -22,6 +22,7 @@ mod companion;
 mod crowd;
 mod debug;
 mod doors;
+mod down;
 mod feature;
 mod fieldtest;
 mod follow;

@@ -22,6 +22,7 @@ use coop_net::{PlayerState, Rules, Session, flags};
 use larp_mod_api::{Guid, Mod, Vector3};
 
 use crate::debug::dlog;
+use crate::down::Down;
 use crate::world;
 
 /// How often the stars are compared.
@@ -38,9 +39,8 @@ const BOARD_M: f32 = 7.0;
 /// Boarding: the game's own get-in task; given this long before the
 /// player is put in the seat outright.
 const BOARD_FOR: Duration = Duration::from_secs(4);
-/// While down: health held, knees bent, this often.
+/// While down: health held this often.
 const HOLD_EVERY: Duration = Duration::from_millis(250);
-const KNEEL_EVERY: Duration = Duration::from_millis(1400);
 /// Money is looked at this often, and an earning smaller than this is left
 /// alone (a dollar here and there is not worth a message).
 const MONEY_EVERY: Duration = Duration::from_secs(1);
@@ -147,7 +147,8 @@ pub struct Ctx<'a> {
 pub struct Team {
     life: Life,
     last_hold: Option<Instant>,
-    last_kneel: Option<Instant>,
+    /// Lying there while down.
+    lying: Down,
     last_wanted: Option<Instant>,
     last_report: Option<Instant>,
     theirs_before: u8,
@@ -181,7 +182,7 @@ impl Default for Team {
         Team {
             life: Life::Up,
             last_hold: None,
-            last_kneel: None,
+            lying: Down::default(),
             last_wanted: None,
             last_report: None,
             theirs_before: 0,
@@ -230,6 +231,7 @@ impl Team {
     pub fn reset_player(&mut self, m: &Mod, me: Guid) -> String {
         let was_down = self.downed();
         self.life = Life::Up;
+        self.lying.end();
         self.boarding = None;
         if let Some((car, ..)) = self.stopping.take() {
             world::allow_engine_start(m, car);
@@ -436,12 +438,8 @@ impl Team {
                     }
                     // A passenger stays in their seat: the driver can take them along.
                     Some(_) => {}
-                    None => {
-                        world::freeze(m, me, true);
-                        world::duck(m, me, 2000);
-                    }
+                    None => self.lying.hold(m, me, "you", true),
                 }
-                self.last_kneel = Some(Instant::now());
                 let how = if caught { "a hit that would have killed you".to_string() } else { format!("health {h} of {max}") };
                 dlog!(Info, "team", "you are down ({how}, held at {hold}); {} has {} s to revive you", c.name, self.bleed_out.as_secs());
                 m.notify(&format!("co-op: you are down! {} can revive you", c.name), 6000);
@@ -474,9 +472,8 @@ impl Team {
                         world::set_health(m, me, hold);
                     }
                 }
-                if self.stopping.is_none() && world::vehicle_of(m, me).is_none() && self.last_kneel.is_none_or(|t| t.elapsed() >= KNEEL_EVERY) {
-                    self.last_kneel = Some(Instant::now());
-                    world::duck(m, me, 2000);
+                if self.stopping.is_none() && world::vehicle_of(m, me).is_none() {
+                    self.lying.hold(m, me, "you", true);
                 }
                 Some((format!("DOWN - {} s. {} can revive you", left.as_secs(), c.name), true))
             }
@@ -487,6 +484,7 @@ impl Team {
     /// (`None`) let go to die.
     fn get_up(&mut self, m: &Mod, me: Guid, held: Option<i32>) {
         self.life = Life::Up;
+        self.lying.end();
         if let Some((car, ..)) = self.stopping.take() {
             world::allow_engine_start(m, car);
         }
@@ -520,15 +518,13 @@ impl Team {
     }
 
     /// Down at the wheel: once the car has (nearly) stopped, out of it, and
-    /// on the knees like anyone down.
+    /// on the ground like anyone down.
     fn stop_the_car(&mut self, m: &Mod, me: Guid) {
         let Some((car, since, asked)) = self.stopping else { return };
         if world::vehicle_of(m, me).is_none() {
             self.stopping = None;
             world::allow_engine_start(m, car);
-            world::freeze(m, me, true);
-            world::duck(m, me, 2000);
-            self.last_kneel = Some(Instant::now());
+            self.lying.hold(m, me, "you", true);
             dlog!(Info, "team", "down: out of the car after {:.1} s", since.elapsed().as_secs_f32());
             return;
         }

@@ -103,7 +103,7 @@ const TOUR: &[Step] = &[
     Step { name: "wanted", cmds: &["health 200", "wanted 2"], secs: 15, see: "two stars on it; you get police stars within a few seconds (shared wanted on)" },
     Step { name: "wanted gone", cmds: &["wanted 0"], secs: 12, see: "its stars go, and yours with them" },
     Step { name: "waypoint", cmds: &["waypoint"], secs: 10, see: "a waypoint blip 60 m north of you, with its name" },
-    Step { name: "down", cmds: &["waypoint off", "down on"], secs: 30, see: "it kneels, DOWN over its head; walk up and press H to revive it" },
+    Step { name: "down", cmds: &["waypoint off", "down on"], secs: 30, see: "it lies knocked out, DOWN over its head; walk up and press H to revive it" },
     Step { name: "riding", cmds: &["down off", "ride"], secs: 30, see: "get in a car and drive: it sits beside you in it" },
     Step { name: "quick line", cmds: &["follow", "say 4"], secs: 8, see: "its quick line \"On my way\" on your screen" },
     Step { name: "ping", cmds: &["ping"], secs: 10, see: "a marker on a spot 10 m ahead of it" },

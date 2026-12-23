@@ -112,6 +112,7 @@ pub const NATIVES: &[(&str, u64)] = &[
     ("TASK_JUMP", n::TASK_JUMP),
     ("TASK_CLIMB", n::TASK_CLIMB),
     ("TASK_DUCK", n::TASK_DUCK),
+    ("TASK_KNOCKED_OUT", n::TASK_KNOCKED_OUT),
     ("GET_ENTITY_HEALTH", n::GET_ENTITY_HEALTH),
     ("GET_ENTITY_MAX_HEALTH", n::GET_ENTITY_MAX_HEALTH),
     ("SET_ENTITY_HEALTH", n::SET_ENTITY_HEALTH),
@@ -827,6 +828,16 @@ pub fn climb(m: &Mod, ped: Guid) -> bool {
 /// Kneels `ped` for `ms` (`TASK_DUCK`).
 pub fn duck(m: &Mod, ped: Guid, ms: i32) {
     nat!(m, TASK_DUCK, &Args::new().guid(ped).int(ms));
+}
+
+/// Knocks `ped` out for `ms` from now, or sets the time left when it already
+/// is (`TASK_KNOCKED_OUT(ped, ms, permanent)`).
+pub fn knock_out(m: &Mod, ped: Guid, ms: i32) {
+    nat!(m, TASK_KNOCKED_OUT, &Args::new().guid(ped).int(ms).bool(false));
+}
+
+pub fn is_ragdoll(m: &Mod, ped: Guid) -> bool {
+    nat!(m, IS_PED_RAGDOLL, &Args::new().guid(ped)).is_some_and(|r| r.bool())
 }
 
 pub fn health(m: &Mod, entity: Guid) -> Option<i32> {

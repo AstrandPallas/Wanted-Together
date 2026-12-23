@@ -104,7 +104,7 @@ In the game, press **F7** for the menu (**F1** on VODKA, or the **Co-op** app on
 | `mod coop sync on\|off` | As a guest, whether you follow the host's time and weather. |
 | `mod coop rule ff\|wanted\|revive\|money on\|off` | The rules you host with: friendly fire, shared wanted level, revive, shared money. |
 | `mod coop hud on\|off` | Your partner's blip, name tag and corner panel. |
-| `mod coop reset` | **Reset my player**: unfreezes you, makes you hurtable again and fills your health. Use it if you're ever stuck kneeling, frozen or unkillable, for example after a hot reload (Insert) while you were down. |
+| `mod coop reset` | **Reset my player**: unfreezes you, makes you hurtable again and fills your health. Use it if you're ever stuck on the ground, frozen or unkillable, for example after a hot reload (Insert) while you were down. |
 | `mod coop selftest` | **Run the native self-test** (see [Before your first test](development.md#before-your-first-test)). |
 | `mod coop fieldtest` | The host starts the automatic two-player test (see [The field test](development.md#the-field-test-with-a-real-partner)). `fieldtest stop` stops it, and `fieldtest learn car\|police` saves the car you sit in for it. |
 | `mod coop tp` | Takes you to your partner. |
