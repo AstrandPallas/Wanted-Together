@@ -238,7 +238,7 @@ All of this builds and passes its tests. When this list was written nobody had c
 - the character switch (`SET_PLAYER_MODEL`): its arguments are a guess, so save first;
 - the pause and loading checks (`GET_IS_LOADING_SCREEN_ACTIVE`, `IS_SCREEN_FADED_OUT`, `IS_PLAYER_SWITCH_IN_PROGRESS`);
 - the driver swap's seat moves and `SET_VEHICLE_EXCLUSIVE_DRIVER` being cleared;
-- parts of the mod's own host on VODKA (`host/`), which replaced ViceHook after 0.4.1. Tried on 2026-12-23 with `test.ps1 -Auto`, no other mod loaded: the tick, the calls, the stand-in, the name tag and the corner panel. Still to try: `-AutoGuest` (the host's street on the guest), a controller, typing in the menu, and a real partner. `host.log` says how far it got;
+- parts of the mod's own host on VODKA (`host/`), which replaced ViceHook after 0.4.1. Tried on 2026-12-23 with `test.ps1 -Auto` and `-AutoGuest`, no other mod loaded: both sides pass, and F1, the arrow keys and the drawing of the menu work. Still to try: a controller, typing in the menu, riding in the partner's car, running beside ViceHook, and a real partner. `host.log` says how far it got;
 - hole punching across real routers;
 - the host's world on the guest (`crowd/`): `GET_PED_NEARBY_VEHICLES` (whose result is read in either of two possible forms; anything odd switches it off), `GET_ENTITY_POPULATION_TYPE`, `IS_ENTITY_A_MISSION_ENTITY`, `IS_PED_A_PLAYER`, `SET_CREATE_RANDOM_COPS`, `SET_RANDOM_TRAINS`, `SET_RANDOM_BOATS`, and the door locks;
 - the host's save (`savesync.rs`): whether `_REQUEST_STORY_RESUME` picks up a save written while the game runs, and whether it loads the host's one and not a newer save of the guest's. If not, quit to the main menu and use Load Game, or restart the game;

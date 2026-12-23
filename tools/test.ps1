@@ -72,8 +72,9 @@ param(
     [int]$AutoMinutes = 30,
     # With -Auto: how long the game may take to put the player in the world.
     [int]$WorldMinutes = 10,
-    # With -Auto: the car model (hex) the bot drives in its fast-car step.
-    # Default: test_car, else test_police, from the mod's settings.
+    # With -Auto: the car model (hex) the bot drives in its fast-car step, and
+    # with -AutoGuest its street's cars too. Default: test_car, else
+    # test_police, from the mod's settings, else a car the tests have used.
     [string]$BotCar = "",
     # -AutoGuest: a real door for the bot to open, "HEX,X,Y,Z". Default: the
     # last one a host run sent (the bot's logs), if there is one.
@@ -370,6 +371,8 @@ if ($Auto) {
                 if ($set[$k] -and $set[$k] -notmatch '^(0x)?0+$') { $car = $set[$k]; break }
             }
         }
+        # With none, the bot's street has no cars and -AutoGuest fails.
+        if (-not $car) { $car = "006fb8715d528cae" }
 
         # The ask: the mod reads it when it loads, and deletes it.
         New-Item -ItemType Directory -Force -Path $dataDir | Out-Null
