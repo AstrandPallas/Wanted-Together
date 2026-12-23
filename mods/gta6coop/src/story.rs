@@ -14,7 +14,7 @@
 //! when one is found. Whether a mission was passed or failed is a guess
 //! either way: "failed" when the player was dead or down in its last 10 s.
 
-use std::cell::RefCell;
+use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use coop_net::{Role, activity, flags};
@@ -104,9 +104,8 @@ struct Probe {
     last: Option<u8>,
 }
 
-thread_local! {
-    static PROBE: RefCell<Probe> = RefCell::new(Probe::default());
-}
+/// Shared by all threads: the game runs the mod's frame on several in turn.
+static PROBE: Mutex<Option<Probe>> = Mutex::new(None);
 
 impl Probe {
     /// Logs the first answer (or refusal) of an untested native once.
@@ -164,17 +163,17 @@ impl Probe {
 /// value). `scene`: a cutscene, as `sync.rs` reads it. Cheap enough for each
 /// sample: the slower reads are kept for 200 ms. Changes are logged once.
 pub fn activity(m: &Mod, scene: bool) -> u8 {
-    PROBE.with_borrow_mut(|p| {
-        let now = Instant::now();
-        p.read(m, now);
-        p.reads.paused = p.paused(m, now);
-        let a = classify(p.reads, scene);
-        if p.last != Some(a) {
-            dlog!(Info, "story", "this player is {} now ({:?}, cutscene {scene})", activity::name(a), p.reads);
-            p.last = Some(a);
-        }
-        a
-    })
+    let mut probe = PROBE.lock().unwrap_or_else(PoisonError::into_inner);
+    let p = probe.get_or_insert_default();
+    let now = Instant::now();
+    p.read(m, now);
+    p.reads.paused = p.paused(m, now);
+    let a = classify(p.reads, scene);
+    if p.last != Some(a) {
+        dlog!(Info, "story", "this player is {} now ({:?}, cutscene {scene})", activity::name(a), p.reads);
+        p.last = Some(a);
+    }
+    a
 }
 
 /// The HUD words for a player starting `a`.

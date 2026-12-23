@@ -614,11 +614,12 @@ pub fn screen_faded_in(m: &Mod) -> bool {
 
 /// The game shows a cutscene (or a fade): its gameplay and cinematic
 /// cameras are both off the screen, or the screen is not faded in. SixM's
-/// `scene.rs` uses the same test.
+/// `scene.rs` uses the same test. The mod's own spectator camera also takes
+/// the gameplay camera off the screen: that is no cutscene.
 pub fn watching_scene(m: &Mod) -> bool {
     let gameplay = || nat!(m, IS_GAMEPLAY_CAM_RENDERING, &Args::new()).map(|r| r.bool());
     let cinematic = || nat!(m, IS_CINEMATIC_CAM_RENDERING, &Args::new()).map(|r| r.bool());
-    !screen_faded_in(m) || (gameplay() == Some(false) && cinematic() == Some(false))
+    !screen_faded_in(m) || (gameplay() == Some(false) && cinematic() == Some(false) && !crate::spectate::has_the_screen(m))
 }
 
 /// The time of day: hours, minutes, seconds.

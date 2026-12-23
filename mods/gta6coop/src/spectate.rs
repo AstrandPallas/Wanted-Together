@@ -10,6 +10,7 @@
 //! what it got, and any sign of trouble turns spectating off for the rest
 //! of the game: a script camera left rendering would lock the player's view.
 
+use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use coop_net::{PlayerState, flags};
@@ -19,6 +20,55 @@ use larp_mod_api::{Args, Guid, Mod, Result4, Vector3};
 use crate::debug::dlog;
 use crate::feature::{Feature, Frame};
 use crate::world;
+
+/// How long the game's own camera may take to be reported on or off the
+/// screen after ours comes or goes (about 1 s when ours came, 2026-12-23).
+const SETTLE: Duration = Duration::from_secs(2);
+/// An attached camera less than this far above the partner (m) hangs on a
+/// tilted body: a tumbling stand-in swung it 2 m under the road.
+const LOW: f32 = 0.5;
+/// How often an attached camera's place is looked at.
+const LOOK_EVERY: Duration = Duration::from_millis(500);
+
+/// Our camera, as the cutscene check needs to know it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Ours {
+    /// Never shown, or the session has none.
+    Never,
+    /// Showing, since then.
+    On(i32, Instant),
+    /// Gone, since then.
+    Off(Instant),
+}
+
+/// Shared by all threads: the game runs the mod's frame on several in turn.
+/// Kept per thread, only the one that made the camera knew of it, and the
+/// stand-in flickered.
+static OURS: Mutex<Ours> = Mutex::new(Ours::Never);
+
+fn ours() -> Ours {
+    *OURS.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn set_ours(to: Ours) {
+    *OURS.lock().unwrap_or_else(PoisonError::into_inner) = to;
+}
+
+/// Whether our camera explains the game's own being off the screen.
+/// `rendering`: what `IS_CAM_RENDERING` says of ours. A cutscene that takes
+/// the screen from ours still counts as one.
+fn explains(ours: Ours, rendering: Option<bool>, now: Instant) -> bool {
+    match ours {
+        Ours::Never => false,
+        Ours::On(_, since) => rendering != Some(false) || now.saturating_duration_since(since) < SETTLE,
+        Ours::Off(since) => now.saturating_duration_since(since) < SETTLE,
+    }
+}
+
+/// An attached camera at height `cam` is too low over a partner at `partner`.
+fn too_low(cam: f32, partner: f32) -> bool {
+    cam < partner + LOW
+}
 
 /// How long after going down before the camera switches over, so the player
 /// sees what happened.
@@ -71,6 +121,17 @@ macro_rules! nat {
     ($m:expr, $name:ident, $args:expr) => {
         call($m, n::$name, stringify!($name), $args)
     };
+}
+
+/// The game's own camera is off the screen because of the spectator camera,
+/// not a cutscene (see [`world::watching_scene`]).
+pub fn has_the_screen(m: &Mod) -> bool {
+    let ours = ours();
+    let rendering = match ours {
+        Ours::On(handle, _) => nat!(m, IS_CAM_RENDERING, &Args::new().int(handle)).map(|r| r.bool()),
+        _ => None,
+    };
+    explains(ours, rendering, Instant::now())
 }
 
 fn call(m: &Mod, hash: u64, name: &'static str, args: &Args) -> Option<Result4> {
@@ -135,6 +196,7 @@ struct Cam {
     attached: Option<Guid>,
     /// When the attachment is to be checked.
     check_at: Option<Instant>,
+    place_logged: bool,
     /// Attaching did not take: always move it.
     manual: bool,
     /// The stand-in it is pointed at (in the moved mode).
@@ -238,6 +300,7 @@ impl Spectate {
             return;
         }
         let active = nat!(m, SET_CAM_ACTIVE, &Args::new().int(handle).bool(true));
+        set_ours(Ours::On(handle, Instant::now()));
         let render = nat!(m, RENDER_SCRIPT_CAMS, &Args::new().bool(true).bool(false).int(0).bool(true).bool(false).int(0));
         dlog!(Info, "spectate", "camera {handle} on: SET_CAM_ACTIVE {}, RENDER_SCRIPT_CAMS {}", active.is_some(), render.is_some());
         if active.is_none() || render.is_none() {
@@ -280,13 +343,20 @@ impl Spectate {
         if let (Some(at), Some(ped)) = (cam.check_at, cam.attached)
             && Instant::now() >= at
         {
-            cam.check_at = None;
+            cam.check_at = Some(Instant::now() + LOOK_EVERY);
             let got = nat!(m, GET_CAM_COORD, &Args::new().int(cam.handle)).map(|r| r.vector());
             let partner = world::coords(m, ped);
             let off = got.zip(partner).map(|(a, b)| a.distance(b));
-            dlog!(Info, "spectate", "attached camera at {got:?}, partner at {partner:?}: {off:?} m apart");
-            if off.is_none_or(|d| !d.is_finite() || d > ATTACH_SLACK) {
-                dlog!(Info, "spectate", "attaching did not take: moving the camera each frame instead");
+            if !cam.place_logged {
+                cam.place_logged = true;
+                dlog!(Info, "spectate", "attached camera at {got:?}, partner at {partner:?}: {off:?} m apart");
+            }
+            let lost = off.is_none_or(|d| !d.is_finite() || d > ATTACH_SLACK);
+            let low = got.zip(partner).is_some_and(|(a, b)| too_low(a.z, b.z));
+            if lost || low {
+                let why = if lost { "attaching did not take" } else { "the partner's body is tilted and holds the camera too low" };
+                dlog!(Info, "spectate", "{why} (camera {got:?}, partner {partner:?}): moving the camera each frame instead");
+                cam.check_at = None;
                 nat!(m, DETACH_CAM, &Args::new().int(cam.handle));
                 cam.attached = None;
                 cam.manual = true;
@@ -340,6 +410,9 @@ impl Spectate {
         };
         let shown = cam.since.elapsed();
         self.total += shown;
+        if matches!(ours(), Ours::On(..)) {
+            set_ours(Ours::Off(Instant::now()));
+        }
         let render = nat!(m, RENDER_SCRIPT_CAMS, &Args::new().bool(false).bool(false).int(0).bool(true).bool(false).int(0));
         let active = nat!(m, SET_CAM_ACTIVE, &Args::new().int(cam.handle).bool(false));
         if cam.attached.is_some() {
@@ -366,7 +439,7 @@ impl Spectate {
 
 impl Cam {
     fn new(handle: i32) -> Self {
-        Cam { handle, since: Instant::now(), attached: None, check_at: None, manual: false, pointed: None, at: None, rendering_checked: false }
+        Cam { handle, since: Instant::now(), attached: None, check_at: None, place_logged: false, manual: false, pointed: None, at: None, rendering_checked: false }
     }
 
     /// Attaches the camera behind and above `ped`, looking at it; falls back
@@ -494,6 +567,39 @@ impl Feature for Spectate {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn our_own_camera_is_no_cutscene() {
+        let t0 = Instant::now();
+        let at = |s: f32| t0 + Duration::from_secs_f32(s);
+        // No camera of ours: the game's being off is a cutscene.
+        assert!(!explains(Ours::Never, None, t0));
+        // Ours shows, however long, and also when the game cannot say.
+        assert!(explains(Ours::On(3, t0), Some(true), at(30.0)));
+        assert!(explains(Ours::On(3, t0), None, at(30.0)));
+        // Not reported yet just after it came; later a cutscene has the screen.
+        assert!(explains(Ours::On(3, t0), Some(false), at(1.0)));
+        assert!(!explains(Ours::On(3, t0), Some(false), at(3.0)));
+        // Gone: the game's own camera gets a moment to come back.
+        assert!(explains(Ours::Off(t0), None, at(1.0)));
+        assert!(!explains(Ours::Off(t0), None, at(3.0)));
+    }
+
+    #[test]
+    fn every_thread_knows_of_our_camera() {
+        let on = Ours::On(7, Instant::now());
+        std::thread::spawn(move || set_ours(on)).join().unwrap();
+        assert_eq!(ours(), on);
+        assert_eq!(std::thread::spawn(ours).join().unwrap(), on);
+        set_ours(Ours::Never);
+    }
+
+    #[test]
+    fn a_camera_under_a_tumbling_partner_is_too_low() {
+        // Both as logged on 2026-12-23: standing, and thrown out of a car.
+        assert!(!too_low(5.19, 3.19));
+        assert!(too_low(1.96, 3.89));
+    }
 
     fn wants() -> Wants {
         Wants { setting: true, chosen: None, broken: false, me_out: true, out_for: DELAY, partner_up: true }

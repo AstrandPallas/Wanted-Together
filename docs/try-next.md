@@ -22,8 +22,19 @@ Press **Home** the moment something looks wrong: it marks the log.
          fully after? 3 s after it was let go the game read it at 0.16 (0 is shut). It was reported
          to open as the bot walked into it, but the bot came no nearer than 7.9 m in the log.
    - [x] the rain step: rain was seen to fall.
-2. **Drive a car as host.** `tools\test.ps1 -Auto`, then get in a car and drive on a road. This is
-   the one check that is always skipped (riding along).
+2. **Drive a car as host.** Not with `-Auto`: it always skips riding along. Start the game, host from
+   the menu (F3), then run `target\release\coop-bot.exe join 127.0.0.1:PORT --mode ride` (the port
+   is in the mod's settings).
+   - [x] done on 23 December: three drives in two cars, the bot in its seat in all 131 samples, up to
+         59 m/s, in and out with the driver each time (`coop-20261223-154910.log`).
+3. **Go down with a partner there.** With the same bot, get badly hurt and wait:
+   - [x] the view goes to your partner after 1.5 s, from above and behind, and they stay visible:
+         seen by hand on 23 December, no flicker, hidden 0 times (`coop-20261223-171922.log`). It
+         took two fixes: the mod took its own camera for a cutscene, and then only one of the
+         threads the game runs the mod on knew of that camera.
+   - [x] back up again, the view returns to you and they are still visible.
+   - [ ] the camera stays above the road when your partner is thrown out of a car and tumbles. It
+         went 2 m under once; the fix for that has not been needed since, so it is untested.
 
 ## With a second person
 
@@ -48,5 +59,3 @@ Follow [testing-world-sync.md](testing-world-sync.md). What matters most:
 - Copied street people carry no guns: giving one to a copy crashes the game.
 - Rain is on or off more than a matched strength, and the guest's own wind can't be calmed.
 - Passengers of things that aren't shared (trains) are left out rather than shown in the air.
-- While you are down and watching your partner, the mod takes its own camera for a cutscene and hides
-  the partner's stand-in (`coop-20261223-115210.log`, 11:54:16).
