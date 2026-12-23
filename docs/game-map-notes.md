@@ -319,9 +319,20 @@ real. `vicehook::door_can_be_asked` walks the same steps first.
 
 ## A car at rest does not take a speed
 
-`SET_ENTITY_VELOCITY` on a car copy that has come to rest does nothing: it is
-not frozen, not static, has collision round it, and still reads 0 m/s. After
-`ACTIVATE_PHYSICS` it takes the speed. Measured 2026-12-23 over about 26,000
-frames of the host's cars, as the share of frames it really moved in when it
-should: `ACTIVATE_PHYSICS` 99%, `SET_ENTITY_DYNAMIC` 99%,
-`SET_VEHICLE_FORWARD_SPEED` 98% (few frames), none of them 38% (few frames).
+`SET_ENTITY_VELOCITY` on a car copy at rest with nobody at the wheel does
+nothing: it is not frozen, not static, has collision round it, and still
+reads 0 m/s. `SET_VEHICLE_FORWARD_SPEED` (guid, m/s, false) first does get it
+going. Measured 2026-12-23 on cars of a replayed real street, as the share of
+frames a car moved in when it should: 369 of 376 with it, 83 of 220 with
+nothing.
+
+`ACTIVATE_PHYSICS` and `SET_ENTITY_DYNAMIC` looked as good in that run (99%),
+but nearly all their cars were the bot's own, which have drivers and move
+anyway. With `ACTIVATE_PHYSICS` alone the street's driverless cars still
+stood still in the next run.
+
+## Drivers are missing from the list of people nearby
+
+`GET_PED_NEARBY_PEDS` leaves out most people in cars: of 65 moving cars the
+host sent in a minute, 52 had nobody in them. The seats
+(`GET_PED_IN_VEHICLE_SEAT`) are read as well.

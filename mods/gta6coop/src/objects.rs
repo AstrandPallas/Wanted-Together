@@ -36,7 +36,7 @@
 //! are a guess: that is why it is off) and sends only the pickups and the
 //! objects that moved or broke since it first saw them ([`worth_sending`]).
 //! The guest finds its own matching object (same model, where the host's
-//! was first seen: `GET_CLOSEST_OBJECT_OF_TYPE`), moves it to where the
+//! was first seen: `the closest listed object`), moves it to where the
 //! host's is now, hides it when the host's broke or was taken, and shows it
 //! again when it leaves the host's street or the session ends. Nothing of
 //! the guest's own is deleted. With `objects spawn on` a copy is made
@@ -99,7 +99,6 @@ const NATIVES: &[(&str, u64)] = &[
     ("DOES_PICKUP_OBJECT_EXIST", n::DOES_PICKUP_OBJECT_EXIST),
     ("HAS_OBJECT_BEEN_BROKEN", n::HAS_OBJECT_BEEN_BROKEN),
     ("BLOCK_PICKUP_FROM_PLAYER_COLLECTION", n::BLOCK_PICKUP_FROM_PLAYER_COLLECTION),
-    ("GET_CLOSEST_OBJECT_OF_TYPE", n::GET_CLOSEST_OBJECT_OF_TYPE),
     ("CREATE_OBJECT", n::CREATE_OBJECT),
     ("DELETE_OBJECT", n::DELETE_OBJECT),
 ];
@@ -407,7 +406,7 @@ const REACH: f32 = 1.3;
 const TOOK_NEAR: f32 = 4.0;
 /// A copy queued with `CREATE_OBJECT` turns up within this, or is given up.
 const FIND_FOR: Duration = Duration::from_secs(3);
-/// Wrong-model answers from `GET_CLOSEST_OBJECT_OF_TYPE` with no right one
+/// Wrong-model answers from `the closest listed object` with no right one
 /// before it is taken for talking nonsense.
 const WRONG_MODELS: u32 = 20;
 /// What a create native needs in its hidden last slot (see world.rs).
@@ -1011,8 +1010,8 @@ impl Objects {
             .collect();
         let mut found = None;
         for at in [p.from, Some(p.pos)].into_iter().flatten() {
-            let g = nat!(m, GET_CLOSEST_OBJECT_OF_TYPE, &Args::new().vector(v3(at)).float(MATCH_RADIUS).u64(p.model).bool(false).bool(false).bool(false)).map(Result4::guid);
-            self.firsts.log(CLOSEST, "GET_CLOSEST_OBJECT_OF_TYPE", || format!("{g:?} for {:016x}", p.model));
+            let g = Some(world::closest_object(m, v3(at), MATCH_RADIUS, p.model));
+            self.firsts.log(CLOSEST, "the closest listed object", || format!("{g:?} for {:016x}", p.model));
             let Some(g) = g.filter(|g| g.is_some() && !used.contains(g)) else { continue };
             if world::model_of(m, g) == Some(p.model) {
                 self.right_models += 1;
@@ -1022,7 +1021,7 @@ impl Objects {
             self.wrong_models += 1;
         }
         if found.is_none() && self.right_models == 0 && self.wrong_models >= WRONG_MODELS {
-            self.break_props(m, format!("GET_CLOSEST_OBJECT_OF_TYPE gave {WRONG_MODELS} objects of another model and none of the one asked"));
+            self.break_props(m, format!("the closest listed object gave {WRONG_MODELS} objects of another model and none of the one asked"));
             return;
         }
         if let Some(g) = found {
@@ -1067,7 +1066,7 @@ impl Objects {
     fn find_asked(&mut self, m: &Mod, id: u16, at: Vector3, since: Instant, now: Instant) {
         let Some(model) = self.mirrors.get(&id).map(|c| c.prop.model) else { return };
         let used: Vec<Guid> = self.mirrors.values().filter_map(|c| if let Slot::Own(g) | Slot::Copy(g) = c.slot { Some(g) } else { None }).collect();
-        let g = nat!(m, GET_CLOSEST_OBJECT_OF_TYPE, &Args::new().vector(at).float(MATCH_RADIUS).u64(model).bool(false).bool(false).bool(false)).map(Result4::guid).filter(|g| g.is_some() && !used.contains(g));
+        let g = Some(world::closest_object(m, at, MATCH_RADIUS, model)).filter(|g| g.is_some() && !used.contains(g));
         let Some(c) = self.mirrors.get_mut(&id) else { return };
         match g {
             Some(g) => {

@@ -57,7 +57,7 @@ pub const NATIVES: &[(&str, u64)] = &[
     ("GET_ENTITY_MODEL", n::GET_ENTITY_MODEL),
     ("GET_ENTITY_ROTATION", n::GET_ENTITY_ROTATION),
     ("GET_ENTITY_VELOCITY", n::GET_ENTITY_VELOCITY),
-    ("ACTIVATE_PHYSICS", n::ACTIVATE_PHYSICS),
+    ("SET_VEHICLE_FORWARD_SPEED", n::SET_VEHICLE_FORWARD_SPEED),
     ("GET_GROUND_Z_AND_NORMAL_FOR_3D_COORD", n::GET_GROUND_Z_AND_NORMAL_FOR_3D_COORD),
     ("GET_PED_IN_VEHICLE_SEAT", n::GET_PED_IN_VEHICLE_SEAT),
     ("GET_SAFE_COORD_FOR_PED", n::GET_SAFE_COORD_FOR_PED),
@@ -301,25 +301,39 @@ pub fn request_vehicle(m: &Mod, model: u64, at: Vector3, heading_degrees: f32) -
 
 /// The nearest ped of `model` to `at` within `radius`, none of `not`.
 pub fn closest_ped_of(m: &Mod, at: Vector3, radius: f32, model: u64, not: &[Guid]) -> Option<Guid> {
-    nearest_listed(m, at, radius, model, false, not)
+    nearest_listed(m, at, radius, model, 1, not)
+}
+
+/// The nearest object of `model` within `radius` of `at`; no guid for none.
+/// Not `GET_CLOSEST_OBJECT_OF_TYPE`, kin to the call [`closest_vehicle`]
+/// avoids: it found nothing for a door that stood there.
+pub fn closest_object(m: &Mod, at: Vector3, radius: f32, model: u64) -> Guid {
+    nearest_listed(m, at, radius, model, LIST_OBJECTS, &[]).unwrap_or(Guid::NONE)
 }
 
 /// The people (or the vehicles) within `radius` of `at`, in no order: the
 /// game's own listing, which reads nothing of their models.
 pub fn listed_near(m: &Mod, at: Vector3, radius: f32, vehicles: bool) -> Vec<Guid> {
+    listed(m, at, radius, if vehicles { 2 } else { 1 })
+}
+
+fn listed(m: &Mod, at: Vector3, radius: f32, kind: i32) -> Vec<Guid> {
     let Some(set) = nat!(m, CREATE_ITEMSET, &Args::new().bool(true)).map(|r| r.int()).filter(|s| *s != 0 && *s != -1) else {
         return Vec::new();
     };
-    let kind = if vehicles { 2 } else { 1 };
     nat!(m, _GET_ENTITIES_NEAR_POINT, &Args::new().vector(at).float(radius).int(set).int(kind));
     let size = nat!(m, GET_ITEMSET_SIZE, &Args::new().int(set)).map_or(0, |r| r.int()).clamp(0, 256);
     let mut out = Vec::new();
     for i in 0..size {
+        if kind == LIST_OBJECTS {
+            out.extend(listed_object(m, set, i));
+            continue;
+        }
         let Some(item) = nat!(m, GET_INDEXED_ITEM_IN_ITEMSET, &Args::new().int(i).int(set)).map(|r| r.int()).filter(|i| *i != 0) else {
             continue;
         };
         let args = Args::new().int(item);
-        let g = if vehicles { nat!(m, _GET_VEHICLE_FROM_INDEXED_ITEM, &args) } else { nat!(m, _GET_PED_FROM_INDEXED_ITEM, &args) };
+        let g = if kind == 2 { nat!(m, _GET_VEHICLE_FROM_INDEXED_ITEM, &args) } else { nat!(m, _GET_PED_FROM_INDEXED_ITEM, &args) };
         out.extend(g.map(|r| r.guid()).filter(|g| g.is_some()));
     }
     nat!(m, DESTROY_ITEMSET, &Args::new().int(set));
@@ -327,8 +341,8 @@ pub fn listed_near(m: &Mod, at: Vector3, radius: f32, vehicles: bool) -> Vec<Gui
 }
 
 /// The nearest of `model` (0: any) in [`listed_near`], none of `not`.
-fn nearest_listed(m: &Mod, at: Vector3, radius: f32, model: u64, vehicles: bool, not: &[Guid]) -> Option<Guid> {
-    listed_near(m, at, radius, vehicles)
+fn nearest_listed(m: &Mod, at: Vector3, radius: f32, model: u64, kind: i32, not: &[Guid]) -> Option<Guid> {
+    listed(m, at, radius, kind)
         .into_iter()
         .filter(|g| !not.contains(g) && (model == 0 || model_of(m, *g) == Some(model)))
         .filter_map(|g| Some((g, coords(m, g)?.distance(at))))
@@ -340,12 +354,12 @@ fn nearest_listed(m: &Mod, at: Vector3, radius: f32, model: u64, vehicles: bool,
 /// `GET_CLOSEST_VEHICLE`: it faults on a vehicle whose model is already let
 /// go of, with the lock every native takes held.
 pub fn closest_vehicle(m: &Mod, at: Vector3, radius: f32, model: u64) -> Option<Guid> {
-    nearest_listed(m, at, radius, model, true, &[])
+    nearest_listed(m, at, radius, model, 2, &[])
 }
 
 /// The same, none of `not`.
 pub fn closest_vehicle_of(m: &Mod, at: Vector3, radius: f32, model: u64, not: &[Guid]) -> Option<Guid> {
-    nearest_listed(m, at, radius, model, true, not)
+    nearest_listed(m, at, radius, model, 2, not)
 }
 
 pub fn exists(m: &Mod, entity: Guid) -> bool {
@@ -477,10 +491,11 @@ pub fn set_velocity(m: &Mod, entity: Guid, v: Vector3) {
 }
 
 /// [`set_velocity`] for a vehicle that is to move at `speed`: one at rest
-/// does not take a velocity until its physics is woken.
+/// (with nobody at the wheel, mostly) takes no velocity, but does take a
+/// forward speed, and a velocity after that.
 pub fn drive_at(m: &Mod, vehicle: Guid, v: Vector3, speed: f32) {
     if speed > 0.5 && velocity(m, vehicle).is_none_or(|v| v.x.hypot(v.y) < 0.1) {
-        nat!(m, ACTIVATE_PHYSICS, &Args::new().guid(vehicle));
+        nat!(m, SET_VEHICLE_FORWARD_SPEED, &Args::new().guid(vehicle).float(speed).bool(false));
     }
     set_velocity(m, vehicle, v);
 }

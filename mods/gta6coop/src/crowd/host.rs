@@ -216,7 +216,13 @@ pub(super) struct Host {
     /// The last numbers given a look read and a task read.
     look_cursor: u16,
     task_cursor: u16,
+    /// Who sits where, as the vehicles' seats were last read: the game's
+    /// list of people nearby misses most drivers.
+    seats: HashMap<Guid, (Guid, i8)>,
 }
+
+/// Passenger seats read for who sits in them.
+const SEATS_READ: i32 = 4;
 
 impl Host {
     /// Notes `g` is still about, or starts following it if `new` allows
@@ -447,11 +453,26 @@ impl Crowd {
                 _ if looks.contains(&id) => Some(read),
                 _ => None,
             };
-            let d = if kind == ent::VEHICLE {
+            let mut d = if kind == ent::VEHICLE {
                 self.vehicle_detail(m, g, prev, look)
             } else {
                 self.ped_detail(m, g, me, prev, tasks.contains(&id))
             };
+            if kind == ent::VEHICLE {
+                self.host.seats.retain(|_, (car, _)| *car != g);
+                let last = if d.driven { world::passenger_seats(m, g).min(SEATS_READ) } else { -1 };
+                for seat in -1..last {
+                    if let Some(p) = world::ped_in_seat(m, g, seat).filter(|p| !skip.contains(p)) {
+                        self.host.seats.insert(p, (g, seat as i8));
+                        self.host.see(m, p, ent::PED, now, &mut new);
+                    }
+                }
+            } else if d.car.is_none()
+                && let Some(&(car, seat)) = self.host.seats.get(&g)
+                && world::ped_in_seat(m, car, i32::from(seat)) == Some(g)
+            {
+                (d.car, d.seat, d.unseated) = (Some(car), seat, false);
+            }
             if let Some(car) = d.car.filter(|c| !skip.contains(c)) {
                 // A vehicle the lists missed: followed too, to seat its
                 // people in.

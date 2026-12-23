@@ -44,7 +44,7 @@
 //!
 //! **Copying them (guest).** For each door of the host's round the guest
 //! finds its own: the object of the same model nearest where the host's
-//! stands (`GET_CLOSEST_OBJECT_OF_TYPE`), then its door handle. First it
+//! stands (`the closest listed object`), then its door handle. First it
 //! reads that door's own flag and ratio; then it locks it and sets its open
 //! ratio like the host's (writing only what differs), and keeps pushing the
 //! ratio while the door swings back. A door that drops out of the rounds is
@@ -87,7 +87,6 @@ const NATIVES: &[(&str, u64)] = &[
     ("_GET_OBJECT_FROM_INDEXED_ITEM", n::_GET_OBJECT_FROM_INDEXED_ITEM),
     ("_GET_ENTITIES_NEAR_POINT", n::_GET_ENTITIES_NEAR_POINT),
     ("IS_ENTITY_AN_OBJECT", n::IS_ENTITY_AN_OBJECT),
-    ("GET_CLOSEST_OBJECT_OF_TYPE", n::GET_CLOSEST_OBJECT_OF_TYPE),
     ("IS_DOOR_CLOSED", n::IS_DOOR_CLOSED),
     ("GET_DOOR_FROM_ENTITY (guess 00d31bce46639701)", GET_DOOR_FROM_ENTITY),
     ("GET_DOOR_FLAG (guess 582304c39fd40485)", GET_DOOR_FLAG),
@@ -147,7 +146,7 @@ impl Nat {
             Nat::Flag => "GET_DOOR_FLAG (582304c39fd40485)",
             Nat::SetFlag => "SET_DOOR_FLAG (e7b4fe10adc1e3b8)",
             Nat::SetRatio => "SET_DOOR_OPEN_RATIO (d86113579ec79365)",
-            Nat::Closest => "GET_CLOSEST_OBJECT_OF_TYPE",
+            Nat::Closest => "the closest listed object",
         }
     }
 }
@@ -413,7 +412,7 @@ const SHOW_RADIUS: f32 = 80.0;
 /// this often.
 const RATIO_OFF: f32 = 0.1;
 const PUSH_EVERY: Duration = Duration::from_millis(500);
-/// Wrong-model answers from `GET_CLOSEST_OBJECT_OF_TYPE` with no right one
+/// Wrong-model answers from `the closest listed object` with no right one
 /// before it is taken for talking nonsense.
 const WRONG_MODELS: u32 = 20;
 
@@ -1023,7 +1022,7 @@ impl Doors {
     fn look(&mut self, m: &Mod, k: Key, now: Instant) {
         let Some(want) = self.mine.get(&k).map(|c| c.want.clone()) else { return };
         let used: Vec<Guid> = self.mine.values().filter_map(|c| if let Slot::Own { entity, .. } = c.slot { Some(entity) } else { None }).collect();
-        let g = call(m, n::GET_CLOSEST_OBJECT_OF_TYPE, "GET_CLOSEST_OBJECT_OF_TYPE", &Args::new().vector(v3(want.pos)).float(MATCH_RADIUS).u64(want.model).bool(false).bool(false).bool(false)).map(Result4::guid);
+        let g = Some(world::closest_object(m, v3(want.pos), MATCH_RADIUS, want.model));
         self.checks.first(Nat::Closest, || format!("{g:?} for {:016x}", want.model));
         let found = match g.filter(|g| g.is_some() && !used.contains(g)) {
             Some(g) if world::model_of(m, g) == Some(want.model) => {
@@ -1037,7 +1036,7 @@ impl Doors {
             None => None,
         };
         if found.is_none() && self.right_models == 0 && self.wrong_models >= WRONG_MODELS {
-            self.give_up(m, format!("GET_CLOSEST_OBJECT_OF_TYPE gave {WRONG_MODELS} objects of another model and none of the one asked"));
+            self.give_up(m, format!("the closest listed object gave {WRONG_MODELS} objects of another model and none of the one asked"));
             return;
         }
         let handle = match found.map(|g| self.door_of(m, g)) {
