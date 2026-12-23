@@ -1,6 +1,6 @@
 [package]
 name = "coop-bot"
-description = "A fake second player for testing gta6coop alone: joins (or hosts) a game and plays the other protagonist."
+description = "A fake second player for testing Wanted Together alone: joins (or hosts) a game and plays the other protagonist."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -9,6 +9,7 @@ publish.workspace = true
 
 [dependencies]
 coop-net.workspace = true
+serde_json.workspace = true
 
 [lints]
 workspace = true

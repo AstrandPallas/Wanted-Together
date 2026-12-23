@@ -14,12 +14,14 @@
 //! F8 (or `mod coop mark <note>`) marks a moment in both players' logs, and
 //! `mod coop dump` writes everything the mod knows into it.
 
+mod asked;
 mod autotest;
 mod phoneprobe;
 mod commands;
 mod companion;
 mod crowd;
 mod debug;
+mod doors;
 mod feature;
 mod fieldtest;
 mod follow;
@@ -237,14 +239,14 @@ fn main(m: Mod) {
     let menu_key = c.settings.menu_key;
     *coop() = Some(c);
     m.log(&format!(
-        "gta6coop loaded: {} for the menu{}. Log: {}",
+        "Wanted Together loaded: {} for the menu{}. Log: {}",
         key_name(menu_key),
         if vicehook::active() { "" } else { ", or `mod coop` in the console" },
         path.map_or_else(|| "(none: see above)".into(), |p| p.display().to_string())
     ));
 
     let t = m.clone();
-    let mut menu = Menu::new("Story co-op").key(menu_key).width(46);
+    let mut menu = Menu::new("Wanted Together").key(menu_key).width(46);
     let mut typing = None;
     m.on_tick(move || tick(&t, &mut menu, &mut typing));
 
@@ -294,6 +296,7 @@ fn start_session(c: &mut Coop, s: Session) {
 }
 
 fn end_session(m: &Mod, c: &mut Coop, why: &str) {
+    asked::clear();
     if let Some(mut s) = c.session.take() {
         drain_trace(&s);
         dlog!(Info, "net", "session over ({why}) after {:.0} s; totals: {}", c.session_started.map_or(0.0, |t| t.elapsed().as_secs_f32()), stats_line(&s.stats(), s.send_errors()));
@@ -349,11 +352,18 @@ fn tick(m: &Mod, menu: &mut Menu, typing: &mut Option<Typing>) {
         for want in std::mem::take(&mut c.auto_wants) {
             match want {
                 autotest::Want::Host => actions.push(Action::Host { port: None, code: None }),
+                autotest::Want::Join(address) => actions.push(Action::Join { address, code: None }),
                 autotest::Want::Leave => actions.push(Action::Leave),
                 autotest::Want::Press => c.press_interact = true,
                 autotest::Want::Command(words) => {
                     let w: Vec<&str> = words.iter().map(String::as_str).collect();
-                    let r = c.features.all().into_iter().find_map(|f| f.command(&w)).unwrap_or_else(|| Err("no feature knows it".into()));
+                    // A feature's own command, or one of the mod's (`sync air on`).
+                    let r = c.features.all().into_iter().find_map(|f| f.command(&w)).unwrap_or_else(|| {
+                        commands::parse_command(&words.join(" ")).map(|a| {
+                            actions.push(a);
+                            "queued".into()
+                        })
+                    });
                     dlog!(Info, "autotest", "ran `{}`: {r:?}", words.join(" "));
                 }
             }
@@ -466,6 +476,16 @@ fn auto_frame(m: &Mod, c: &mut Coop) {
         their_car,
         their_car_pos: their_car.and_then(|g| world::coords(m, g)),
         counts: &c.partner.counts,
+        booms_made: c.features.objects.booms_made(),
+        fires_made: c.features.objects.fires_made(),
+        world: c.auto.is_guest().then(|| {
+            let (rain, wind) = sync::air_now(m);
+            let mut w = autotest::World { rain, wind, blips: c.features.mission_sync.shown(), ..Default::default() };
+            c.features.crowd.world_seen(m, &mut w);
+            c.features.objects.world_seen(&mut w);
+            c.features.doors.world_seen(&mut w);
+            w
+        }),
     };
     let events = std::mem::take(&mut c.auto_events);
     let wants = c.auto.step(m, &look, &events);
@@ -657,7 +677,9 @@ fn frame(m: &Mod, c: &mut Coop) {
             | Event::MissionEnded { .. }
             | Event::LogReceived { .. }
             | Event::Boom(_)
-            | Event::Collected { .. }) => {
+            | Event::Collected { .. }
+            | Event::BoomAsked(_)
+            | Event::HazardAsked(_)) => {
                 match &e {
                     Event::LogReceived { name, bytes, missing } => dlog!(Debug, "net", "for the features: a log {name} ({} bytes, {missing} parts missing)", bytes.len()),
                     _ => dlog!(Debug, "net", "for the features: {e:?}"),
@@ -758,7 +780,7 @@ fn frame(m: &Mod, c: &mut Coop) {
         c.features.mission_sync.saw_save(extras.save);
         c.world.host_tick_with(m, session, rules, extras);
     } else if c.settings.world_sync {
-        c.world.guest_tick(m, partner.and_then(|p| p.world.as_ref()), local_scene);
+        c.world.guest_tick(m, partner.and_then(|p| p.world.as_ref()), local_scene, c.settings.air_sync);
     }
 
     if let Some(p) = partner {

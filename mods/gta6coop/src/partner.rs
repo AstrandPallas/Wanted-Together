@@ -1410,7 +1410,7 @@ impl Partner {
             dlog!(Debug, "partner", "car snap: the copy was {gap:.2} m away ({:.2} m up/down), their speed {:.1} m/s", car_at.z - at.z, (vel.x * vel.x + vel.y * vel.y).sqrt());
             world::place(m, car, at, v.rot[2]);
             world::set_rotation(m, car, v3(v.rot));
-            world::set_velocity(m, car, vel);
+            world::drive_at(m, car, vel, speed);
             return;
         }
         // Their velocity, plus a pull toward where they are now: the copy
@@ -1419,7 +1419,7 @@ impl Partner {
         let corrected = Vector3::new(vel.x + px, vel.y + py, vel.z + pz);
         dlog!(Trace, "partner", "car: gap {gap:.2} m, velocity {} -> {}", debug::v(vel), debug::v(corrected));
         world::set_rotation(m, car, v3(v.rot));
-        world::set_velocity(m, car, corrected);
+        world::drive_at(m, car, corrected, speed);
     }
 
     /// They sit in `car`, this player's: at its wheel (`driving`) or beside.

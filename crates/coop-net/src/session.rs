@@ -20,7 +20,7 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use crate::{
-    Ask, Boom, Ent, Gift, MAX_ENTS, MAX_PROPS, Prop, MAX_PACKET, MAX_SCRIPTS, Msg, PROTOCOL, PlayerState, Role,
+    Ask, Boom, Door, Ent, Gift, Hazard, MAX_DOORS, MAX_ENTS, MAX_HAZARDS, MAX_PROPS, Prop, MAX_PACKET, MAX_SCRIPTS, Msg, PROTOCOL, PlayerState, Role,
     LOG_CHUNK, MAX_LOG, MAX_LOG_NAME, MAX_MISSION_BLIPS, MissionBlip, Outcome, SAVE_CHUNK, SCRIPTS_PER_MSG, SaveOffer, Signal, Test, WorldState, b64_decode, b64_encode,
     clean_code, clean_mission_name, clean_mission_reason, clean_name, clean_note, clean_version, decode, encode, newer, wall_ms,
 };
@@ -187,6 +187,12 @@ pub enum Event {
     Boom(Boom),
     /// On the host: the guest walked into its copy of pickup `prop`.
     Collected { prop: u16 },
+    /// On the host: the guest's game had an explosion the guest caused;
+    /// make it for real (see [`Session::send_boom_ask`]).
+    BoomAsked(Boom),
+    /// On the host: the guest's game started a fire; start it for real
+    /// (see [`Session::send_hazard_ask`]).
+    HazardAsked(Hazard),
     /// The session ended without ever connecting, or was refused.
     Failed(String),
 }
@@ -299,6 +305,10 @@ struct Shared {
     ents: VecDeque<(u32, Vec<Ent>)>,
     /// On a guest: the host's prop rounds not yet taken, oldest first.
     props: VecDeque<(u32, Vec<Prop>)>,
+    /// On a guest: the host's hazard rounds not yet taken, oldest first.
+    hazards: VecDeque<(u32, Vec<Hazard>)>,
+    /// On a guest: the host's door rounds not yet taken, oldest first.
+    doors: VecDeque<(u32, Vec<Door>)>,
     /// On a guest: the script round being put together (round, parts, the
     /// parts so far), and the last whole one.
     scripts_building: Option<ScriptRound>,
@@ -404,6 +414,8 @@ impl Shared {
             closed_answers: 0,
             ents: VecDeque::new(),
             props: VecDeque::new(),
+            hazards: VecDeque::new(),
+            doors: VecDeque::new(),
             scripts_building: None,
             scripts: None,
             mission_blips: None,
@@ -462,14 +474,14 @@ fn unspecified_for(addr: SocketAddr) -> IpAddr {
     if addr.is_ipv6() { IpAddr::V6(Ipv6Addr::UNSPECIFIED) } else { IpAddr::V4(Ipv4Addr::UNSPECIFIED) }
 }
 
-/// How a refusal names a build: "gta6coop 0.1.0+123" for a bare version,
+/// How a refusal names a build: "Wanted Together 0.1.0+123" for a bare version,
 /// the string itself for anything else ("coop-bot 0.1.0"), and "an older
 /// build" for one that sent none.
 fn build_name(version: &str) -> String {
     if version.is_empty() {
         "an older build".to_owned()
     } else if version.starts_with(|c: char| c.is_ascii_digit()) {
-        format!("gta6coop {version}")
+        format!("Wanted Together {version}")
     } else {
         version.to_owned()
     }
@@ -729,7 +741,9 @@ impl Session {
         };
         let mut packets = 0;
         let mut batch: Vec<Ent> = Vec::new();
-        for e in ents.iter().take(MAX_ENTS) {
+        // An impossible entity (a NaN anywhere) would make the whole packet
+        // unreadable on the guest: it is left out here.
+        for e in ents.iter().filter(|e| e.is_sane()).take(MAX_ENTS) {
             batch.push(e.clone());
             if encode(&Msg::Ents {
                 round,
@@ -779,7 +793,7 @@ impl Session {
         };
         let mut packets = 0;
         let mut batch: Vec<Prop> = Vec::new();
-        for p in props.iter().take(MAX_PROPS) {
+        for p in props.iter().filter(|p| p.is_sane()).take(MAX_PROPS) {
             batch.push(p.clone());
             if encode(&Msg::Props { round, props: batch.clone() }).len() > MAX_PACKET {
                 let last = batch.pop().expect("just pushed");
@@ -801,6 +815,77 @@ impl Session {
     /// On the guest: the host's prop rounds since the last call, oldest first.
     pub fn take_props(&self) -> Vec<(u32, Vec<Prop>)> {
         lock(&self.shared).props.drain(..).collect()
+    }
+
+    /// On the host: one round of hazards (fires, flying projectiles), split
+    /// into as many packets as it takes. Gives the packets sent.
+    pub fn send_hazards(&self, round: u32, hazards: &[Hazard]) -> usize {
+        let Some(to) = self.partner_addr().filter(|_| self.hosting) else {
+            return 0;
+        };
+        let items: Vec<Hazard> = hazards.iter().filter(|h| h.is_sane()).take(MAX_HAZARDS).cloned().collect();
+        self.send_round(to, items, |hazards| Msg::Hazards { round, hazards })
+    }
+
+    /// On the guest: the host's hazard rounds since the last call, oldest
+    /// first.
+    pub fn take_hazards(&self) -> Vec<(u32, Vec<Hazard>)> {
+        lock(&self.shared).hazards.drain(..).collect()
+    }
+
+    /// On the host: one round of door states, split into as many packets as
+    /// it takes. Gives the packets sent.
+    pub fn send_doors(&self, round: u32, doors: &[Door]) -> usize {
+        let Some(to) = self.partner_addr().filter(|_| self.hosting) else {
+            return 0;
+        };
+        let items: Vec<Door> = doors.iter().filter(|d| d.is_sane()).take(MAX_DOORS).cloned().collect();
+        self.send_round(to, items, |doors| Msg::Doors { round, doors })
+    }
+
+    /// On the guest: the host's door rounds since the last call, oldest
+    /// first.
+    pub fn take_doors(&self) -> Vec<(u32, Vec<Door>)> {
+        lock(&self.shared).doors.drain(..).collect()
+    }
+
+    /// Sends `items` as one round, in as many packets as fit [`MAX_PACKET`];
+    /// an empty round goes too (it says "none now"). Gives the packets sent.
+    fn send_round<T: Clone>(&self, to: SocketAddr, items: Vec<T>, wrap: impl Fn(Vec<T>) -> Msg) -> usize {
+        let mut packets = 0;
+        let mut batch: Vec<T> = Vec::new();
+        for item in items {
+            batch.push(item);
+            if encode(&wrap(batch.clone())).len() > MAX_PACKET {
+                let last = batch.pop().expect("just pushed");
+                if !batch.is_empty() {
+                    send(&self.socket, &self.sent, to, &wrap(std::mem::take(&mut batch)));
+                    packets += 1;
+                }
+                batch.push(last);
+            }
+        }
+        if !batch.is_empty() || packets == 0 {
+            send(&self.socket, &self.sent, to, &wrap(batch));
+            packets += 1;
+        }
+        packets
+    }
+
+    /// On the guest: an explosion this player caused went off here; the
+    /// host makes it for real.
+    pub fn send_boom_ask(&self, boom: &Boom) -> bool {
+        !self.hosting && boom.is_sane() && self.send_once(&Msg::BoomAsk { id: self.next_id(), boom: boom.clone() })
+    }
+
+    /// On the guest: a fire this player's game started; the host starts it
+    /// for real. Only fires: a flying projectile ends in a
+    /// [`Session::send_boom_ask`] or a fire.
+    pub fn send_hazard_ask(&self, hazard: &Hazard) -> bool {
+        !self.hosting
+            && hazard.is_sane()
+            && hazard.kind == crate::hazard::FIRE
+            && self.send_once(&Msg::HazardAsk { id: self.next_id(), hazard: hazard.clone() })
     }
 
     /// On the host: an explosion went off here.
@@ -1123,6 +1208,10 @@ fn kind(msg: &Msg) -> &'static str {
         Msg::Props { .. } => "props",
         Msg::Boom { .. } => "boom",
         Msg::Collect { .. } => "collect",
+        Msg::BoomAsk { .. } => "boom ask",
+        Msg::Hazards { .. } => "hazards",
+        Msg::HazardAsk { .. } => "hazard ask",
+        Msg::Doors { .. } => "doors",
         Msg::Punch => "punch",
         Msg::Bye => "bye",
     }
@@ -1476,7 +1565,7 @@ impl Link {
             once @ (Msg::Impact { .. } | Msg::SaveAsk { .. } | Msg::SaveDone { .. }) => {
                 take_once(&mut s, once)
             }
-            once @ Msg::Collect { .. } => take_once(&mut s, once),
+            once @ (Msg::Collect { .. } | Msg::BoomAsk { .. } | Msg::HazardAsk { .. }) => take_once(&mut s, once),
             Msg::SaveWant { id, at } => s.event(Event::SaveWanted { id, at }),
             Msg::LogPart { id, part, parts, name, data } => take_log_part(&mut s, id, part, parts, name, data),
             Msg::Punch => {}
@@ -1495,6 +1584,8 @@ impl Link {
             | Msg::Ents { .. }
             | Msg::Props { .. }
             | Msg::Boom { .. }
+            | Msg::Hazards { .. }
+            | Msg::Doors { .. }
             | Msg::Scripts { .. }
             | Msg::SaveOffer { .. }
             | Msg::SaveChunk { .. }
@@ -1585,6 +1676,8 @@ impl Link {
                     Msg::Ents { round, ents } => take_ents(&mut s, round, ents),
                     Msg::Props { round, props } => take_props(&mut s, round, props),
                     once @ Msg::Boom { .. } => take_once(&mut s, once),
+                    Msg::Hazards { round, hazards } => take_hazards(&mut s, round, hazards),
+                    Msg::Doors { round, doors } => take_doors(&mut s, round, doors),
                     Msg::Scripts {
                         round,
                         part,
@@ -1603,6 +1696,8 @@ impl Link {
                     },
                     other @ (Msg::Impact { .. }
                     | Msg::Collect { .. }
+                    | Msg::BoomAsk { .. }
+                    | Msg::HazardAsk { .. }
                     | Msg::SaveAsk { .. }
                     | Msg::SaveWant { .. }
                     | Msg::SaveDone { .. }) => {
@@ -1692,6 +1787,54 @@ fn take_props(s: &mut Shared, round: u32, mut props: Vec<Prop>) {
         s.props.pop_front();
     }
     s.props.push_back((round, props));
+}
+
+/// A round (or part of one) of the host's hazards; impossible ones are
+/// dropped. An empty round is kept: it says the host has none near now.
+fn take_hazards(s: &mut Shared, round: u32, mut hazards: Vec<Hazard>) {
+    let before = hazards.len();
+    hazards.retain(Hazard::is_sane);
+    hazards.truncate(MAX_HAZARDS);
+    if hazards.len() != before {
+        s.trace(format!("dropped {} impossible hazards of round {round}", before - hazards.len()));
+    }
+    let seen: std::collections::HashSet<u16> = s.hazards.iter().filter(|(r, _)| *r == round).flat_map(|(_, b)| b.iter().map(|h| h.id)).collect();
+    let had_round = s.hazards.iter().any(|(r, _)| *r == round);
+    hazards.retain(|h| !seen.contains(&h.id));
+    // A round is at most MAX_HAZARDS across all its packets.
+    hazards.truncate(MAX_HAZARDS.saturating_sub(seen.len()));
+    if hazards.is_empty() && had_round {
+        return;
+    }
+    if s.hazards.len() >= 64 {
+        s.hazards.pop_front();
+    }
+    s.hazards.push_back((round, hazards));
+}
+
+/// A round (or part of one) of the host's doors; impossible ones are
+/// dropped. An empty round is kept: it says every door near is as the map
+/// has it.
+fn take_doors(s: &mut Shared, round: u32, mut doors: Vec<Door>) {
+    let before = doors.len();
+    doors.retain(Door::is_sane);
+    doors.truncate(MAX_DOORS);
+    if doors.len() != before {
+        s.trace(format!("dropped {} impossible doors of round {round}", before - doors.len()));
+    }
+    let key = |d: &Door| (d.model, d.pos.map(f32::to_bits));
+    let seen: std::collections::HashSet<_> = s.doors.iter().filter(|(r, _)| *r == round).flat_map(|(_, b)| b.iter().map(key)).collect();
+    let had_round = s.doors.iter().any(|(r, _)| *r == round);
+    doors.retain(|d| !seen.contains(&key(d)));
+    // A round is at most MAX_DOORS across all its packets.
+    doors.truncate(MAX_DOORS.saturating_sub(seen.len()));
+    if doors.is_empty() && had_round {
+        return;
+    }
+    if s.doors.len() >= 64 {
+        s.doors.pop_front();
+    }
+    s.doors.push_back((round, doors));
 }
 
 /// A part of the host's script list. The round counts once every part has
@@ -1800,6 +1943,10 @@ fn take_once(s: &mut Shared, msg: Msg) {
         // Kinds from 20 up: room below for other one-offs.
         Msg::Boom { id, boom } if boom.is_sane() => (20, id, Event::Boom(boom)),
         Msg::Collect { id, prop } if prop != 0 => (21, id, Event::Collected { prop }),
+        Msg::BoomAsk { id, boom } if boom.is_sane() => (22, id, Event::BoomAsked(boom)),
+        Msg::HazardAsk { id, hazard } if hazard.is_sane() && hazard.kind == crate::hazard::FIRE => {
+            (23, id, Event::HazardAsked(hazard))
+        }
         other => {
             s.trace(format!("dropped an impossible {}: {other:?}", kind(&other)));
             return;
@@ -1954,7 +2101,7 @@ mod tests {
     #[test]
     fn a_version_refusal_names_both_builds() {
         let why = version_refusal("0.1.0+123", "", 3);
-        assert_eq!(why, format!("the host runs gta6coop 0.1.0+123 (protocol {PROTOCOL}), you run an older build (protocol 3): use the same version"));
+        assert_eq!(why, format!("the host runs Wanted Together 0.1.0+123 (protocol {PROTOCOL}), you run an older build (protocol 3): use the same version"));
         let why = version_refusal("0.2.0", "coop-bot 0.1.0", 5);
         assert!(why.contains("you run coop-bot 0.1.0 (protocol 5)"), "{why}");
     }

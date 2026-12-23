@@ -1,6 +1,6 @@
 <#
 .SYNOPSIS
-Makes a new version of gta6coop: bumps the version, commits it, and (with
+Makes a new version of Wanted Together: bumps the version, commits it, and (with
 -Push) pushes it, after which GitHub builds it and publishes the release.
 
 .DESCRIPTION
@@ -82,7 +82,7 @@ if ($LASTEXITCODE -ne 0) { throw "cargo update failed: put Cargo.toml back with:
 
 Invoke-Git add Cargo.toml Cargo.lock | Out-Null
 Invoke-Git commit -m "Release v$new" | Out-Null
-Write-Host "gta6coop $old -> $new, committed as ""Release v$new""."
+Write-Host "Wanted Together $old -> $new, committed as ""Release v$new""."
 
 if ($Push) {
     Invoke-Git push | Out-Null

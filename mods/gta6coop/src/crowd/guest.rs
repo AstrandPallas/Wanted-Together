@@ -9,9 +9,11 @@ use coop_net::{Ent, MAX_ENTS, PlayerState, ent};
 use larp_mod_api::natives as n;
 use larp_mod_api::{Args, Guid, Mod, Vector3};
 
+use super::acts::{self, Aim, Look, TaskStep};
 use super::{
-    A_PLAYER, Counts, Crowd, HIDDEN_CHECKS, MISSION_ENTITY, NEARBY_MAX, NEARBY_PEDS, NEARBY_VEHICLES, POPULATION_TYPE, RANDOM_COPS,
-    Reaper, THIS_FRAME, arr, call, hide, lead, mission_entity, v3,
+    A_PLAYER, BARE_COPIES, Counts, Crowd, Firsts, HIDDEN_CHECKS, HORN_SEEN, MISSION_ENTITY, NEARBY_MAX, NEARBY_PEDS, NEARBY_VEHICLES,
+    POPULATION_TYPE, Parts, RANDOM_COPS, Reaper, SET_DOOR, SET_FULLBEAM, SET_INDICATORS, SET_LIGHTS, SET_TYRE, SET_WINDOW, SHOT_DRAWN,
+    SHOT_HURTS, TASK_GIVEN, THIS_FRAME, arr, call, hide, lead, mission_entity, v3,
 };
 use crate::debug::{self, dlog};
 use crate::feature::Frame;
@@ -58,8 +60,8 @@ const HOST_QUIET: Duration = Duration::from_secs(1);
 const FIND_RADIUS: f32 = 4.0;
 /// Copies moved, checked and hurt-tested each frame, in turn.
 const MOVE_BUDGET: usize = 24;
-/// A vehicle copy further than this from the host's is put there (m).
-const CAR_SNAP_M: f32 = 8.0;
+/// Copies put in place that are each logged; after them, every hundredth.
+const SNAPS_LOGGED: u64 = 1500;
 const SNAP_Z_M: f32 = 3.0;
 /// How hard a vehicle copy is pulled toward the host's place (1/s).
 const PULL: f32 = 1.5;
@@ -90,6 +92,17 @@ const PROBES_PER_LOOK: usize = 2;
 const REASSERT_EVERY: Duration = Duration::from_secs(5);
 /// The round trip is read this often, to lead copies by half of it.
 const RTT_EVERY: Duration = Duration::from_secs(1);
+/// A copy whose host's ped shoots draws a shot this often, toward a target
+/// at most this far (m).
+const SHOT_EVERY: Duration = Duration::from_millis(350);
+const SHOT_RANGE: f32 = 120.0;
+/// What one drawn shot at this player takes off them (their game's health,
+/// about 200 full): theirs to lose, as the host's game cannot hurt them.
+const SHOT_DAMAGE: i32 = 8;
+/// A task in place is given only to a copy this near its host's place
+/// (m), whose host's ped goes slower than this (m/s).
+const TASK_NEAR: f32 = 1.5;
+const TASK_STILL: f32 = 0.5;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Slot {
@@ -117,9 +130,20 @@ pub(super) struct Mirror {
     weapon_at: Option<Instant>,
     order: Option<(Instant, Order)>,
     seat_at: Option<Instant>,
+    /// A driver's: when it was last told to drive on.
+    drive_at: Option<Instant>,
     hit_at: Option<Instant>,
     /// Since when its model has been asked for without loading.
     loading_since: Option<Instant>,
+    /// A vehicle copy's doors, tyres, windows and lights as put on it.
+    look: Option<Look>,
+    /// The task given it here (an `acts::here` value), and when.
+    task: u8,
+    task_at: Option<Instant>,
+    /// Shots drawn, the last when; whether it faces a target now.
+    shots: u32,
+    shot_at: Option<Instant>,
+    facing: bool,
 }
 
 impl Mirror {
@@ -134,8 +158,15 @@ impl Mirror {
             weapon_at: None,
             order: None,
             seat_at: None,
+            drive_at: None,
             hit_at: None,
             loading_since: None,
+            look: None,
+            task: ent::task::NONE,
+            task_at: None,
+            shots: 0,
+            shot_at: None,
+            facing: false,
         }
     }
 
@@ -159,6 +190,8 @@ pub(super) struct Orphan {
     model: u64,
     at: Vector3,
     since: Instant,
+    /// Who stood there before it was asked for.
+    beside: Vec<Guid>,
 }
 
 /// The copies not heard of for too long.
@@ -192,6 +225,41 @@ fn impact_amount(host: i32, here: i32, dead: bool) -> Option<i32> {
 fn body_amount(host: f32, here: f32) -> Option<i32> {
     let lost = ((host - here) * 1000.0).round() as i32;
     (lost > 0).then_some(lost)
+}
+
+/// What to do about a hit this player landed on a copy.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Report {
+    /// Nothing lost: nothing to tell.
+    Nothing,
+    /// Tell the host, whose real one takes it.
+    Send(i32),
+    /// Lost inside a place where this player's own blast or fire was asked
+    /// of the host (`asked.rs`): the host's real blast or fire hurts the
+    /// real one, so telling it too would hurt it twice.
+    Asked,
+}
+
+/// `amount` what the copy lost ([`impact_amount`], [`body_amount`]), `asked`
+/// whether the copy is inside a place asked for.
+fn report(amount: Option<i32>, asked: bool) -> Report {
+    match amount {
+        None => Report::Nothing,
+        Some(_) if asked => Report::Asked,
+        Some(a) => Report::Send(a),
+    }
+}
+
+/// Counts a hit left to the host's own blast or fire, logging the first.
+fn note_asked(counts: &mut Counts, id: u16, what: &str) {
+    counts.impacts_asked += 1;
+    if counts.impacts_asked == 1 {
+        dlog!(
+            Info,
+            "crowd",
+            "a hit on the copy of {id} ({what}) is not sent: this player's blast or fire there was asked of the host, whose own decides (counted as left to the host)"
+        );
+    }
 }
 
 /// Whether `order` is worth giving, against the last one given `since` ago
@@ -272,6 +340,7 @@ pub(super) struct Ctx {
     my_car: Option<Guid>,
     /// Seconds to lead the host's places by (half the round trip).
     lead: f32,
+    parts: Parts,
 }
 
 impl Crowd {
@@ -425,6 +494,7 @@ impl Crowd {
             me: Some(me),
             my_car,
             lead: self.lead,
+            parts: self.parts,
         };
         let mut ids: Vec<u16> = self.copies.keys().copied().collect();
         ids.sort_unstable();
@@ -598,10 +668,13 @@ impl Crowd {
                 .map_or(v3(pos), |p| Vector3::new(p.x, p.y, p.z + 2.0));
             self.last_spawn = Some(now);
             let vehicle = kind == ent::VEHICLE;
+            // Whoever stands there already is not the copy.
+            self.asked_beside = world::listed_near(m, at, FIND_RADIUS, vehicle);
             let got = if vehicle {
                 world::request_vehicle(m, model, at, heading)
             } else {
-                world::request_ped(m, model, at, heading)
+                // Not spawnPed (`request_ped`): its peds are not drawn.
+                world::create_ped(m, model, at, heading)
             };
             if let Some(c) = self.copies.get_mut(&id) {
                 c.loading_since = None;
@@ -638,8 +711,9 @@ impl Crowd {
     ) {
         let mut known: Vec<Guid> = self.copies.values().filter_map(Mirror::have).collect();
         known.extend(self.reaper.protect.iter().copied());
+        known.extend(self.asked_beside.iter().copied());
         let found = if vehicle {
-            world::closest_vehicle(m, at, FIND_RADIUS, model).filter(|g| !known.contains(g))
+            world::closest_vehicle_of(m, at, FIND_RADIUS, model, &known)
         } else {
             world::closest_ped_of(m, at, FIND_RADIUS, model, &known)
         };
@@ -651,6 +725,12 @@ impl Crowd {
                     .and_then(|c| c.ent.car)
                     .and_then(|cid| self.copies.get(&cid))
                     .and_then(Mirror::have);
+                // Taken for this game's own street before it was found.
+                self.doomed.retain(|(d, _)| *d != g);
+                if self.hidden.remove(&g).is_some() {
+                    hide(m, g, false);
+                    dlog!(Debug, "crowd", "the copy of {id} had been hidden as this game's own: shown again");
+                }
                 self.setup(m, id, g, car, vehicle, now);
             }
             None if now.saturating_duration_since(since) > FIND_FOR => {
@@ -670,6 +750,7 @@ impl Crowd {
                     model,
                     at,
                     since: now,
+                    beside: self.asked_beside.clone(),
                 });
             }
             None => {}
@@ -702,6 +783,11 @@ impl Crowd {
             }
         }
         c.slot = Slot::Have(g);
+        // A fresh copy: shut, whole and idle.
+        c.look = None;
+        c.task = ent::task::NONE;
+        c.task_at = None;
+        c.facing = false;
         self.counts.spawned += 1;
         dlog!(
             Debug,
@@ -712,6 +798,26 @@ impl Crowd {
         );
     }
 
+    /// Where the copy `c` aims, in this game, and at what: only while its
+    /// host's ped fights.
+    fn aim_of(&self, m: &Mod, f: &Frame, c: &Mirror, ctx: &Ctx) -> Option<(Vector3, Aim)> {
+        if !ctx.parts.aim || c.vehicle() || !c.ent.has(ent::COMBAT) && !c.ent.has(ent::SHOOTING) || c.ent.has(ent::DEAD) {
+            return None;
+        }
+        let aim = acts::resolve(c.ent.target, c.ent.aim);
+        let at = match aim {
+            Aim::Me => ctx.me.and_then(|g| world::coords(m, g)),
+            Aim::Partner => f.stand_in.and_then(|g| world::coords(m, g)),
+            Aim::Copy(other) => self
+                .copies
+                .get(&other)
+                .map(|o| o.have().and_then(|g| world::coords(m, g)).unwrap_or(v3(o.ent.pos))),
+            Aim::Point(p) => Some(v3(p)),
+            Aim::Nothing => None,
+        }?;
+        Some((at, aim))
+    }
+
     /// Moves one copy after the host's, and checks its health both ways.
     fn update(&mut self, m: &Mod, f: &Frame, id: u16, ctx: &Ctx) {
         let car = self
@@ -720,6 +826,7 @@ impl Crowd {
             .and_then(|c| c.ent.car)
             .and_then(|cid| self.copies.get(&cid))
             .and_then(Mirror::have);
+        let aim = self.copies.get(&id).and_then(|c| self.aim_of(m, f, c, ctx));
         let Some(c) = self.copies.get_mut(&id) else {
             return;
         };
@@ -735,9 +842,14 @@ impl Crowd {
             return;
         }
         if c.vehicle() {
-            update_vehicle(m, f, id, c, g, ctx, &mut self.counts);
+            update_vehicle(m, f, id, c, g, ctx, &mut self.counts, &mut self.firsts, &mut self.trials.setters);
         } else {
-            update_ped(m, f, id, c, g, car, ctx, &mut self.counts, &mut self.reaper);
+            let mut out = Out {
+                counts: &mut self.counts,
+                reaper: &mut self.reaper,
+                firsts: &mut self.firsts,
+            };
+            update_ped(m, f, id, c, g, car, aim, ctx, &mut out);
         }
     }
 
@@ -1054,6 +1166,7 @@ impl Crowd {
                 model: c.ent.model,
                 at,
                 since: Instant::now(),
+                beside: self.asked_beside.clone(),
             }),
             _ => {}
         }
@@ -1086,6 +1199,7 @@ impl Crowd {
                         model: c.ent.model,
                         at,
                         since: now,
+                        beside: self.asked_beside.clone(),
                     }),
                     _ => {}
                 }
@@ -1117,9 +1231,10 @@ impl Crowd {
             .filter_map(Mirror::have)
             .chain(me)
             .chain(self.reaper.protect.iter().copied())
+            .chain(o.beside.iter().copied())
             .collect();
         let found = if o.vehicle {
-            world::closest_vehicle(m, o.at, FIND_RADIUS, o.model).filter(|g| !not.contains(g))
+            world::closest_vehicle_of(m, o.at, FIND_RADIUS, o.model, &not)
         } else {
             world::closest_ped_of(m, o.at, FIND_RADIUS, o.model, &not)
         };
@@ -1134,7 +1249,14 @@ impl Crowd {
     }
 }
 
-/// Health, seat and place for a ped copy.
+/// What a copy's update may change beside the copy.
+struct Out<'a> {
+    counts: &'a mut Counts,
+    reaper: &'a mut Reaper,
+    firsts: &'a mut Firsts,
+}
+
+/// Health, seat, aim, task and place for a ped copy.
 #[allow(clippy::too_many_arguments)]
 fn update_ped(
     m: &Mod,
@@ -1143,10 +1265,11 @@ fn update_ped(
     c: &mut Mirror,
     g: Guid,
     car: Option<Guid>,
+    aim: Option<(Vector3, Aim)>,
     ctx: &Ctx,
-    counts: &mut Counts,
-    reaper: &mut Reaper,
+    out: &mut Out,
 ) {
+    let Out { counts, reaper, firsts } = out;
     let now = ctx.now;
     if c.ent.has(ent::DEAD) {
         if !world::is_dead(m, g) {
@@ -1163,17 +1286,27 @@ fn update_ped(
             || ctx.my_car.is_some_and(|car| world::damaged_by(m, g, car)))
     {
         let here = world::health(m, g).unwrap_or(c.ent.health);
-        if let Some(amount) = impact_amount(c.ent.health, here, dead) {
-            let weapon = world::weapon(m, me);
-            if f.session.send_impact(id, amount, weapon) {
-                counts.impacts_sent += 1;
+        let amount = impact_amount(c.ent.health, here, dead);
+        let asked = amount.is_some() && world::coords(m, g).is_some_and(|p| crate::asked::near(arr(p)));
+        match report(amount, asked) {
+            Report::Nothing => {}
+            Report::Send(amount) => {
+                let weapon = world::weapon(m, me);
+                if f.session.send_impact(id, amount, weapon) {
+                    counts.impacts_sent += 1;
+                }
+                c.hit_at = Some(now);
+                dlog!(
+                    Debug,
+                    "crowd",
+                    "hit the copy of {id} for {amount} (dead here: {dead})"
+                );
             }
-            c.hit_at = Some(now);
-            dlog!(
-                Debug,
-                "crowd",
-                "hit the copy of {id} for {amount} (dead here: {dead})"
-            );
+            Report::Asked => {
+                // Killed here, it waits as if hit for the host's word.
+                c.hit_at = Some(now);
+                note_asked(counts, id, "a ped");
+            }
         }
         world::clear_damage(m, g);
     }
@@ -1198,7 +1331,16 @@ fn update_ped(
     if c.ent.health > 0 && world::health(m, g).is_some_and(|h| (h - c.ent.health).abs() > 1) {
         world::set_health(m, g, c.ent.health);
     }
-    if c.ent.weapon != 0
+    if c.ent.weapon != 0 && !ctx.parts.arm {
+        firsts.log(BARE_COPIES, "copies' guns", || {
+            format!(
+                "the host's {id} holds {:08x}; copies stay bare-handed (a gun in the hand of a ped without an inventory crashes this build at +0x558f29b; `crowd arm on` to try)",
+                c.ent.weapon
+            )
+        });
+    }
+    if ctx.parts.arm
+        && c.ent.weapon != 0
         && c.ent.weapon != c.weapon
         && c.weapon_tries < EQUIP_TRIES
         && c.weapon_at
@@ -1221,6 +1363,22 @@ fn update_ped(
             {
                 c.seat_at = Some(now);
                 world::put_in(m, g, car, i32::from(c.ent.seat));
+                c.drive_at = None;
+            } else if c.ent.seat == -1 {
+                // Told to drive on, as the partner's stand-in is, so that it
+                // does not brake.
+                let speed = c.ent.vel[0].hypot(c.ent.vel[1]);
+                match c.drive_at {
+                    None => {
+                        c.drive_at = Some(now);
+                        world::drive_on(m, g, car, speed.max(5.0));
+                    }
+                    Some(t) if now.saturating_duration_since(t) >= SEAT_EVERY => {
+                        c.drive_at = Some(now);
+                        world::cruise_speed(m, g, speed.max(5.0));
+                    }
+                    Some(_) => {}
+                }
             }
             return;
         }
@@ -1244,13 +1402,85 @@ fn update_ped(
     let (Some(at), Some(heading)) = (world::coords(m, g), world::heading(m, g)) else {
         return;
     };
-    let state = PlayerState {
+    let mut state = PlayerState {
         pos: arr(lead(c.ent.pos, c.ent.vel, age.as_secs_f32() + ctx.lead)),
         vel: c.ent.vel,
         heading: c.ent.rot[2],
         ..PlayerState::default()
     };
+
+    // Whom the host's ped fights: faced (in place of the host's heading,
+    // taken on the other game), and its shots drawn there.
+    match aim {
+        Some((target, kind)) => {
+            state.heading = world::heading_towards(at, target);
+            if !c.facing {
+                c.facing = true;
+                counts.faced += 1;
+                dlog!(Debug, "crowd", "the copy of {id} faces its target ({kind:?}) at {target}");
+            }
+            if ctx.parts.shots
+                && c.ent.has(ent::SHOOTING)
+                && c.shot_at.is_none_or(|t| now.saturating_duration_since(t) >= SHOT_EVERY)
+                && at.distance(target) <= SHOT_RANGE
+            {
+                c.shot_at = Some(now);
+                let hurts = ctx.parts.hurt && kind == Aim::Me;
+                let to = v3(acts::scatter(id, c.shots, arr(target)));
+                c.shots = c.shots.wrapping_add(1);
+                if acts::shoot(m, g, to, c.ent.weapon, if hurts { SHOT_DAMAGE } else { 0 }) {
+                    counts.shots += 1;
+                    firsts.log(SHOT_DRAWN, "SHOOT_SINGLE_BULLET_BETWEEN_COORDS from a copy", || {
+                        format!("the copy of {id} shot toward {to} ({kind:?}, weapon {:08x})", c.ent.weapon)
+                    });
+                    if hurts {
+                        counts.shots_hurting += 1;
+                        firsts.log(SHOT_HURTS, "a copy's shot at this player", || {
+                            format!("{SHOT_DAMAGE} damage a shot, in this game only (the host's stand-in of this player cannot be hurt there)")
+                        });
+                    }
+                }
+            }
+        }
+        None => c.facing = false,
+    }
+
+    // What the host's ped is busy with, given in place once settled; the
+    // host's place always wins.
+    let settled = c.ent.vel[0].hypot(c.ent.vel[1]) < TASK_STILL && world::flat_distance(at, v3(c.ent.pos)) < TASK_NEAR;
+    let want = if ctx.parts.tasks { c.ent.task } else { ent::task::NONE };
+    match acts::task_step(want, c.task, c.task_at.map(|t| now.saturating_duration_since(t)), settled) {
+        TaskStep::Keep => {}
+        TaskStep::Start(task) => {
+            give_task(m, g, task, at, ctx.me);
+            counts.tasks_given += 1;
+            firsts.log(TASK_GIVEN, "a copy's task", || format!("the copy of {id} is given task {task} at {at} (TASK_COWER / TASK_HANDS_UP / TASK_DUCK / TASK_USE_NEAREST_SCENARIO_TO_COORD_WARP)"));
+            c.task = task;
+            c.task_at = Some(now);
+            c.order = None;
+        }
+        TaskStep::Clear => {
+            world::stop(m, g);
+            c.task = ent::task::NONE;
+            c.task_at = None;
+            c.order = None;
+        }
+        TaskStep::Drop => {
+            c.task = ent::task::NONE;
+            c.task_at = None;
+        }
+    }
     let order = partner::foot_order(at, heading, &state);
+    if c.task != ent::task::NONE {
+        // Busy in place: only a snap (far off) moves it.
+        if let Order::Snap { at: to, heading } = order {
+            note_snap(counts, c, id, at, to);
+            world::place(m, g, to, heading);
+            c.task = ent::task::NONE;
+            c.task_at = None;
+        }
+        return;
+    }
     if !worth_giving(
         c.order.map(|(t, o)| (now.saturating_duration_since(t), o)),
         order,
@@ -1258,9 +1488,9 @@ fn update_ped(
         return;
     }
     match order {
-        Order::Snap { at, heading } => {
-            counts.snaps += 1;
-            world::place(m, g, at, heading);
+        Order::Snap { at: to, heading } => {
+            note_snap(counts, c, id, at, to);
+            world::place(m, g, to, heading);
         }
         Order::Go { to, speed, heading } => {
             world::go_to(m, g, to, speed, heading);
@@ -1274,7 +1504,116 @@ fn update_ped(
     c.order = Some((now, order));
 }
 
-/// Body, switches and place for a vehicle copy.
+/// Logs what the game says of a car copy left behind.
+fn note_stuck(m: &Mod, id: u16, g: Guid, me: Option<Guid>) {
+    let yes = |hash: u64, name: &'static str| call(m, hash, name, &Args::new().guid(g)).map(|r| r.bool());
+    let driver = world::ped_in_seat(m, g, -1);
+    let far = me.and_then(|me| world::coords(m, me)).zip(world::coords(m, g)).map(|(a, b)| world::flat_distance(a, b));
+    dlog!(
+        Debug,
+        "crowd",
+        "left behind {id}: static {:?}, frozen {:?}, collision round it {:?}, visible {:?}, driver {}, moving {:?}, {far:?} m from this player",
+        yes(n::IS_ENTITY_STATIC, "IS_ENTITY_STATIC"),
+        yes(n::_IS_ENTITY_FROZEN, "_IS_ENTITY_FROZEN"),
+        yes(n::HAS_COLLISION_LOADED_AROUND_ENTITY, "HAS_COLLISION_LOADED_AROUND_ENTITY"),
+        yes(n::IS_ENTITY_VISIBLE, "IS_ENTITY_VISIBLE"),
+        driver.is_some(),
+        world::velocity(m, g),
+    );
+}
+
+/// Counts a copy put in its place outright, and logs it (the first
+/// [`SNAPS_LOGGED`], then every hundredth).
+fn note_snap(counts: &mut Counts, c: &Mirror, id: u16, from: Vector3, to: Vector3) {
+    counts.snaps += 1;
+    let up = from.z - to.z;
+    counts.snaps_height += u64::from(up.abs() > SNAP_Z_M);
+    if counts.snaps <= SNAPS_LOGGED || counts.snaps.is_multiple_of(100) {
+        let what = if c.vehicle() { "car" } else if c.ent.car.is_some() { "rider" } else { "person" };
+        let speed = c.ent.vel[0].hypot(c.ent.vel[1]);
+        dlog!(Debug, "crowd", "snap {}: the {what} copy of {id} was {:.1} m away ({up:.1} m up/down) from {to}, theirs at {speed:.1} m/s, heard {} ms ago", counts.snaps, world::flat_distance(from, to), c.heard.elapsed().as_millis());
+    }
+}
+
+/// Gives a copy standing at `at` a task in place (an `acts::here` value).
+/// `me` is this player, whom the copy cowers or puts its hands up to.
+fn give_task(m: &Mod, g: Guid, task: u8, at: Vector3, me: Option<Guid>) {
+    let from = me.unwrap_or(Guid::NONE);
+    match task {
+        // The scenario point the host's ped uses is in this game's map
+        // too: the nearest one, warped onto, is that one.
+        ent::task::SCENARIO => {
+            let args = Args::new().guid(g).vector(at).float(TASK_NEAR).int(-1).int(0).int(0).int(0).int(0);
+            nat!(m, TASK_USE_NEAREST_SCENARIO_TO_COORD_WARP, &args);
+        }
+        // As the scripts call them: no end, from the player.
+        ent::task::COWER => {
+            nat!(m, TASK_COWER, &Args::new().guid(g).int(-1).guid(from).int(0));
+        }
+        ent::task::HANDS_UP => {
+            nat!(m, TASK_HANDS_UP, &Args::new().guid(g).int(-1).guid(from).int(-1).bool(false));
+        }
+        ent::task::COVER => world::duck(m, g, acts::DUCK_MS),
+        _ => {}
+    }
+}
+
+/// Puts the host's doors, tyres, windows and lights on a vehicle copy,
+/// only what changed since last put.
+fn apply_look(m: &Mod, id: u16, c: &mut Mirror, g: Guid, counts: &mut Counts, firsts: &mut Firsts, setters: &mut acts::Setters) {
+    let want = Look {
+        doors: c.ent.doors,
+        tyres: c.ent.tyres,
+        windows: c.ent.windows,
+        lights: c.ent.flags & acts::LIGHT_FLAGS,
+    };
+    let ch = acts::changes(c.look, want);
+    c.look = Some(want);
+    if !ch.any() {
+        return;
+    }
+    counts.car_changes += 1;
+    dlog!(Debug, "crowd", "vehicle copy {id}: doors {:06b} tyres {:08b} windows {:08b} lights {:#x}", want.doors, want.tyres, want.windows, want.lights);
+    for door in 0..world::DOORS {
+        if ch.doors & 1 << door != 0 {
+            let open = want.doors & 1 << door != 0;
+            world::set_door(m, g, door, open);
+            firsts.log(SET_DOOR, "SET_VEHICLE_DOOR_OPEN / _SHUT on a copy", || format!("door {door} of {id} {}", if open { "opened" } else { "shut" }));
+        }
+    }
+    for w in 0..8u8 {
+        if ch.burst & 1 << w != 0 && !setters.tyre.off {
+            let r = setters.tyre.run(|| call(m, acts::SET_VEHICLE_TYRE_BURST, "SET_VEHICLE_TYRE_BURST (guessed)", &Args::new().guid(g).int(w.into()).bool(false).float(1000.0)));
+            firsts.log(SET_TYRE, "SET_VEHICLE_TYRE_BURST (guessed 7ebef0d1e7e88c8d)", || format!("tyre {w} of {id}: {}", if r { "called" } else { "not called" }));
+        }
+        if ch.smash & 1 << w != 0 {
+            let r = nat!(m, REMOVE_VEHICLE_WINDOW, &Args::new().guid(g).int(w.into()));
+            firsts.log(SET_WINDOW, "REMOVE_VEHICLE_WINDOW", || format!("window {w} of {id}: {}", if r.is_some() { "called" } else { "not called" }));
+        }
+    }
+    let on = |flag: u16| want.lights & flag != 0;
+    if ch.lights & ent::LIGHTS != 0 {
+        // 2 always on, 0 as the game likes (as in GTA V).
+        nat!(m, SET_VEHICLE_LIGHTS, &Args::new().guid(g).int(if on(ent::LIGHTS) { 2 } else { 0 }));
+        firsts.log(SET_LIGHTS, "SET_VEHICLE_LIGHTS", || format!("on {id}: {}", on(ent::LIGHTS)));
+    }
+    if ch.lights & ent::HIGH_BEAMS != 0 && !setters.fullbeam.off {
+        let r = setters.fullbeam.run(|| call(m, acts::SET_VEHICLE_FULLBEAM, "SET_VEHICLE_FULLBEAM (guessed)", &Args::new().guid(g).bool(on(ent::HIGH_BEAMS))));
+        firsts.log(SET_FULLBEAM, "SET_VEHICLE_FULLBEAM (guessed 9408ec238c9c66b2)", || format!("on {id}: {} ({})", on(ent::HIGH_BEAMS), if r { "called" } else { "not called" }));
+    }
+    for (flag, which) in [(ent::INDICATOR_LEFT, 1), (ent::INDICATOR_RIGHT, 0)] {
+        if ch.lights & flag != 0 && !setters.indicators.off {
+            let r = setters.indicators.run(|| call(m, acts::SET_VEHICLE_INDICATOR_LIGHTS, "SET_VEHICLE_INDICATOR_LIGHTS (guessed)", &Args::new().guid(g).int(which).bool(on(flag))));
+            firsts.log(SET_INDICATORS, "SET_VEHICLE_INDICATOR_LIGHTS (guessed 1561a233a564614a)", || format!("on {id}: {which} {} ({})", on(flag), if r { "called" } else { "not called" }));
+        }
+    }
+    if ch.lights & ent::HORN != 0 {
+        firsts.log(HORN_SEEN, "a copy's horn", || "the host's car sounds its horn: no horn native found in this build, not played".into());
+    }
+}
+
+/// Body, switches, detail and place for a vehicle copy.
+#[allow(clippy::too_many_arguments)]
 fn update_vehicle(
     m: &Mod,
     f: &Frame,
@@ -1283,6 +1622,8 @@ fn update_vehicle(
     g: Guid,
     ctx: &Ctx,
     counts: &mut Counts,
+    firsts: &mut Firsts,
+    setters: &mut acts::Setters,
 ) {
     let now = ctx.now;
     let host_body = (c.ent.health as f32 / 1000.0).clamp(0.0, 1.0);
@@ -1291,16 +1632,25 @@ fn update_vehicle(
             && (world::damaged_by(m, g, me)
                 || ctx.my_car.is_some_and(|car| world::damaged_by(m, g, car)))
         {
-            if let Some(amount) = body_amount(host_body, here) {
-                if f.session.send_impact(id, amount, world::weapon(m, me)) {
-                    counts.impacts_sent += 1;
+            let amount = body_amount(host_body, here);
+            let asked = amount.is_some() && world::coords(m, g).is_some_and(|p| crate::asked::near(arr(p)));
+            match report(amount, asked) {
+                Report::Nothing => {}
+                Report::Send(amount) => {
+                    if f.session.send_impact(id, amount, world::weapon(m, me)) {
+                        counts.impacts_sent += 1;
+                    }
+                    c.hit_at = Some(now);
+                    dlog!(
+                        Debug,
+                        "crowd",
+                        "hit vehicle copy {id}: body {here:.2} against the host's {host_body:.2}"
+                    );
                 }
-                c.hit_at = Some(now);
-                dlog!(
-                    Debug,
-                    "crowd",
-                    "hit vehicle copy {id}: body {here:.2} against the host's {host_body:.2}"
-                );
+                Report::Asked => {
+                    c.hit_at = Some(now);
+                    note_asked(counts, id, "a vehicle");
+                }
             }
             world::clear_damage(m, g);
         }
@@ -1329,6 +1679,9 @@ fn update_vehicle(
         );
     }
     c.applied = Some(flags);
+    if ctx.parts.cars {
+        apply_look(m, id, c, g, counts, firsts, setters);
+    }
 
     if c.ent.has(ent::DEAD) {
         return;
@@ -1343,11 +1696,15 @@ fn update_vehicle(
     let at = lead(c.ent.pos, c.ent.vel, age.as_secs_f32() + ctx.lead);
     let vel = v3(c.ent.vel);
     let gap = world::flat_distance(car_at, at);
-    if gap > CAR_SNAP_M || (car_at.z - at.z).abs() > SNAP_Z_M {
-        counts.snaps += 1;
+    if gap > partner::car_snap_m(vel.x.hypot(vel.y)) || (car_at.z - at.z).abs() > SNAP_Z_M {
+        counts.snaps_cars += 1;
+        note_snap(counts, c, id, car_at, at);
+        if counts.snaps_cars <= SNAPS_LOGGED {
+            note_stuck(m, id, g, ctx.me);
+        }
         world::place(m, g, at, c.ent.rot[2]);
         world::set_rotation(m, g, v3(c.ent.rot));
-        world::set_velocity(m, g, vel);
+        world::drive_at(m, g, vel, vel.x.hypot(vel.y));
         return;
     }
     let speed = (vel.x * vel.x + vel.y * vel.y).sqrt();
@@ -1361,7 +1718,7 @@ fn update_vehicle(
         vel.z + (at.z - car_at.z) * PULL,
     );
     world::set_rotation(m, g, v3(c.ent.rot));
-    world::set_velocity(m, g, corrected);
+    world::drive_at(m, g, corrected, speed);
 }
 
 #[cfg(test)]
@@ -1426,6 +1783,16 @@ mod tests {
         assert_eq!(impact_amount(0, 50, false), None);
         assert_eq!(body_amount(1.0, 0.75), Some(250));
         assert_eq!(body_amount(0.5, 0.5), None);
+    }
+
+    #[test]
+    fn hits_inside_an_asked_blast_are_left_to_the_host() {
+        assert_eq!(report(impact_amount(200, 150, false), false), Report::Send(50));
+        assert_eq!(report(impact_amount(200, 150, false), true), Report::Asked, "the host's real blast hurts it");
+        assert_eq!(report(body_amount(1.0, 0.4), true), Report::Asked);
+        assert_eq!(report(impact_amount(200, 0, true), true), Report::Asked, "killed here: still the host's word");
+        assert_eq!(report(None, true), Report::Nothing);
+        assert_eq!(report(None, false), Report::Nothing);
     }
 
     #[test]

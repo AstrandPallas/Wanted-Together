@@ -27,6 +27,8 @@ pub(crate) enum Action {
     Name(String),
     Code(String),
     WorldSync(bool),
+    /// As a guest, follow the host's rain and wind (experimental).
+    AirSync(bool),
     Rule(Rule, bool),
     Hud(bool),
     ResetMe,
@@ -61,7 +63,7 @@ pub(crate) enum Action {
 /// the features.
 const BUILT_IN: &[&str] = &["fieldtest", "field-test", "punch", "set", "status", "host", "join", "leave", "role", "name", "code", "sync", "rule", "hud", "reset", "unstick", "selftest", "self-test", "test", "tp", "mark", "dump", "log", "phone"];
 
-const USAGE: &str = "mod coop [status | set <setting> <value> | punch host <friend ip> | punch join <host ip> | bring | accept | decline | catchup | ping | say <n> | give health|ammo|weapon | wheel | switch | spectate on|off | host [port] [code] | join <address[:port]> [code] | leave | role jason|lucia|auto | name <name> | code <code>|none | sync on|off | rule ff|wanted|revive|money on|off | hud on|off | reset | selftest | fieldtest [stop | learn car|police] | missions [status|now|list|tag <hex> mission|ambient|unknown [name]|name <hex> <name>] | companion [status|off|watch|drive|probe] | probe auto|stop|traffic|generators|clothes|native ... | objects [status|on|off|booms on|off|spawn on|off] | tp | mark [note] | dump | log [level <error|warn|info|debug|trace> | tail [lines] | new | send [last|current]]]";
+const USAGE: &str = "mod coop [status | set <setting> <value> | punch host <friend ip> | punch join <host ip> | bring | accept | decline | catchup | ping | say <n> | give health|ammo|weapon | wheel | switch | spectate on|off | host [port] [code] | join <address[:port]> [code] | leave | role jason|lucia|auto | name <name> | code <code>|none | sync on|off | sync air on|off | rule ff|wanted|revive|money on|off | hud on|off | reset | selftest | fieldtest [stop | learn car|police] | missions [status|now|list|tag <hex> mission|ambient|unknown [name]|name <hex> <name>] | companion [status|off|watch|drive|probe] | probe auto|stop|traffic|generators|clothes|native ... | objects [status|on|off|booms on|off|spawn on|off] | tp | mark [note] | dump | log [level <error|warn|info|debug|trace> | tail [lines] | new | send [last|current]]]";
 
 pub(crate) fn parse_command(args: &str) -> Result<Action, String> {
     let words: Vec<&str> = args.split_whitespace().collect();
@@ -85,6 +87,7 @@ pub(crate) fn parse_command(args: &str) -> Result<Action, String> {
         ["code", code] => Action::Code((*code).to_owned()),
         ["sync", "on"] => Action::WorldSync(true),
         ["sync", "off"] => Action::WorldSync(false),
+        ["sync", "air", on @ ("on" | "off")] => Action::AirSync(*on == "on"),
         ["rule", which, on @ ("on" | "off")] => Action::Rule(Rule::parse(which).ok_or_else(|| "rule ff, wanted, revive or money".to_owned())?, *on == "on"),
         ["hud", on @ ("on" | "off")] => Action::Hud(*on == "on"),
         ["reset" | "unstick"] => Action::ResetMe,
@@ -263,6 +266,14 @@ pub(crate) fn run(m: &Mod, action: Action) -> Result<String, String> {
             }
             Ok(if on { "as a guest you follow the host's time and weather" } else { "you keep your own time and weather" }.into())
         }
+        Action::AirSync(on) => {
+            c.settings.air_sync = on;
+            c.settings.save(m);
+            if !on {
+                c.world.release_air(m);
+            }
+            Ok(if on { "as a guest you follow the host's rain and wind too (experimental)" } else { "you keep your own rain and wind" }.into())
+        }
         Action::Rule(rule, on) => {
             c.settings.set_rule(rule, on);
             c.settings.save(m);
@@ -418,6 +429,9 @@ mod tests {
         assert_eq!(parse_command("name Ana Bel"), Ok(Action::Name("Ana Bel".into())));
         assert_eq!(parse_command("code none"), Ok(Action::Code(String::new())));
         assert_eq!(parse_command("sync off"), Ok(Action::WorldSync(false)));
+        assert_eq!(parse_command("sync air on"), Ok(Action::AirSync(true)));
+        assert_eq!(parse_command("sync air off"), Ok(Action::AirSync(false)));
+        assert!(parse_command("sync air maybe").is_err());
         assert_eq!(parse_command("tp"), Ok(Action::GoToPartner));
         assert_eq!(parse_command("rule ff on"), Ok(Action::Rule(Rule::FriendlyFire, true)));
         assert_eq!(parse_command("rule MONEY off"), Ok(Action::Rule(Rule::Money, false)));

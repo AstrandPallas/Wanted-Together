@@ -45,12 +45,19 @@ pub const NATIVES: &[(&str, u64)] = &[
     ("GET_CLOCK_HOURS", n::GET_CLOCK_HOURS),
     ("GET_CLOCK_MINUTES", n::GET_CLOCK_MINUTES),
     ("GET_CLOCK_SECONDS", n::GET_CLOCK_SECONDS),
-    ("GET_CLOSEST_PED", n::GET_CLOSEST_PED),
-    ("GET_CLOSEST_VEHICLE", n::GET_CLOSEST_VEHICLE),
+    ("CREATE_ITEMSET", n::CREATE_ITEMSET),
+    ("DESTROY_ITEMSET", n::DESTROY_ITEMSET),
+    ("GET_ITEMSET_SIZE", n::GET_ITEMSET_SIZE),
+    ("GET_INDEXED_ITEM_IN_ITEMSET", n::GET_INDEXED_ITEM_IN_ITEMSET),
+    ("_GET_ENTITIES_NEAR_POINT", n::_GET_ENTITIES_NEAR_POINT),
+    ("_GET_OBJECT_FROM_INDEXED_ITEM", n::_GET_OBJECT_FROM_INDEXED_ITEM),
+    ("_GET_PED_FROM_INDEXED_ITEM", n::_GET_PED_FROM_INDEXED_ITEM),
+    ("_GET_VEHICLE_FROM_INDEXED_ITEM", n::_GET_VEHICLE_FROM_INDEXED_ITEM),
     ("GET_CURR_WEATHER_STATE", n::GET_CURR_WEATHER_STATE),
     ("GET_ENTITY_MODEL", n::GET_ENTITY_MODEL),
     ("GET_ENTITY_ROTATION", n::GET_ENTITY_ROTATION),
     ("GET_ENTITY_VELOCITY", n::GET_ENTITY_VELOCITY),
+    ("SET_VEHICLE_FORWARD_SPEED", n::SET_VEHICLE_FORWARD_SPEED),
     ("GET_GROUND_Z_AND_NORMAL_FOR_3D_COORD", n::GET_GROUND_Z_AND_NORMAL_FOR_3D_COORD),
     ("GET_PED_IN_VEHICLE_SEAT", n::GET_PED_IN_VEHICLE_SEAT),
     ("GET_SAFE_COORD_FOR_PED", n::GET_SAFE_COORD_FOR_PED),
@@ -124,6 +131,7 @@ pub const NATIVES: &[(&str, u64)] = &[
     ("SET_VEHICLE_BODY_HEALTH", n::SET_VEHICLE_BODY_HEALTH),
     ("IS_VEHICLE_SIREN_ON", n::IS_VEHICLE_SIREN_ON),
     ("SET_VEHICLE_SIREN", n::SET_VEHICLE_SIREN),
+    ("_SET_EMERGENCY_VEHICLE_SIREN_STATE", n::_SET_EMERGENCY_VEHICLE_SIREN_STATE),
     ("GET_VEHICLE_MAX_NUMBER_OF_PASSENGERS", n::GET_VEHICLE_MAX_NUMBER_OF_PASSENGERS),
     ("TASK_ENTER_VEHICLE", n::TASK_ENTER_VEHICLE),
     ("TASK_LEAVE_VEHICLE", n::TASK_LEAVE_VEHICLE),
@@ -132,7 +140,7 @@ pub const NATIVES: &[(&str, u64)] = &[
     ("SET_VEHICLE_EXCLUSIVE_DRIVER", n::SET_VEHICLE_EXCLUSIVE_DRIVER),
     // The police, the map, money, the screen.
     ("GET_PLAYER_WANTED_LEVEL", n::GET_PLAYER_WANTED_LEVEL),
-    ("REPORT_POLICE_SPOTTED_PLAYER", n::REPORT_POLICE_SPOTTED_PLAYER),
+    ("SET_PLAYER_WANTED_LEVEL", SET_PLAYER_WANTED_LEVEL),
     ("CLEAR_PLAYER_WANTED_LEVEL", n::CLEAR_PLAYER_WANTED_LEVEL),
     ("IS_WAYPOINT_ACTIVE", n::IS_WAYPOINT_ACTIVE),
     ("_GET_WAYPOINT_COORDS", n::_GET_WAYPOINT_COORDS),
@@ -276,13 +284,11 @@ pub fn clone_ped(m: &Mod, ped: Guid) -> Spawned {
 }
 
 /// Queues `CREATE_VEHICLE` (a 60h-byte struct: +0 model, +20h position, +30h
-/// heading in radians, flags at +18h and +38h as the story sets them).
+/// heading in radians, flags at +18h and +38h as the story sets them): find
+/// the vehicle afterwards with [`closest_vehicle`]. ViceHook's `spawnVehicle`
+/// is not used: it finds what it made with `GET_CLOSEST_VEHICLE`, which
+/// froze the game (docs/game-map-notes.md).
 pub fn request_vehicle(m: &Mod, model: u64, at: Vector3, heading_degrees: f32) -> Spawned {
-    if crate::vicehook::active() {
-        let made = crate::vicehook::spawn_vehicle(model, at, heading_degrees);
-        crate::debug::native("spawnVehicle", made.is_some());
-        return made.map_or(Spawned::Refused, Spawned::Made);
-    }
     let mut s = Packed::new(14);
     s.u64(0, model)
         .u64(0x18, 0xffff_ffff_0000_0000)
@@ -293,31 +299,84 @@ pub fn request_vehicle(m: &Mod, model: u64, at: Vector3, heading_degrees: f32) -
     if nat!(m, CREATE_VEHICLE, &s.onto(Args::new())).is_some() { Spawned::Queued } else { Spawned::Refused }
 }
 
-/// The nearest ped to `at` within `radius`; the player counts.
-pub fn closest_ped(m: &Mod, at: Vector3, radius: f32) -> Option<Guid> {
-    let mut out = Guid::NONE;
-    let found = nat!(m, GET_CLOSEST_PED, &Args::new().vector(at).float(radius).bool(true).bool(true).ptr(&raw mut out).int(0).int(0).int(0).int(0))?
-        .bool();
-    (found && out.is_some()).then_some(out)
-}
-
-/// The nearest ped of `model` to `at`, other than any in `not`.
-///
-/// `GET_CLOSEST_PED` gives only the very nearest, so a ped of another model
-/// (or one of ours) standing closer hides the one asked for. This looks
-/// again a little to each side before giving up.
+/// The nearest ped of `model` to `at` within `radius`, none of `not`.
 pub fn closest_ped_of(m: &Mod, at: Vector3, radius: f32, model: u64, not: &[Guid]) -> Option<Guid> {
-    let probes = [(0.0, 0.0), (1.5, 0.0), (-1.5, 0.0), (0.0, 1.5), (0.0, -1.5)];
-    probes.iter().find_map(|(dx, dy)| {
-        let g = closest_ped(m, Vector3::new(at.x + dx, at.y + dy, at.z), radius)?;
-        (!not.contains(&g) && model_of(m, g) == Some(model)).then_some(g)
-    })
+    nearest_listed(m, at, radius, model, 1, not)
 }
 
-/// The nearest vehicle of `model` (0: any) within `radius` of `at`.
+/// The nearest object of `model` within `radius` of `at`; no guid for none.
+/// Not `GET_CLOSEST_OBJECT_OF_TYPE`, kin to the call [`closest_vehicle`]
+/// avoids: it found nothing for a door that stood there.
+pub fn closest_object(m: &Mod, at: Vector3, radius: f32, model: u64) -> Guid {
+    nearest_listed(m, at, radius, model, LIST_OBJECTS, &[]).unwrap_or(Guid::NONE)
+}
+
+/// The people (or the vehicles) within `radius` of `at`, in no order: the
+/// game's own listing, which reads nothing of their models.
+pub fn listed_near(m: &Mod, at: Vector3, radius: f32, vehicles: bool) -> Vec<Guid> {
+    listed(m, at, radius, if vehicles { 2 } else { 1 })
+}
+
+/// Free holds on entities (`vicehook::free_holds`) below which nothing is
+/// listed: a round of listings, one near each player, takes up to 512, and the game
+/// needs some too.
+const HOLDS_KEPT: usize = 700;
+
+/// Whether the game has room for another listing.
+pub fn room_to_list() -> bool {
+    !crate::vicehook::active() || crate::vicehook::free_holds(HOLDS_KEPT).is_none_or(|n| n >= HOLDS_KEPT)
+}
+
+/// Faster than this (m/s) nobody has the objects round them listed: each
+/// listing finds all new ones, passed in a moment.
+pub const TOO_FAST_TO_LIST: f32 = 15.0;
+
+fn listed(m: &Mod, at: Vector3, radius: f32, kind: i32) -> Vec<Guid> {
+    if !room_to_list() {
+        return Vec::new();
+    }
+    let Some(set) = nat!(m, CREATE_ITEMSET, &Args::new().bool(true)).map(|r| r.int()).filter(|s| *s != 0 && *s != -1) else {
+        return Vec::new();
+    };
+    nat!(m, _GET_ENTITIES_NEAR_POINT, &Args::new().vector(at).float(radius).int(set).int(kind));
+    let size = nat!(m, GET_ITEMSET_SIZE, &Args::new().int(set)).map_or(0, |r| r.int()).clamp(0, 256);
+    let mut out = Vec::new();
+    for i in 0..size {
+        if kind == LIST_OBJECTS {
+            out.extend(listed_object(m, set, i));
+            continue;
+        }
+        let Some(item) = nat!(m, GET_INDEXED_ITEM_IN_ITEMSET, &Args::new().int(i).int(set)).map(|r| r.int()).filter(|i| *i != 0) else {
+            continue;
+        };
+        let args = Args::new().int(item);
+        let g = if kind == 2 { nat!(m, _GET_VEHICLE_FROM_INDEXED_ITEM, &args) } else { nat!(m, _GET_PED_FROM_INDEXED_ITEM, &args) };
+        out.extend(g.map(|r| r.guid()).filter(|g| g.is_some()));
+    }
+    nat!(m, DESTROY_ITEMSET, &Args::new().int(set));
+    out
+}
+
+/// The nearest of `model` (0: any) in [`listed_near`], none of `not`.
+fn nearest_listed(m: &Mod, at: Vector3, radius: f32, model: u64, kind: i32, not: &[Guid]) -> Option<Guid> {
+    listed(m, at, radius, kind)
+        .into_iter()
+        .filter(|g| !not.contains(g) && (model == 0 || model_of(m, *g) == Some(model)))
+        .filter_map(|g| Some((g, coords(m, g)?.distance(at))))
+        .min_by(|a, b| a.1.total_cmp(&b.1))
+        .map(|(g, _)| g)
+}
+
+/// The nearest vehicle of `model` (0: any) within `radius` of `at`. Not
+/// `GET_CLOSEST_VEHICLE`: it faults on a vehicle whose model is already let
+/// go of, with the lock every native takes held.
 pub fn closest_vehicle(m: &Mod, at: Vector3, radius: f32, model: u64) -> Option<Guid> {
-    let g = nat!(m, GET_CLOSEST_VEHICLE, &Args::new().vector(at).float(radius).u64(model).int(70))?.guid();
-    g.is_some().then_some(g)
+    nearest_listed(m, at, radius, model, 2, &[])
+}
+
+/// The same, none of `not`.
+pub fn closest_vehicle_of(m: &Mod, at: Vector3, radius: f32, model: u64, not: &[Guid]) -> Option<Guid> {
+    nearest_listed(m, at, radius, model, 2, not)
 }
 
 pub fn exists(m: &Mod, entity: Guid) -> bool {
@@ -448,6 +507,16 @@ pub fn set_velocity(m: &Mod, entity: Guid, v: Vector3) {
     nat!(m, SET_ENTITY_VELOCITY, &Args::new().guid(entity).vector(v));
 }
 
+/// [`set_velocity`] for a vehicle that is to move at `speed`: one at rest
+/// (with nobody at the wheel, mostly) takes no velocity, but does take a
+/// forward speed, and a velocity after that.
+pub fn drive_at(m: &Mod, vehicle: Guid, v: Vector3, speed: f32) {
+    if speed > 0.5 && velocity(m, vehicle).is_none_or(|v| v.x.hypot(v.y) < 0.1) {
+        nat!(m, SET_VEHICLE_FORWARD_SPEED, &Args::new().guid(vehicle).float(speed).bool(false));
+    }
+    set_velocity(m, vehicle, v);
+}
+
 /// (pitch, roll, yaw) in degrees.
 pub fn rotation(m: &Mod, entity: Guid) -> Option<Vector3> {
     let r = nat!(m, GET_ENTITY_ROTATION, &Args::new().guid(entity).int(2))?.vector();
@@ -475,9 +544,9 @@ pub fn ped_in_seat(m: &Mod, vehicle: Guid, seat: i32) -> Option<Guid> {
     g.is_some().then_some(g)
 }
 
-/// The seat `ped` sits in, trying the driver's and the first few others.
+/// The seat `ped` sits in, trying them all.
 pub fn seat_of(m: &Mod, ped: Guid, vehicle: Guid) -> Option<i8> {
-    (-1..8).find(|&seat| ped_in_seat(m, vehicle, i32::from(seat)) == Some(ped))
+    (-1..passenger_seats(m, vehicle) as i8).find(|&seat| ped_in_seat(m, vehicle, i32::from(seat)) == Some(ped))
 }
 
 /// Puts `ped` straight into `seat` (`SET_PED_INTO_VEHICLE`), if both are
@@ -797,12 +866,20 @@ pub fn freeze(m: &Mod, entity: Guid, on: bool) {
 /// The doors a vehicle can have here.
 pub const DOORS: u8 = 6;
 
-/// Which of `vehicle`'s doors are open, a bit each.
+/// Which of `vehicle`'s doors are open, a bit each. An answer that can't be
+/// a ratio (not finite, or well past 0 to 1) is taken for a shut door.
 pub fn open_doors(m: &Mod, vehicle: Guid) -> u8 {
     (0..DOORS).fold(0, |mask, door| {
-        let ratio = nat!(m, _GET_VEHICLE_DOOR_ANGLE_RATIO, &Args::new().guid(vehicle).int(door.into())).map_or(0.0, |r| r.float());
-        if ratio > 0.1 { mask | 1 << door } else { mask }
+        let ratio = door_ratio(m, vehicle, door).unwrap_or(0.0);
+        if ratio.is_finite() && ratio > 0.1 && ratio <= 1.01 { mask | 1 << door } else { mask }
     })
+}
+
+/// `_GET_VEHICLE_DOOR_ANGLE_RATIO` of one door, as the game answers it
+/// (unchecked: see `crowd::acts::door_ratio_sane`); `None` when the call
+/// did not run.
+pub fn door_ratio(m: &Mod, vehicle: Guid, door: u8) -> Option<f32> {
+    nat!(m, _GET_VEHICLE_DOOR_ANGLE_RATIO, &Args::new().guid(vehicle).int(door.into())).map(|r| r.float())
 }
 
 pub fn set_door(m: &Mod, vehicle: Guid, door: u8, open: bool) {
@@ -857,9 +934,25 @@ pub fn siren_on(m: &Mod, vehicle: Guid) -> bool {
     nat!(m, IS_VEHICLE_SIREN_ON, &Args::new().guid(vehicle)).is_some_and(|r| r.bool())
 }
 
-/// Not live-tested (laid out from IDA).
+/// The kind `_GET_ENTITIES_NEAR_POINT` lists: 1 people, 2 vehicles, 3
+/// objects; 0 lists nothing at all. It stops at 256 items.
+pub const LIST_OBJECTS: i32 = 3;
+
+/// Item `i` of an item set of objects. The set gives a number, which is no
+/// entity id until the second call makes it one.
+pub fn listed_object(m: &Mod, set: i32, i: i32) -> Option<Guid> {
+    let item = nat!(m, GET_INDEXED_ITEM_IN_ITEMSET, &Args::new().int(i).int(set))?.int();
+    if item == 0 {
+        return None;
+    }
+    nat!(m, _GET_OBJECT_FROM_INDEXED_ITEM, &Args::new().int(item)).map(|r| r.guid()).filter(|g| g.is_some())
+}
+
+/// The lights bit, and the siren's own state (0 off, 1 to 5 its sounds),
+/// which is the one [`siren_on`] reads.
 pub fn set_siren(m: &Mod, vehicle: Guid, on: bool) {
     nat!(m, SET_VEHICLE_SIREN, &Args::new().guid(vehicle).bool(on));
+    nat!(m, _SET_EMERGENCY_VEHICLE_SIREN_STATE, &Args::new().guid(vehicle).int(i32::from(on)).int(0).int(0));
 }
 
 /// Passenger seats `vehicle` has (not counting the driver's).
@@ -896,10 +989,15 @@ pub fn wanted(m: &Mod, ped: Guid) -> Option<u8> {
     nat!(m, GET_PLAYER_WANTED_LEVEL, &Args::new().guid(ped)).map(|r| r.int().clamp(0, 10) as u8)
 }
 
-/// Tells the police they saw `ped` (`REPORT_POLICE_SPOTTED_PLAYER`), which
-/// should raise a wanted level. Not live-tested: the mod logs what it did.
-pub fn report_to_police(m: &Mod, ped: Guid) {
-    nat!(m, REPORT_POLICE_SPOTTED_PLAYER, &Args::new().guid(ped).int(0));
+/// `(player, stars)`, unnamed in the lists (docs/game-map-notes.md): files a
+/// crime big enough for that many stars, on top of what the player has.
+/// `REPORT_POLICE_SPOTTED_PLAYER` gives a player without stars none.
+const SET_PLAYER_WANTED_LEVEL: u64 = 0x88C9_7E5E_37D8_2C5F;
+
+/// Raises `ped`'s wanted level to `stars` (at least one: [`clear_wanted`]
+/// takes them away).
+pub fn raise_wanted(m: &Mod, ped: Guid, stars: u8) {
+    call(m, SET_PLAYER_WANTED_LEVEL, "SET_PLAYER_WANTED_LEVEL", &Args::new().guid(ped).int(i32::from(stars.clamp(1, 5))));
 }
 
 pub fn clear_wanted(m: &Mod, ped: Guid) {

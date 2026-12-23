@@ -84,6 +84,23 @@ alphabetical order of their real names. An unnamed handler between `SET_VEHICLE_
 slots narrow it down. This only works inside one run: the runs overlap, so a name can't be searched for
 across the whole game. Names starting with `_` are made up and may be out of order.
 
+### Text arguments can be the game's own string objects
+
+A `q` slot that looks like a name may want the game's string object (flags at +0x14, text at +0x28),
+not a C string. `START_SCRIPT_FIRE` (title+0x3c170a0) does. Given a plain `""` (2026-12-22) it returned
+0, no frame began after it, and the game's watchdog ended it 30 s later. The handler takes null as
+"no name". Look at the handler before passing `Args::str`.
+
+A crash at larp-image+0x29e0880 (`mov [0], ...`) is that watchdog: the game **froze** about 30 s
+earlier. The stacks of every thread are in the game's stderr (`bot-logs\auto-game-errors.txt`) after
+"no frame begun for 20 s".
+
+### Raising a player's stars
+
+A player's stars are raised with `88c97e5e37d82c5f(player, stars)` (handler 0x3e91db0): it reads the
+same field as `GET_PLAYER_WANTED_LEVEL` (player component +0x5f2c) and files a crime big enough to
+reach the level; 0 clears. `REPORT_POLICE_SPOTTED_PLAYER` does nothing for a player without stars.
+
 ### Natives not used yet that may help later
 
 - `GET_SAFE_COORD_FOR_PED (v i q i)`: used by bring and catch-up (2026-12-18). The planned spot 2 m
@@ -150,7 +167,7 @@ across the whole game. Names starting with `_` are made up and may be out of ord
 
 ### The probe commands
 
-`mod coop probe auto|stop|traffic|generators|clothes|native` (see the README's Experimental probes, and
+`mod coop probe auto|stop|traffic|generators|clothes|native` (see Experimental probes in guide.md, and
 `mods/gta6coop/src/probe.rs`). `probe native` calls any native of this build with arguments built from
 the player, their car, the nearest ped or typed numbers: the quickest way to try a new candidate.
 
@@ -249,3 +266,100 @@ vicerpf convert -r pack\story000\story000_script.rpf -o <dir>    (script listing
 - Also there: `relationships.meta` (ped groups), `interiors.meta`, `area.meta`,
   `locationnamelookups.meta`, `pedcomponentsets.meta` and `vehiclecomponentsets.meta` (LOD distances
   only, nothing about looks), `ai/vehiclepoints/*.meta`.
+
+## Sirens
+
+`IS_VEHICLE_SIREN_ON` reads the siren's own state (bits 3-5 of the byte at
++0x60 of the siren component). `SET_VEHICLE_SIREN` changes only the lights
+bit, so a car set with it alone still reads "off".
+`_SET_EMERGENCY_VEHICLE_SIREN_STATE` (`23e82748bcee97b8`; vehicle, state 0-5,
+how 0-2, time) writes the state itself. The mod calls both.
+
+## Rain and wind
+
+- `GET_RAIN_LEVEL` reads `0xab46204`, filled every frame by `0x2371230` from
+  the weather types being blended. `SET_RAIN` writes `0xab46404`, which no
+  code was found reading for that value: the level comes from the weather
+  type, and the host's type is what brings its rain. The type called `RAIN`
+  is joaat `54a69840`.
+- `SET_WIND_SPEED` writes an override (`0x9e70e00`, in use while `0x9e70e08`
+  is set; a negative speed lets go). The game takes the stronger of its own
+  wind and the override: wind can be raised but not calmed.
+- `a0a82dd5d52bbf6e`, once guessed to be `SET_WIND_DIRECTION`, writes
+  `0xab46410`: another strength (0 or more overrides, negative lets go), not
+  an angle. The mod no longer calls it, and no way to set the direction is
+  known.
+
+## Listing what is near a point
+
+`_GET_ENTITIES_NEAR_POINT(point, radius, item set, kind)`: kind 1 is people, 2
+vehicles, 3 objects; 0 returns at once with nothing. An item set takes at most
+256. `GET_INDEXED_ITEM_IN_ITEMSET(index, set)` gives a number, not an entity
+id: `_GET_OBJECT_FROM_INDEXED_ITEM` (or the PED / VEHICLE one) makes the id.
+
+## Do not ask for the closest vehicle
+
+`GET_CLOSEST_VEHICLE` checks every vehicle of the model asked for, and faults
+(larp-image+0x4bebb60, null read) on one whose model is already let go of. In
+a busy street that comes sooner or later. ViceHook catches the fault, but the
+lock every native takes (`0xaad44e0`) stays held by the thread that faulted:
+the game freezes and its watchdog ends it 30 s later. ViceHook's
+`spawnVehicle` uses it to find what it made, so the mod calls neither: it
+queues `CREATE_VEHICLE` / `CREATE_PED` and finds the entity in the listing
+above (`world::listed_near`). Seen 2026-12-23 with a real street replayed.
+
+## Asking for an object's door
+
+`GET_DOOR_FROM_ENTITY` (`00d31bce46639701`, body at 0x3ce29f0) turns a door
+object's place in the map into a short id and looks that up (0x135ee10). A
+door-like object with no place in the map has id 0, the lookup answers null
+and the native reads `[null + 0x22]`: the fault leaves the native lock held
+and the game freezes. Seen 2026-12-23, the first time doors were listed for
+real. `vicehook::door_can_be_asked` walks the same steps first.
+
+## A car at rest does not take a speed
+
+`SET_ENTITY_VELOCITY` on a car copy at rest with nobody at the wheel does
+nothing: it is not frozen, not static, has collision round it, and still
+reads 0 m/s. `SET_VEHICLE_FORWARD_SPEED` (guid, m/s, false) first does get it
+going. Measured 2026-12-23 on cars of a replayed real street, as the share of
+frames a car moved in when it should: 369 of 376 with it, 83 of 220 with
+nothing.
+
+`ACTIVATE_PHYSICS` and `SET_ENTITY_DYNAMIC` looked as good in that run (99%),
+but nearly all their cars were the bot's own, which have drivers and move
+anyway. With `ACTIVATE_PHYSICS` alone the street's driverless cars still
+stood still in the next run.
+
+## Drivers are missing from the list of people nearby
+
+`GET_PED_NEARBY_PEDS` leaves out most people in cars: of 65 moving cars the
+host sent in a minute, 52 had nobody in them. The seats
+(`GET_PED_IN_VEHICLE_SEAT`) are read as well.
+
+## An object's id lapses
+
+A map object listed from an item set gets an id that is good only while
+something goes on listing it: `DOES_ENTITY_EXIST` says no a frame later, and
+the next listing gives the same object another id. A door's handle
+(`GET_DOOR_FROM_ENTITY`) stays the same. So doors are followed by handle, and
+objects are found again by model and place.
+
+## Opening a door
+
+Six ways tried on one real door, its ratio read every 250 ms (2026-12-23):
+`74747c1f19ccfe39(door, 1.0, 0, true)` swings it to the 1.0 the getter reads,
+in about 2 s, and it stays. `d86113579ec79365` (the scripts' usual one) and
+`63a4c87d28a78abd` swing it to -1.0, the other way. The int at 1 with
+`d86113579ec79365` moves it at once, but it drifts shut after 3 s.
+
+## Listing near a point can end the game
+
+`_GET_ENTITIES_NEAR_POINT` takes a slot of a fixed pool for each thing it
+finds (up to 256), given back some time after. With none left the game stops
+on a check of its own: crash 0x80000003 at +0xd3bbef, seen as host while the
+partner's car went round at 35 m/s, each listing finding all new objects.
+The pool is at +0x98f84a0: first free slot +20h, the chain of slot numbers
++28h, ended by 0xfffffe. `vicehook::free_holds` counts it.
+Read over three host runs: 800 to 1,000 free as a rule, some 500 fewer just
+after a round of listings, 246 at the lowest.

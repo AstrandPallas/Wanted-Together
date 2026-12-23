@@ -25,6 +25,9 @@ Steps:
                 the mod's verdict (autotest-result.txt), closes the game,
                 then checks the game's log and merges it with the bot's.
                 With -CloseGame it first closes a game left running.
+  autoguest     (-AutoGuest) the same, the other way round: coop-bot hosts and
+                the game joins it, for what the guest shows of the host's
+                world (street, missions, fires, doors, weather)
   phoneprobe    (-PhoneProbe) the unattended phone probe: installs, asks the
                 mod for it (phoneprobe.txt), starts the game, waits until the
                 mod has taken the phone out, opened Settings and moved
@@ -39,6 +42,7 @@ tools\test.ps1 -LatestLog
 tools\test.ps1 -Log "E:\Gta6lol\New folder\VODKA\mods\gta6coop\logs\coop-20261217-142648.log"
 tools\test.ps1 -Install -Bot
 tools\test.ps1 -Auto -CloseGame
+tools\test.ps1 -AutoGuest
 tools\test.ps1 -PhoneProbe -CloseGame
 #>
 param(
@@ -60,6 +64,8 @@ param(
     [int]$Crowd = 12,
     # The unattended test (implies -Install).
     [switch]$Auto,
+    # The unattended test with the bot hosting and the game joining.
+    [switch]$AutoGuest,
     # With -Auto: close a game that is running first (unsaved progress is lost).
     [switch]$CloseGame,
     # With -Auto: the most the whole test may take, in minutes.
@@ -69,6 +75,9 @@ param(
     # With -Auto: the car model (hex) the bot drives in its fast-car step.
     # Default: test_car, else test_police, from the mod's settings.
     [string]$BotCar = "",
+    # -AutoGuest: a real door for the bot to open, "HEX,X,Y,Z". Default: the
+    # last one a host run sent (the bot's logs), if there is one.
+    [string]$BotDoor = "",
     # With -Auto: don't press Enter in the game's window while it loads.
     [switch]$NoEnter,
     # The unattended phone probe (implies -Install).
@@ -78,6 +87,7 @@ param(
 )
 
 $ErrorActionPreference = "Continue"
+if ($AutoGuest) { $Auto = $true }
 $root = Split-Path -Parent $PSScriptRoot
 Set-Location $root
 
@@ -366,16 +376,38 @@ if ($Auto) {
         $askFile = Join-Path $dataDir "autotest.txt"
         $resultFile = Join-Path $dataDir "autotest-result.txt"
         Remove-Item -Path $resultFile -ErrorAction SilentlyContinue
-        Set-Content -Path $askFile -Value @("world_minutes $WorldMinutes", "join_minutes $WorldMinutes", "minutes $AutoMinutes") -Encoding ascii
+        $ask = @("world_minutes $WorldMinutes", "join_minutes $WorldMinutes", "minutes $AutoMinutes", "run objects booms on", "run objects fires on", "run crowd on", "run objects on", "run doors on", "run sync air on")
+        if ($AutoGuest) { $ask += "join 127.0.0.1:$port" }
+        Set-Content -Path $askFile -Value $ask -Encoding ascii
+        # The test turns switches on and may join an address, and the mod keeps
+        # both (extras.txt, settings.txt): the files are put back (or removed,
+        # if there were none) once the game is closed.
+        $kept = @{}
+        foreach ($f in @("extras.txt", "settings.txt")) {
+            $p = Join-Path $dataDir $f
+            $kept[$p] = if (Test-Path $p) { [IO.File]::ReadAllBytes($p) } else { $null }
+        }
 
-        # The bot: keeps trying to join until the game hosts.
+        # The bot: keeps trying to join until the game hosts, or hosts and
+        # waits for the game.
         $botLogs = Join-Path $root "bot-logs"
         New-Item -ItemType Directory -Force -Path $botLogs | Out-Null
         $noInput = Join-Path $botLogs "auto-no-input.txt"
         Set-Content -Path $noInput -Value "" -Encoding ascii
-        $botArgs = @("join", "127.0.0.1:$port", "--auto", "$AutoMinutes", "--log", "`"$botLogs`"")
+        $verb = if ($AutoGuest) { @("host", $port) } else { @("join", "127.0.0.1:$port") }
+        $botArgs = $verb + @("--auto", "$AutoMinutes", "--log", "`"$botLogs`"")
         if ($set["code"]) { $botArgs += @("--code", "`"$($set["code"])`"") }
         if ($car) { $botArgs += @("--car", $car) }
+        if ($AutoGuest) {
+            $door = $BotDoor
+            if (-not $door) {
+                foreach ($l in (Get-ChildItem -Path $botLogs -Filter "coop-bot-*.log" -ErrorAction SilentlyContinue | Sort-Object LastWriteTime -Descending)) {
+                    $hit = Select-String -Path $l.FullName -Pattern 'a door: model ([0-9a-f]{16}) at \((-?[\d.]+), (-?[\d.]+), (-?[\d.]+)\)' | Select-Object -First 1
+                    if ($hit) { $door = ($hit.Matches[0].Groups[1..4] | ForEach-Object { $_.Value }) -join ","; break }
+                }
+            }
+            if ($door) { $botArgs += @("--door", $door); Write-Host "  the bot opens the door $door" }
+        }
         $started = Get-Date
         $botProc = Start-Process -FilePath $botExe -ArgumentList $botArgs -WorkingDirectory $root -NoNewWindow -PassThru `
             -RedirectStandardInput $noInput -RedirectStandardOutput (Join-Path $botLogs "auto-bot-console.txt") -RedirectStandardError (Join-Path $botLogs "auto-bot-errors.txt")
@@ -408,7 +440,7 @@ if ($Auto) {
         # Wait for the mod's verdict, a crash, or the time to run out.
         $deadline = $started.AddMinutes($AutoMinutes + 5)
         $outcome = "timeout"
-        Write-Host "waiting for the unattended test (up to $($AutoMinutes + 5) min): the game loads, hosts, the bot joins and runs its tour" -ForegroundColor Cyan
+        Write-Host "waiting for the unattended test (up to $($AutoMinutes + 5) min): the game loads, $(if ($AutoGuest) { "joins the bot, which" } else { "hosts, the bot joins and" }) runs its tour" -ForegroundColor Cyan
         $lastSay = Get-Date
         # The game stops on a screen (ACCOUNT PICKER / PLAYER) until Enter
         # is pressed: Enter goes to its window every few seconds, until the
@@ -444,6 +476,9 @@ if ($Auto) {
         if (-not $botProc.HasExited) { Stop-Process -Id $botProc.Id -Force -ErrorAction SilentlyContinue }
         Remove-Item -Path $askFile -ErrorAction SilentlyContinue
         Start-Sleep -Seconds 3
+        foreach ($p in $kept.Keys) {
+            if ($null -ne $kept[$p]) { [IO.File]::WriteAllBytes($p, $kept[$p]) } else { Remove-Item -Path $p -ErrorAction SilentlyContinue }
+        }
 
         $autoBotLog = Get-ChildItem -Path $botLogs -Filter "coop-bot-*.log" -ErrorAction SilentlyContinue | Where-Object { $_.LastWriteTime -ge $started } | Sort-Object LastWriteTime -Descending | Select-Object -First 1
         $botCode = if ($botProc.HasExited) { $botProc.ExitCode } else { "killed" }
@@ -463,6 +498,16 @@ if ($Auto) {
                 $note = "{0} passed, {1} warned, {2} skipped, {3} failed; bot exit {4}" -f $n["PASS"], $n["WARN"], $n["SKIP"], $n["FAIL"], $botCode
                 $verdict = if (@($lines | Where-Object { $_ -eq "result PASS" }).Count -gt 0) { "PASS" } else { "FAIL" }
                 Add-Result "auto" $verdict $note
+                # What the bot, as the guest, heard of this game's world.
+                if ($autoBotLog -and -not $AutoGuest) {
+                    $heard = @(Select-String -Path $autoBotLog.FullName -CaseSensitive -Pattern 'HEARD (PASS|WARN|FAIL) (.*)$' | ForEach-Object { $_.Matches[0] })
+                    foreach ($h in $heard) {
+                        $c = @{ PASS = "Green"; WARN = "Yellow"; FAIL = "Red" }[$h.Groups[1].Value]
+                        Write-Host ("  [{0}] {1}" -f $h.Groups[1].Value, $h.Groups[2].Value) -ForegroundColor $c
+                    }
+                    $bad = @($heard | Where-Object { $_.Groups[1].Value -eq "FAIL" }).Count
+                    Add-Result "sent" $(if ($heard.Count -gt 0 -and $bad -eq 0) { "PASS" } else { "FAIL" }) "the host's world as the bot heard it: $($heard.Count) parts, $bad failed"
+                }
                 $logLine = $lines | Where-Object { $_ -match '^log (.+)$' } | Select-Object -First 1
                 if ($logLine -and $logLine -match '^log (.+)$' -and (Test-Path $Matches[1])) { $Log = $Matches[1] } else { $LatestLog = $true }
             }
@@ -629,7 +674,8 @@ if ($Log) {
             $logStart = [datetime]::ParseExact($Matches[1], "yyyy-MM-ddTHH:mm:ss", [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::AssumeUniversal -bor [Globalization.DateTimeStyles]::AdjustToUniversal)
         }
         if (Test-Path $CrashLog) {
-            $entries = ((Get-Content -Path $CrashLog -Raw) -split "(\r?\n){2,}") | Where-Object { $_ -match "unix time (\d+)" }
+            # Each entry starts with its "unix time" line; nothing else parts them.
+            $entries = ((Get-Content -Path $CrashLog -Raw) -split "(?m)(?=^unix time \d+)") | Where-Object { $_ -match "unix time (\d+)" }
             $last = $entries | Select-Object -Last 1
             if ($last -and $last -match "unix time (\d+)") {
                 $crashAt = ([datetime]"1970-01-01T00:00:00Z").ToUniversalTime().AddSeconds([double]$Matches[1])

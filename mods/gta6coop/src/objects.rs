@@ -10,8 +10,23 @@
 //! decides who it hurt, and the crowd's copies report what they lose to the
 //! host already (a second, real blast on the guest would count twice).
 //! Limits: one explosion at a time per place (a second within 8 m and 2 s
-//! is taken for the same), explosions far from both players are not seen,
-//! and the guest's own explosions are not sent to the host.
+//! is taken for the same), and explosions far from both players are not seen.
+//!
+//! **The guest's own explosions** go the other way, under the same switch.
+//! The guest looks round its own player the same way, leaves out the ones it
+//! just set off for the host ([`BoomBook::note`] when it plays one: same
+//! place within 8 m, within 3 s), and asks the host for each of the rest
+//! ([`coop_net::Session::send_boom_ask`]). The host makes it for real, with
+//! damage: `ADD_OWNED_EXPLOSION` owned by the guest's stand-in (so the game
+//! counts it as theirs), `ADD_EXPLOSION` when there is no stand-in. It books
+//! it first, so its own watcher does not send it back as a `Boom`, and it
+//! makes nothing where one of its own is already going off (the guest's
+//! copy of a car the host blew up, say). The guest notes each place it asks
+//! about for the crowd ([`crate::asked`], [`asked_boom_reach`] round it for
+//! 3 s), so the hurt its own blast did to copies of the host's people and
+//! cars is not reported as well: the host's real blast decides.
+//!
+//! **Fires and projectiles** (off by default, experimental: `hazards.rs`).
 //!
 //! **Objects and pickups** (off by default, experimental). The two games
 //! have the same map, so the same boxes, bins and pickups stand in both.
@@ -21,7 +36,7 @@
 //! are a guess: that is why it is off) and sends only the pickups and the
 //! objects that moved or broke since it first saw them ([`worth_sending`]).
 //! The guest finds its own matching object (same model, where the host's
-//! was first seen: `GET_CLOSEST_OBJECT_OF_TYPE`), moves it to where the
+//! was first seen: `the closest listed object`), moves it to where the
 //! host's is now, hides it when the host's broke or was taken, and shows it
 //! again when it leaves the host's street or the session ends. Nothing of
 //! the guest's own is deleted. With `objects spawn on` a copy is made
@@ -36,6 +51,8 @@
 //! Every native here is untested: its first answer is logged once, and a
 //! native that cannot be called or answers nonsense switches its part off
 //! for the game run.
+
+mod hazards;
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::time::{Duration, Instant};
@@ -66,16 +83,22 @@ fn call(m: &Mod, hash: u64, name: &'static str, args: &Args) -> Option<Result4> 
 const NATIVES: &[(&str, u64)] = &[
     ("IS_EXPLOSION_IN_SPHERE", n::IS_EXPLOSION_IN_SPHERE),
     ("ADD_EXPLOSION", n::ADD_EXPLOSION),
+    ("ADD_OWNED_EXPLOSION", n::ADD_OWNED_EXPLOSION),
+    ("GET_NUMBER_OF_FIRES_IN_RANGE", n::GET_NUMBER_OF_FIRES_IN_RANGE),
+    ("GET_CLOSEST_FIRE_POS", n::GET_CLOSEST_FIRE_POS),
+    ("START_SCRIPT_FIRE", n::START_SCRIPT_FIRE),
+    ("STOP_FIRE_IN_RANGE", n::STOP_FIRE_IN_RANGE),
+    ("IS_PROJECTILE_IN_AREA", n::IS_PROJECTILE_IN_AREA),
     ("CREATE_ITEMSET", n::CREATE_ITEMSET),
     ("DESTROY_ITEMSET", n::DESTROY_ITEMSET),
     ("GET_ITEMSET_SIZE", n::GET_ITEMSET_SIZE),
     ("GET_INDEXED_ITEM_IN_ITEMSET", n::GET_INDEXED_ITEM_IN_ITEMSET),
+    ("_GET_OBJECT_FROM_INDEXED_ITEM", n::_GET_OBJECT_FROM_INDEXED_ITEM),
     ("_GET_ENTITIES_NEAR_POINT", n::_GET_ENTITIES_NEAR_POINT),
     ("IS_ENTITY_AN_OBJECT", n::IS_ENTITY_AN_OBJECT),
     ("DOES_PICKUP_OBJECT_EXIST", n::DOES_PICKUP_OBJECT_EXIST),
     ("HAS_OBJECT_BEEN_BROKEN", n::HAS_OBJECT_BEEN_BROKEN),
     ("BLOCK_PICKUP_FROM_PLAYER_COLLECTION", n::BLOCK_PICKUP_FROM_PLAYER_COLLECTION),
-    ("GET_CLOSEST_OBJECT_OF_TYPE", n::GET_CLOSEST_OBJECT_OF_TYPE),
     ("CREATE_OBJECT", n::CREATE_OBJECT),
     ("DELETE_OBJECT", n::DELETE_OBJECT),
 ];
@@ -93,6 +116,7 @@ const CLOSEST: u32 = 7;
 const CREATE: u32 = 8;
 const BLOCK: u32 = 9;
 const ITEM: u32 = 10;
+const OWNED: u32 = 11;
 
 /// The first answer of each untested native, logged once.
 #[derive(Default)]
@@ -141,17 +165,42 @@ const BOOM_SHOW: f32 = 400.0;
 const BOOM_FALLBACK: i32 = 0;
 /// The damage the guest's copy does, times the host's: none, see the top.
 const BOOM_HURT: f32 = 0.0;
+/// The damage of one the host makes for the guest: the game's own.
+const BOOM_REAL: f32 = 1.0;
+/// One set off for the other player (a host's played on the guest, a
+/// guest's made on the host) is booked this long: the watcher sees it go off
+/// a frame or more later, and must not send it back.
+const BOOM_PLAYED_FOR: Duration = Duration::from_secs(3);
+/// How far round the guest's own explosion, asked of the host, the crowd
+/// sends no `Impact` for copies hurt ([`crate::asked`]), and for how long:
+/// the guest's blast has hurt them already, the host's real one decides.
+const ASKED_BOOM_M: f32 = 10.0;
+const ASKED_BIG_BOOM_M: f32 = 16.0;
+const ASKED_BOOM_HOLD: Duration = Duration::from_secs(3);
+/// Explosion types (GTA V's numbering, a guess for this build) that reach
+/// further: tank shell, car, plane, petrol pump, boat, ship, truck, train,
+/// blimp, tanker, plane rocket, gas tank.
+const BIG_BOOMS: &[i32] = &[5, 7, 8, 9, 15, 16, 17, 26, 29, 31, 32, 34];
 
-/// Explosions already sent, so one still going off is not sent again.
+/// How far an explosion of `kind` (-1: not named) is noted round.
+fn asked_boom_reach(kind: i32) -> f32 {
+    if BIG_BOOMS.contains(&kind) { ASKED_BIG_BOOM_M } else { ASKED_BOOM_M }
+}
+
+/// Places where something (an explosion, a fire) was sent, played or asked
+/// for, each until a time: one seen again there before then is the same.
 #[derive(Default)]
 struct BoomBook {
     recent: VecDeque<([f32; 3], Instant)>,
 }
 
+/// The most places a book keeps.
+const BOOK_CAP: usize = 32;
+
 impl BoomBook {
-    /// Forgets the old ones.
+    /// Forgets the ones past their time.
     fn tidy(&mut self, now: Instant) {
-        self.recent.retain(|(_, t)| now.saturating_duration_since(*t) < BOOM_SAME_FOR);
+        self.recent.retain(|(_, until)| now < *until);
     }
 
     /// A recent one, to check first: if it is still going off there, this
@@ -160,18 +209,50 @@ impl BoomBook {
         self.recent.back().map(|(p, _)| *p)
     }
 
-    /// Whether an explosion at `pos` is a new one; remembered if so.
-    fn is_new(&mut self, pos: [f32; 3], now: Instant) -> bool {
+    /// Whether one is booked within `m` metres of `pos`.
+    fn near(&mut self, pos: [f32; 3], m: f32, now: Instant) -> bool {
         self.tidy(now);
-        if self.recent.iter().any(|(p, _)| dist3(*p, pos) <= BOOM_SAME_M) {
-            return false;
-        }
-        if self.recent.len() >= 16 {
+        self.recent.iter().any(|(p, _)| dist3(*p, pos) <= m)
+    }
+
+    /// Books `pos` for `hold`, new or not.
+    fn note(&mut self, pos: [f32; 3], now: Instant, hold: Duration) {
+        self.tidy(now);
+        if self.recent.len() >= BOOK_CAP {
             self.recent.pop_front();
         }
-        self.recent.push_back((pos, now));
+        self.recent.push_back((pos, now + hold));
+    }
+
+    /// Whether an explosion at `pos` is a new one; remembered if so.
+    fn is_new(&mut self, pos: [f32; 3], now: Instant) -> bool {
+        if self.near(pos, BOOM_SAME_M, now) {
+            return false;
+        }
+        self.note(pos, now, BOOM_SAME_FOR);
         true
     }
+}
+
+/// What the host does with an explosion the guest asks for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BoomAnswer {
+    /// Makes it for real, owned by the stand-in.
+    Owned,
+    /// Makes it for real, owned by nobody.
+    Plain,
+    /// One of the host's own is already going off there.
+    Already,
+}
+
+/// Decides, and books it when made so the host's watcher does not send it
+/// back as a `Boom`.
+fn answer_ask(book: &mut BoomBook, pos: [f32; 3], now: Instant, owner: bool) -> BoomAnswer {
+    if book.near(pos, BOOM_SAME_M, now) {
+        return BoomAnswer::Already;
+    }
+    book.note(pos, now, BOOM_PLAYED_FOR);
+    if owner { BoomAnswer::Owned } else { BoomAnswer::Plain }
 }
 
 /// Narrows a sphere where `probe` (centre, radius) says yes down to `fine`
@@ -313,6 +394,8 @@ const HOST_QUIET: Duration = Duration::from_secs(1);
 const MATCH_RADIUS: f32 = 2.0;
 /// Looked for again this long after none was found.
 const LOOK_AGAIN: Duration = Duration::from_secs(5);
+/// How often an object is found again whose id lapsed.
+const RENEW_EVERY: Duration = Duration::from_millis(250);
 /// Looks (and spawns) per frame.
 const LOOKS_PER_FRAME: usize = 2;
 /// Moved when this far from the host's place (m) or turned this much.
@@ -325,7 +408,7 @@ const REACH: f32 = 1.3;
 const TOOK_NEAR: f32 = 4.0;
 /// A copy queued with `CREATE_OBJECT` turns up within this, or is given up.
 const FIND_FOR: Duration = Duration::from_secs(3);
-/// Wrong-model answers from `GET_CLOSEST_OBJECT_OF_TYPE` with no right one
+/// Wrong-model answers from `the closest listed object` with no right one
 /// before it is taken for talking nonsense.
 const WRONG_MODELS: u32 = 20;
 /// What a create native needs in its hidden last slot (see world.rs).
@@ -352,7 +435,16 @@ struct Mirror {
     slot: Slot,
     /// Where it was last put, and its rotation.
     placed: Option<([f32; 3], [f32; 3])>,
+    /// When it was last found again after its id lapsed.
+    renewed: Option<Instant>,
     hidden: bool,
+}
+
+/// The guest's object for `c` under the id it has now, where it was put or
+/// where the host has (or first had) it.
+fn again(m: &Mod, c: &Mirror) -> Option<Guid> {
+    let places = [c.placed.map(|p| p.0), Some(c.prop.pos), c.prop.from];
+    places.into_iter().flatten().map(|at| world::closest_object(m, v3(at), MATCH_RADIUS, c.prop.model)).find(|g| g.is_some())
 }
 
 /// Whether a placed object needs moving to the host's place.
@@ -400,7 +492,13 @@ fn took(slot: Slot, exists: bool, dist: f32, on_foot: bool) -> Took {
 struct Counts {
     booms_sent: u64,
     booms_shown: u64,
+    /// The guest's own, asked of the host; made by the host; refused there.
+    booms_asked: u64,
+    booms_made: u64,
+    booms_refused: u64,
     scans: u64,
+    /// Left out: the game had no room.
+    no_room: u64,
     rounds: u64,
     sent: u64,
     collects_taken: u64,
@@ -420,6 +518,13 @@ pub struct Objects {
     booms_on: bool,
     props_on: bool,
     spawn_on: bool,
+    /// The host's explosions made for the guest are owned by the stand-in
+    /// (`ADD_OWNED_EXPLOSION`); off: owned by nobody (`ADD_EXPLOSION`).
+    /// On by default, under the explosions switch.
+    plain_booms: bool,
+    owned_broken: bool,
+    /// Fires and projectiles (hazards.rs).
+    hazards: hazards::Hazards,
     /// Switched off for the game run, and why.
     booms_broken: Option<String>,
     props_broken: Option<String>,
@@ -470,6 +575,8 @@ impl Objects {
     fn host_step(&mut self, m: &Mod, f: &Frame) {
         let now = Instant::now();
         let Some(me) = f.me else { return };
+        let slow = |g: &Guid| world::velocity(m, *g).is_none_or(|v| v.x.hypot(v.y) < world::TOO_FAST_TO_LIST);
+        let listed_round: Vec<Vector3> = [Some(me), f.stand_in].into_iter().flatten().filter(slow).filter_map(|g| world::coords(m, g)).collect();
         let anchors: Vec<Vector3> = [Some(me), f.stand_in].into_iter().flatten().filter_map(|g| world::coords(m, g)).collect();
         if self.booms() && self.last_boom.is_none_or(|t| now.saturating_duration_since(t) >= BOOM_EVERY) {
             self.last_boom = Some(now);
@@ -477,8 +584,16 @@ impl Objects {
         }
         if self.props() && self.last_scan.is_none_or(|t| now.saturating_duration_since(t) >= SAMPLE_EVERY) {
             self.last_scan = Some(now);
-            self.scan(m, f, &anchors, now);
+            if world::room_to_list() {
+                self.scan(m, f, &listed_round, now);
+            } else {
+                self.counts.no_room += 1;
+            }
+            if self.counts.scans.is_multiple_of(30) {
+                dlog!(Debug, "objects", "free holds on entities: {:?}; listings left out {}", crate::vicehook::free_holds(100_000), self.counts.no_room);
+            }
         }
+        self.hazards.host_step(m, f, &anchors, now);
     }
 
     fn in_sphere(&self, m: &Mod, kind: i32, at: [f32; 3], radius: f32) -> Option<bool> {
@@ -522,9 +637,18 @@ impl Objects {
             }
             let kind = name_kind(|k| self.in_sphere(m, k, at, BOOM_FINE * 2.0) == Some(true));
             let boom = Boom { pos: round2(at), kind, scale: 1.0 };
-            let sent = f.session.send_boom(&boom);
-            self.counts.booms_sent += u64::from(sent);
-            dlog!(Info, "objects", "an explosion (type {kind}) at {} found in {calls} looks{}", crate::debug::a3(boom.pos), if sent { ": sent to the guest" } else { " [not sent]" });
+            if f.hosting {
+                let sent = f.session.send_boom(&boom);
+                self.counts.booms_sent += u64::from(sent);
+                dlog!(Info, "objects", "an explosion (type {kind}) at {} found in {calls} looks{}", crate::debug::a3(boom.pos), if sent { ": sent to the guest" } else { " [not sent]" });
+            } else {
+                // Noted before sending, sent or not: the guest's blast hurt
+                // copies of the host's people and cars here already.
+                crate::asked::note(boom.pos, asked_boom_reach(kind), ASKED_BOOM_HOLD);
+                let sent = f.session.send_boom_ask(&boom);
+                self.counts.booms_asked += u64::from(sent);
+                dlog!(Info, "objects", "this player's own explosion (type {kind}) at {} found in {calls} looks{}", crate::debug::a3(boom.pos), if sent { ": asked the host to make it" } else { " [not sent]" });
+            }
         }
         // An explosion every look for a long while is not believable.
         if any {
@@ -546,15 +670,15 @@ impl Objects {
             Some(s) if s == 0 || s == -1 => return Err(format!("CREATE_ITEMSET gave {s}")),
             Some(s) => s,
         };
-        let count = nat!(m, _GET_ENTITIES_NEAR_POINT, &Args::new().vector(at).float(SCAN_RADIUS).int(set).int(0)).map(|r| r.int());
+        let count = nat!(m, _GET_ENTITIES_NEAR_POINT, &Args::new().vector(at).float(SCAN_RADIUS).int(set).int(world::LIST_OBJECTS)).map(|r| r.int());
         let size = nat!(m, GET_ITEMSET_SIZE, &Args::new().int(set)).map(|r| r.int());
         self.firsts.log(NEAR_POINT, "_GET_ENTITIES_NEAR_POINT / GET_ITEMSET_SIZE", || format!("{count:?} / {size:?}"));
         let mut out = Vec::new();
         if let Some(size) = size.filter(|s| (0..=MAX_LISTED).contains(s)) {
             for i in 0..size {
-                let item = nat!(m, GET_INDEXED_ITEM_IN_ITEMSET, &Args::new().int(i).int(set));
-                self.firsts.log(ITEM, "GET_INDEXED_ITEM_IN_ITEMSET", || format!("{:x?}", item.map(|r| r.0)));
-                if let Some(g) = item.map(Result4::guid).filter(|g| g.is_some()) {
+                let item = world::listed_object(m, set, i);
+                self.firsts.log(ITEM, "GET_INDEXED_ITEM_IN_ITEMSET / _GET_OBJECT_FROM_INDEXED_ITEM", || format!("{item:?}"));
+                if let Some(g) = item {
                     out.push(g);
                 }
             }
@@ -710,6 +834,65 @@ impl Objects {
         }
     }
 
+    /// The guest's game had an explosion: made here for real, with damage.
+    fn boom_asked(&mut self, m: &Mod, f: &Frame, b: &Boom) {
+        if !self.booms() {
+            self.counts.booms_refused += 1;
+            dlog!(Info, "objects", "the guest asked for an explosion at {}, but explosions are off here", crate::debug::a3(b.pos));
+            return;
+        }
+        let owner = f.stand_in.filter(|_| !self.plain_booms && !self.owned_broken);
+        let kind = shown_kind(b.kind);
+        let pos = v3(b.pos);
+        let answer = answer_ask(&mut self.book, b.pos, Instant::now(), owner.is_some());
+        let made = match (answer, owner) {
+            (BoomAnswer::Already, _) => {
+                self.counts.booms_refused += 1;
+                dlog!(Info, "objects", "the guest's explosion (type {}) at {}: one of this game's is already going off there", b.kind, crate::debug::a3(b.pos));
+                return;
+            }
+            (BoomAnswer::Owned, Some(ped)) => {
+                // The guest's stand-in, then the place (catalogue: v v i f i i f).
+                let r = nat!(m, ADD_OWNED_EXPLOSION, &Args::new().guid(ped).vector(pos).int(kind).float(b.scale * BOOM_REAL).bool(true).bool(false).float(1.0));
+                self.firsts.log(OWNED, "ADD_OWNED_EXPLOSION", || if r.is_some() { format!("called (owner {ped})") } else { "could not be called".into() });
+                if r.is_none() {
+                    dlog!(Warn, "objects", "ADD_OWNED_EXPLOSION could not be called: the guest's explosions are made owned by nobody from now on");
+                    self.owned_broken = true;
+                }
+                r.map(|_| "owned by the guest's stand-in")
+            }
+            _ => None,
+        };
+        let made = made.or_else(|| {
+            let r = nat!(m, ADD_EXPLOSION, &Args::new().vector(pos).int(kind).float(b.scale * BOOM_REAL).bool(true).bool(false).float(1.0));
+            r.map(|_| "owned by nobody")
+        });
+        match made {
+            Some(how) => {
+                self.counts.booms_made += 1;
+                dlog!(Info, "objects", "the guest's explosion (type {}, made as {kind}) at {}: made here for real, {how}", b.kind, crate::debug::a3(b.pos));
+            }
+            None => self.break_booms("ADD_EXPLOSION could not be called".into()),
+        }
+    }
+
+    /// Explosions and fires made here for the guest, this game run.
+    pub fn booms_made(&self) -> u64 {
+        self.counts.booms_made
+    }
+
+    /// What the guest did with the host's things, for `autotest.rs`.
+    pub fn world_seen(&self, w: &mut crate::autotest::World) {
+        w.booms_shown = self.counts.booms_shown;
+        w.props_matched = self.counts.adopted;
+        w.props_not_found = self.counts.not_found;
+        (w.fires, w.fires_burning) = self.hazards.copied();
+    }
+
+    pub fn fires_made(&self) -> u64 {
+        self.hazards.made()
+    }
+
     fn forget_host(&mut self) {
         for g in std::mem::take(&mut self.tracked).into_keys() {
             self.ids.release(g);
@@ -736,11 +919,19 @@ impl Objects {
             return;
         }
         self.counts.booms_shown += 1;
+        // Booked, so this player's watcher does not ask the host for it back.
+        self.book.note(b.pos, Instant::now(), BOOM_PLAYED_FOR);
         dlog!(Info, "objects", "the host's explosion (type {}, shown as {kind}) at {}", b.kind, crate::debug::a3(b.pos));
     }
 
     fn guest_step(&mut self, m: &Mod, f: &Frame) {
         let now = Instant::now();
+        let mine: Vec<Vector3> = f.me.and_then(|g| world::coords(m, g)).into_iter().collect();
+        if self.booms() && !mine.is_empty() && self.last_boom.is_none_or(|t| now.saturating_duration_since(t) >= BOOM_EVERY) {
+            self.last_boom = Some(now);
+            self.watch_booms(m, f, &mine, now);
+        }
+        self.hazards.guest_step(m, f, mine.first().copied(), now);
         let rounds = f.session.take_props();
         let dist = match (f.me_state, f.them) {
             (Some(a), Some(b)) => Some(world::flat_distance(v3(a.pos), v3(b.pos))),
@@ -767,10 +958,10 @@ impl Objects {
                     }
                     Some(_) => {
                         self.release(m, p.id, "now of another model");
-                        self.mirrors.insert(p.id, Mirror { prop: p, heard: now, slot: Slot::Look(now), placed: None, hidden: false });
+                        self.mirrors.insert(p.id, Mirror { prop: p, heard: now, slot: Slot::Look(now), placed: None, renewed: None, hidden: false });
                     }
                     None => {
-                        self.mirrors.insert(p.id, Mirror { prop: p, heard: now, slot: Slot::Look(now), placed: None, hidden: false });
+                        self.mirrors.insert(p.id, Mirror { prop: p, heard: now, slot: Slot::Look(now), placed: None, renewed: None, hidden: false });
                     }
                 }
             }
@@ -795,7 +986,21 @@ impl Objects {
                 }
                 Slot::Asked { at, since } => self.find_asked(m, id, at, since, now),
                 Slot::Own(g) | Slot::Copy(g) => {
-                    let exists = world::exists(m, g);
+                    let (mut g, mut exists) = (g, world::exists(m, g));
+                    if !exists {
+                        // An object's id lapses once nothing lists it: the
+                        // same object is there under a new one.
+                        if c.renewed.is_some_and(|t| now.saturating_duration_since(t) < RENEW_EVERY) {
+                            continue;
+                        }
+                        let again = again(m, c);
+                        if let (Some(new), Some(c)) = (again, self.mirrors.get_mut(&id)) {
+                            c.slot = if matches!(c.slot, Slot::Own(_)) { Slot::Own(new) } else { Slot::Copy(new) };
+                            c.renewed = Some(now);
+                            (g, exists) = (new, true);
+                        }
+                    }
+                    let Some(c) = self.mirrors.get(&id) else { continue };
                     let d = me_at.map_or(f32::INFINITY, |p| dist3(p, c.prop.pos));
                     if c.prop.kind == prop::PICKUP && !c.prop.has(prop::GONE) && took(c.slot, exists, d, on_foot) == Took::Yes {
                         let sent = f.session.send_collect(id);
@@ -841,8 +1046,8 @@ impl Objects {
             .collect();
         let mut found = None;
         for at in [p.from, Some(p.pos)].into_iter().flatten() {
-            let g = nat!(m, GET_CLOSEST_OBJECT_OF_TYPE, &Args::new().vector(v3(at)).float(MATCH_RADIUS).u64(p.model).bool(false).bool(false).bool(false)).map(Result4::guid);
-            self.firsts.log(CLOSEST, "GET_CLOSEST_OBJECT_OF_TYPE", || format!("{g:?} for {:016x}", p.model));
+            let g = Some(world::closest_object(m, v3(at), MATCH_RADIUS, p.model));
+            self.firsts.log(CLOSEST, "the closest listed object", || format!("{g:?} for {:016x}", p.model));
             let Some(g) = g.filter(|g| g.is_some() && !used.contains(g)) else { continue };
             if world::model_of(m, g) == Some(p.model) {
                 self.right_models += 1;
@@ -852,7 +1057,7 @@ impl Objects {
             self.wrong_models += 1;
         }
         if found.is_none() && self.right_models == 0 && self.wrong_models >= WRONG_MODELS {
-            self.break_props(m, format!("GET_CLOSEST_OBJECT_OF_TYPE gave {WRONG_MODELS} objects of another model and none of the one asked"));
+            self.break_props(m, format!("the closest listed object gave {WRONG_MODELS} objects of another model and none of the one asked"));
             return;
         }
         if let Some(g) = found {
@@ -897,7 +1102,7 @@ impl Objects {
     fn find_asked(&mut self, m: &Mod, id: u16, at: Vector3, since: Instant, now: Instant) {
         let Some(model) = self.mirrors.get(&id).map(|c| c.prop.model) else { return };
         let used: Vec<Guid> = self.mirrors.values().filter_map(|c| if let Slot::Own(g) | Slot::Copy(g) = c.slot { Some(g) } else { None }).collect();
-        let g = nat!(m, GET_CLOSEST_OBJECT_OF_TYPE, &Args::new().vector(at).float(MATCH_RADIUS).u64(model).bool(false).bool(false).bool(false)).map(Result4::guid).filter(|g| g.is_some() && !used.contains(g));
+        let g = Some(world::closest_object(m, at, MATCH_RADIUS, model)).filter(|g| g.is_some() && !used.contains(g));
         let Some(c) = self.mirrors.get_mut(&id) else { return };
         match g {
             Some(g) => {
@@ -948,7 +1153,12 @@ impl Objects {
     /// is, a copy deleted.
     fn release(&mut self, m: &Mod, id: u16, why: &str) {
         let Some(c) = self.mirrors.remove(&id) else { return };
-        match c.slot {
+        let slot = match c.slot {
+            Slot::Own(g) if !world::exists(m, g) => again(m, &c).map_or(c.slot, Slot::Own),
+            Slot::Copy(g) if !world::exists(m, g) => again(m, &c).map_or(c.slot, Slot::Copy),
+            slot => slot,
+        };
+        match slot {
             Slot::Own(g) if world::exists(m, g) => {
                 if c.hidden {
                     world::set_visible(m, g, true);
@@ -991,11 +1201,13 @@ impl Feature for Objects {
     fn step(&mut self, m: &Mod, f: &Frame) -> Option<(String, bool)> {
         if f.hosting {
             self.release_all(m, "hosting now");
+            self.hazards.forget_guest(m, "hosting now");
             self.host_step(m, f);
         } else {
             if !self.tracked.is_empty() {
                 self.forget_host();
             }
+            self.hazards.forget_host();
             self.guest_step(m, f);
         }
         None
@@ -1003,6 +1215,7 @@ impl Feature for Objects {
 
     fn idle(&mut self, m: &Mod, _me: Option<Guid>) {
         self.release_all(m, "not connected");
+        self.hazards.forget_guest(m, "not connected");
         if !self.tracked.is_empty() {
             self.forget_host();
         }
@@ -1011,6 +1224,8 @@ impl Feature for Objects {
     fn on_event(&mut self, m: &Mod, f: &Frame, e: &Event) {
         match e {
             Event::Boom(b) => self.on_boom(m, f, b),
+            Event::BoomAsked(b) if f.hosting => self.boom_asked(m, f, b),
+            Event::HazardAsked(h) if f.hosting => self.hazards.asked(m, h),
             Event::Collected { prop } if f.hosting && self.props() => self.collected(m, *prop),
             Event::Collected { prop } if f.hosting => dlog!(Info, "objects", "the guest took pickup {prop}, but objects are off here"),
             _ => {}
@@ -1024,6 +1239,7 @@ impl Feature for Objects {
         if ui.toggle("Share objects and pickups (experimental)", &mut self.props_on) {
             dlog!(Info, "objects", "objects switched {} from the menu", if self.props_on { "on" } else { "off" });
         }
+        self.hazards.menu(ui);
     }
 
     fn command(&mut self, words: &[&str]) -> Option<Result<String, String>> {
@@ -1031,7 +1247,7 @@ impl Feature for Objects {
         if !first.eq_ignore_ascii_case("objects") {
             return None;
         }
-        const HOW: &str = "use: objects [status] | objects on|off | objects booms on|off | objects spawn on|off";
+        const HOW: &str = "use: objects [status] | objects on|off | objects booms on|off | objects owner on|off | objects fires on|off | objects spawn on|off";
         let rest: Vec<String> = rest.iter().map(|w| w.to_ascii_lowercase()).collect();
         let rest: Vec<&str> = rest.iter().map(String::as_str).collect();
         Some(match rest.as_slice() {
@@ -1052,6 +1268,22 @@ impl Feature for Objects {
                 self.booms_on = false;
                 Ok("explosions off".into())
             }
+            ["owner", "on"] => {
+                self.plain_booms = false;
+                Ok("the guest's explosions are made on the host owned by their stand-in (ADD_OWNED_EXPLOSION)".into())
+            }
+            ["owner", "off"] => {
+                self.plain_booms = true;
+                Ok("the guest's explosions are made on the host owned by nobody (ADD_EXPLOSION)".into())
+            }
+            ["fires" | "hazards", "on"] => {
+                self.hazards.on = true;
+                Ok("fires and projectiles on (experimental): the host's fires are copied on the guest, the guest's own fires are started on the host, projectiles are logged".into())
+            }
+            ["fires" | "hazards", "off"] => {
+                self.hazards.on = false;
+                Ok("fires and projectiles off".into())
+            }
             ["spawn", "on"] => {
                 self.spawn_on = true;
                 Ok("copies on: where the guest has no object of its own to match, one is made (CREATE_OBJECT, untried: save first)".into())
@@ -1071,6 +1303,7 @@ impl Feature for Objects {
         self.last_round = None;
         self.book = BoomBook::default();
         self.boom_since = None;
+        self.hazards.reset(m);
     }
 
     fn natives(&self) -> &'static [(&'static str, u64)] {
@@ -1086,6 +1319,7 @@ impl Feature for Objects {
             ("objects_booms", self.booms_on.to_string()),
             ("objects_props", self.props_on.to_string()),
             ("objects_spawn", self.spawn_on.to_string()),
+            ("objects_hazards", self.hazards.on.to_string()),
         ]
     }
 
@@ -1095,6 +1329,7 @@ impl Feature for Objects {
             "objects_booms" => self.booms_on = on,
             "objects_props" => self.props_on = on,
             "objects_spawn" => self.spawn_on = on,
+            "objects_hazards" => self.hazards.on = on,
             _ => {}
         }
     }
@@ -1107,10 +1342,15 @@ impl Feature for Objects {
             (false, None) => "off".to_owned(),
         };
         format!(
-            "explosions {}: sent {}, shown {}; objects {} (copies {}): host followed {} in {} scans, sent {} in {} rounds, pickups taken by the guest {} (refused {}); guest following {}, own matched {}, copies made {}, none found {}, moved {}, hidden {}, pickups taken {}",
+            "explosions {}: sent {}, shown {}, guest's asked {}, made here {} ({}), refused {}; {}; objects {} (copies {}): host followed {} in {} scans, sent {} in {} rounds, pickups taken by the guest {} (refused {}); guest following {}, own matched {}, copies made {}, none found {}, moved {}, hidden {}, pickups taken {}",
             state(self.booms_on, &self.booms_broken),
             c.booms_sent,
             c.booms_shown,
+            c.booms_asked,
+            c.booms_made,
+            if self.plain_booms || self.owned_broken { "owned by nobody" } else { "owned by the stand-in" },
+            c.booms_refused,
+            self.hazards.describe(),
             state(self.props_on, &self.props_broken),
             if self.spawn_on { "on" } else { "off" },
             self.tracked.len(),
@@ -1139,6 +1379,15 @@ mod tests {
     }
 
     #[test]
+    fn an_asked_explosion_is_noted_round_its_reach() {
+        assert_eq!(asked_boom_reach(0), ASKED_BOOM_M, "a grenade");
+        assert_eq!(asked_boom_reach(-1), ASKED_BOOM_M, "not named");
+        assert_eq!(asked_boom_reach(7), ASKED_BIG_BOOM_M, "a car");
+        const { assert!(ASKED_BIG_BOOM_M > ASKED_BOOM_M) };
+        assert!(ASKED_BOOM_HOLD >= BOOM_PLAYED_FOR);
+    }
+
+    #[test]
     fn ids_are_kept_never_zero_and_not_reused_at_once() {
         let mut ids = Ids::default();
         let a = ids.id_of(g(1)).unwrap();
@@ -1162,6 +1411,46 @@ mod tests {
         assert!(book.is_new([20.0, 0.0, 0.0], t + Duration::from_millis(500)), "another place");
         assert_eq!(book.latest(), Some([20.0, 0.0, 0.0]));
         assert!(book.is_new([1.0, 0.0, 0.0], t + BOOM_SAME_FOR + Duration::from_millis(1)), "later: a new one");
+    }
+
+    #[test]
+    fn the_hosts_explosions_played_here_are_not_asked_back() {
+        // The guest plays the host's explosion, then its watcher finds it
+        // a little off (the narrowing is good to a few metres).
+        let mut book = BoomBook::default();
+        let t = Instant::now();
+        book.note([100.0, 50.0, 10.0], t, BOOM_PLAYED_FOR);
+        assert!(!book.is_new([103.0, 48.0, 10.5], t + Duration::from_millis(150)), "the replay");
+        assert!(!book.is_new([101.0, 50.0, 10.0], t + Duration::from_millis(2500)), "still the replay, past the usual 2 s");
+        assert!(book.is_new([130.0, 50.0, 10.0], t + Duration::from_millis(200)), "another one beside it is the guest's own");
+        assert!(book.is_new([100.0, 50.0, 10.0], t + BOOM_PLAYED_FOR + Duration::from_millis(1)), "later: the guest's own");
+    }
+
+    #[test]
+    fn the_guests_explosions_made_here_are_not_sent_back() {
+        let mut book = BoomBook::default();
+        let t = Instant::now();
+        assert_eq!(answer_ask(&mut book, [0.0, 0.0, 0.0], t, true), BoomAnswer::Owned);
+        // The host's watcher finds it going off a moment later.
+        assert!(!book.is_new([3.0, 2.0, 0.0], t + Duration::from_millis(120)), "not sent back as a Boom");
+        assert!(!book.is_new([0.0, 0.0, 0.0], t + Duration::from_millis(2900)));
+        assert_eq!(answer_ask(&mut book, [40.0, 0.0, 0.0], t, false), BoomAnswer::Plain, "no stand-in");
+        // One of the host's own went off there first: not made twice.
+        let mut own = BoomBook::default();
+        assert!(own.is_new([10.0, 10.0, 0.0], t));
+        assert_eq!(answer_ask(&mut own, [12.0, 9.0, 0.0], t + Duration::from_millis(300), true), BoomAnswer::Already);
+    }
+
+    #[test]
+    fn a_full_book_forgets_its_oldest() {
+        let mut book = BoomBook::default();
+        let t = Instant::now();
+        for i in 0..BOOK_CAP + 4 {
+            book.note([i as f32 * 100.0, 0.0, 0.0], t, BOOM_PLAYED_FOR);
+        }
+        assert_eq!(book.recent.len(), BOOK_CAP);
+        assert!(!book.near([0.0, 0.0, 0.0], 1.0, t), "the oldest went");
+        assert!(book.near([(BOOK_CAP + 3) as f32 * 100.0, 0.0, 0.0], 1.0, t));
     }
 
     #[test]
@@ -1276,7 +1565,9 @@ mod tests {
         k.restore("objects_booms", "true");
         k.restore("objects_props", "true");
         assert!(k.booms_on && k.props_on && !k.spawn_on);
-        assert_eq!(k.kept().len(), 3);
+        assert_eq!(k.kept().len(), 4);
+        k.restore("objects_hazards", "true");
+        assert!(k.hazards.on);
         assert!(o.command(&["OBJECTS", "On"]).unwrap().is_ok());
         assert!(o.props_on);
         assert!(o.command(&["objects", "booms", "off"]).unwrap().is_ok());
@@ -1284,6 +1575,12 @@ mod tests {
         assert!(o.command(&["objects", "spawn", "on"]).unwrap().is_ok());
         assert!(o.spawn_on);
         assert!(o.command(&["objects", "dance"]).unwrap().is_err());
+        assert!(!o.hazards.on, "fires off by default");
+        assert!(o.command(&["objects", "fires", "on"]).unwrap().is_ok());
+        assert!(o.hazards.on);
+        assert!(!o.plain_booms, "owned by the stand-in by default");
+        assert!(o.command(&["objects", "owner", "off"]).unwrap().is_ok());
+        assert!(o.plain_booms);
         assert!(o.command(&["objects", "status"]).unwrap().unwrap().contains("objects on (copies on)"));
         o.booms_broken = Some("test".into());
         assert!(o.describe().contains("off for this game run (test)"));

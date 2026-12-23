@@ -98,7 +98,7 @@ pub(crate) fn edit(t: &mut Typing, keys: &[char]) -> Edit {
 
 pub(crate) fn show_typing(m: &Mod, t: &Typing) {
     let mut p = Panel::new(46);
-    p.title(format!("Story co-op > {}", t.field.label()));
+    p.title(format!("Wanted Together > {}", t.field.label()));
     p.text(format!(" {}_", t.text), Tone::Value);
     p.rule();
     p.text(" Enter ok  Esc cancel  Bksp delete", Tone::Dim);
@@ -206,8 +206,12 @@ pub(crate) fn build_menu(ui: &mut larp_mod_api::menu::Ui, c: &mut Coop, actions:
         ui.info("Your health", format!("{} of {} (down at {at})", s.health, s.max_health));
     }
     let features = &mut c.features;
+    let mut air = c.settings.air_sync;
     ui.submenu("Experimental (may stutter or crash)", |ui| {
         ui.info("Note", "off by default; both players should match");
+        if ui.toggle("Follow the host's rain and wind", &mut air) {
+            actions.push(Action::AirSync(air));
+        }
         for f in features.all() {
             if f.experimental() {
                 f.menu(ui, connected);

@@ -1,5 +1,8 @@
 # The core co-op test (15 minutes, two players)
 
+For the world-sync features of protocol 8 (fires, NPC aim, car detail, doors, rain), see
+[docs/testing-world-sync.md](docs/testing-world-sync.md).
+
 This checks the MVP: the part of the mod that's on by default. The switches under Co-op menu > **Experimental** stay off for this test (the street copies, explosions, objects, the story companion, the host's save, and notices when a script starts in one game). Those have their own checklist in [docs/testing-experimental.md](docs/testing-experimental.md). The guest still gets one notice when the host starts or ends a story mission.
 
 Press **Home** (VODKA) or **F8** (Larp), or the menu's **Mark a bug moment**, the moment something looks wrong, and say what you saw. It marks both logs.

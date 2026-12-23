@@ -1,7 +1,7 @@
 //! Shared trouble, under the host's rules ([`coop_net::Rules`]):
 //!
-//! - **Wanted**: when your partner has more stars than you, the police are
-//!   told about you too; when they shake theirs, the stars you got from
+//! - **Wanted**: when your partner has more stars than you, yours are
+//!   raised to theirs; when they shake theirs, the stars you got from
 //!   them go as well.
 //! - **Revive**: at 1 health, or killed outright by one hit, you go down
 //!   instead of dying (on your knees, unable to move; a driver's car rolls
@@ -26,7 +26,9 @@ use crate::world;
 
 /// How often the stars are compared.
 const WANTED_EVERY: Duration = Duration::from_millis(500);
-/// The police are told about you at most this often.
+/// How long after a shared clear the stars are kept off.
+const CLEAR_HOLD: Duration = Duration::from_secs(10);
+/// Your stars are raised at most this often.
 const REPORT_EVERY: Duration = Duration::from_secs(5);
 /// How long a downed player has before bleeding out.
 pub const BLEED_OUT: Duration = Duration::from_secs(45);
@@ -74,7 +76,7 @@ pub fn should_go_down(health: i32, threshold: i32, max_health: i32, dead: bool, 
 /// What the shared wanted level asks of this game.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WantedStep {
-    /// Tell the police about this player.
+    /// Raise this player's stars to theirs.
     Report,
     /// Their stars are gone: take these too.
     Clear,
@@ -92,6 +94,13 @@ pub fn wanted_step(mine: u8, theirs: u8, theirs_before: u8) -> WantedStep {
     } else {
         WantedStep::Nothing
     }
+}
+
+/// After a clear of `cleared` stars `since` ago: police already standing here
+/// may give them straight back. No more than were cleared, soon after, and
+/// they still have none: cleared again.
+pub fn given_back(mine: u8, theirs: u8, cleared: u8, since: Duration) -> bool {
+    theirs == 0 && mine > 0 && mine <= cleared && since < CLEAR_HOLD
 }
 
 /// An earning split in two: what this player gives away. `None` when it
@@ -142,6 +151,8 @@ pub struct Team {
     last_wanted: Option<Instant>,
     last_report: Option<Instant>,
     theirs_before: u8,
+    /// The last shared clear: when, and how many stars.
+    cleared: Option<(Instant, u8)>,
     money: Option<i64>,
     last_money: Option<Instant>,
     /// Money sharing found not to work in this game: off for the session.
@@ -174,6 +185,7 @@ impl Default for Team {
             last_wanted: None,
             last_report: None,
             theirs_before: 0,
+            cleared: None,
             money: None,
             last_money: None,
             money_broken: false,
@@ -340,19 +352,27 @@ impl Team {
             WantedStep::Report if self.last_report.is_none_or(|t| t.elapsed() >= REPORT_EVERY) => {
                 self.last_report = Some(Instant::now());
                 self.counts.reports += 1;
-                world::report_to_police(m, me);
-                dlog!(Info, "team", "{} has {theirs} stars, you {mine}: the police were told about you (now {:?})", c.name, world::wanted(m, me));
+                world::raise_wanted(m, me, theirs);
+                dlog!(Info, "team", "{} has {theirs} stars, you {mine}: yours are raised to theirs (now {:?})", c.name, world::wanted(m, me));
                 if mine == 0 {
                     m.notify(&format!("co-op: the police are after {} - and you", c.name), 4000);
                 }
             }
             WantedStep::Clear => {
                 self.counts.clears += 1;
+                self.cleared = Some((Instant::now(), mine));
                 world::clear_wanted(m, me);
                 dlog!(Info, "team", "{} lost the police: so do you ({mine} stars -> {:?})", c.name, world::wanted(m, me));
                 m.notify(&format!("co-op: {} lost the police, and so did you", c.name), 4000);
             }
-            _ => {}
+            _ => {
+                if let Some((at, stars)) = self.cleared
+                    && given_back(mine, theirs, stars, at.elapsed())
+                {
+                    world::clear_wanted(m, me);
+                    dlog!(Debug, "team", "the police here gave {mine} stars back {:.1} s after: cleared again -> {:?}", at.elapsed().as_secs_f32(), world::wanted(m, me));
+                }
+            }
         }
         self.theirs_before = theirs;
     }
@@ -614,6 +634,16 @@ mod tests {
         // Yours are worse than theirs were: your own doing, they stay.
         assert_eq!(wanted_step(3, 0, 1), WantedStep::Nothing);
         assert_eq!(wanted_step(0, 0, 2), WantedStep::Nothing);
+    }
+
+    #[test]
+    fn stars_given_straight_back_are_cleared_again() {
+        let soon = Duration::from_secs(2);
+        assert!(given_back(2, 0, 2, soon));
+        assert!(!given_back(3, 0, 2, soon), "worse: this player's own doing");
+        assert!(!given_back(2, 1, 2, soon), "they have stars again");
+        assert!(!given_back(0, 0, 2, soon));
+        assert!(!given_back(2, 0, 2, CLEAR_HOLD), "too long after");
     }
 
     #[test]
