@@ -344,3 +344,11 @@ something goes on listing it: `DOES_ENTITY_EXIST` says no a frame later, and
 the next listing gives the same object another id. A door's handle
 (`GET_DOOR_FROM_ENTITY`) stays the same. So doors are followed by handle, and
 objects are found again by model and place.
+
+## Opening a door
+
+Six ways tried on one real door, its ratio read every 250 ms (2026-12-23):
+`74747c1f19ccfe39(door, 1.0, 0, true)` swings it to the 1.0 the getter reads,
+in about 2 s, and it stays. `d86113579ec79365` (the scripts' usual one) and
+`63a4c87d28a78abd` swing it to -1.0, the other way. The int at 1 with
+`d86113579ec79365` moves it at once, but it drifts shut after 3 s.

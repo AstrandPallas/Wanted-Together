@@ -165,6 +165,7 @@ pub struct World {
     pub doors_matched: u64,
     /// Locks and open ratios set on this game's doors.
     pub doors_set: u64,
+    pub doors_held: u64,
     pub props_matched: u64,
     pub props_not_found: u64,
     /// What the game reads: rain 0 to 1, wind in m/s.
@@ -440,7 +441,8 @@ fn judge_world(t: &Tally) -> Option<Check> {
         "door" => match (t.world_delta(|w| w.doors_heard), t.world_delta(|w| w.doors_matched)) {
             (0, _) => check(name, Verdict::Fail, "the host's door never arrived"),
             (_, 0) => check(name, Verdict::Pass, "the host's door arrived (a made-up model: no door here to move)"),
-            _ if t.world_delta(|w| w.doors_set) > 0 => check(name, Verdict::Pass, "this game found its own door and set it as the host's"),
+            _ if t.world_delta(|w| w.doors_held) > 0 => check(name, Verdict::Pass, "this game's own door stood open as the host's"),
+            _ if t.world_delta(|w| w.doors_set) > 0 => check(name, Verdict::Fail, "this game set its own door, but it did not stand as the host's"),
             _ => check(name, Verdict::Fail, "this game found its own door, but did not set it"),
         },
         "weather" => {
@@ -630,13 +632,15 @@ pub struct AutoTest {
     /// When the last mission event came: it may be here just before the mark
     /// of the step it belongs to.
     mission_at: Option<Instant>,
+    /// When their last signal came.
+    signal_at: Option<Instant>,
     last_press: Option<Instant>,
     result_path: PathBuf,
 }
 
 impl Default for AutoTest {
     fn default() -> AutoTest {
-        AutoTest { plan: Plan::default(), phase: Phase::Off, started: Instant::now(), steps: Vec::new(), last_step_at: None, mission_at: None, last_press: None, result_path: PathBuf::new() }
+        AutoTest { plan: Plan::default(), phase: Phase::Off, started: Instant::now(), steps: Vec::new(), last_step_at: None, mission_at: None, signal_at: None, last_press: None, result_path: PathBuf::new() }
     }
 }
 
@@ -686,6 +690,11 @@ impl AutoTest {
             && let Some(last) = self.steps.last_mut()
         {
             take_early(last, &mut next);
+        }
+        if self.signal_at.is_some_and(|t| t.elapsed() < MARK_LATE)
+            && let Some(last) = self.steps.last_mut()
+        {
+            signal_early(last, &mut next);
         }
         self.steps.push(next);
     }
@@ -741,6 +750,9 @@ impl AutoTest {
     }
 
     fn running(&mut self, m: &Mod, look: &Look, events: &[Event], now: Instant, want: &mut Vec<Want>) {
+        if events.iter().any(|e| matches!(e, Event::Signal(_))) {
+            self.signal_at = Some(now);
+        }
         if let Some(t) = self.steps.last_mut() {
             t.sample(look);
             for e in events {
@@ -822,7 +834,7 @@ impl AutoTest {
     }
 }
 
-/// How long before its step's mark a mission event may come.
+/// How long before its step's mark a mission event or a signal may come.
 const MARK_LATE: Duration = Duration::from_millis(500);
 
 /// Moves the mission event that came just before `next`'s mark to it, if it
@@ -836,6 +848,15 @@ fn take_early(last: &mut Tally, next: &mut Tally) {
     }
     if end(&next.name) && !end(&last.name) {
         next.missions_ended.extend(last.missions_ended.pop());
+    }
+}
+
+/// The same for a signal: `last` keeps the one it was waiting for.
+fn signal_early(last: &mut Tally, next: &mut Tally) {
+    let signal = |n: &str| matches!(n, "quick line" | "ping");
+    if signal(&next.name) && last.signals > u32::from(signal(&last.name)) {
+        last.signals -= 1;
+        next.signals += 1;
     }
 }
 
@@ -1102,6 +1123,20 @@ mod tests {
         start.missions_ended.push(Outcome::Passed);
         take_early(&mut start, &mut passed);
         assert_eq!((start.missions_ended.len(), passed.missions_ended.len()), (0, 1));
+    }
+
+    #[test]
+    fn a_signal_just_before_its_mark_is_its_steps() {
+        let (mut line, mut ping) = (tally("quick line"), tally("ping"));
+        line.signals = 1;
+        signal_early(&mut line, &mut ping);
+        assert_eq!((line.signals, ping.signals), (1, 0), "the line's own");
+        line.signals = 2;
+        signal_early(&mut line, &mut ping);
+        assert_eq!((line.signals, ping.signals), (1, 1));
+        let mut gift = tally("gift");
+        signal_early(&mut ping, &mut gift);
+        assert_eq!((ping.signals, gift.signals), (1, 0));
     }
 
     #[test]

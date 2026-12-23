@@ -30,8 +30,10 @@
 //!
 //! - [`GET_DOOR_OPEN_RATIO`] `568293cb26f4dbbc (door) -> f`: the scripts take
 //!   its `abs` and compare it with 0.1, 0.2, 0.9 and -1.0.
-//! - [`SET_DOOR_OPEN_RATIO`] `d86113579ec79365 (door, f, i, b)`: called with
-//!   -1.0, -0.8, 0.6, 0.9 right after a door lookup.
+//! - [`SET_DOOR_OPEN_RATIO`] `74747c1f19ccfe39 (door, f, i, b)`: swings the
+//!   door to the ratio the getter then reads, in about 2 s, and it stays. Its
+//!   sister `d86113579ec79365`, the one the scripts call most, swung the same
+//!   door the other way (1.0 read back as -1.0; both seen 2026-12-23).
 //! - [`GET_DOOR_FLAG`] `582304c39fd40485 (door, flag) -> bool` and
 //!   [`SET_DOOR_FLAG`] `e7b4fe10adc1e3b8 (door, flag, on)`: flags 0 to 24,
 //!   flag 15 by far the most set (509 of 1 179). Taken for "locked"; `doors
@@ -77,7 +79,7 @@ pub const GET_DOOR_FROM_ENTITY: u64 = 0x00d3_1bce_4663_9701;
 pub const GET_DOOR_FLAG: u64 = 0x5823_04c3_9fd4_0485;
 pub const GET_DOOR_OPEN_RATIO: u64 = 0x5682_93cb_26f4_dbbc;
 pub const SET_DOOR_FLAG: u64 = 0xe7b4_fe10_adc1_e3b8;
-pub const SET_DOOR_OPEN_RATIO: u64 = 0xd861_1357_9ec7_9365;
+pub const SET_DOOR_OPEN_RATIO: u64 = 0x7474_7c1f_19cc_fe39;
 
 const NATIVES: &[(&str, u64)] = &[
     ("CREATE_ITEMSET", n::CREATE_ITEMSET),
@@ -92,7 +94,7 @@ const NATIVES: &[(&str, u64)] = &[
     ("GET_DOOR_FLAG (guess 582304c39fd40485)", GET_DOOR_FLAG),
     ("GET_DOOR_OPEN_RATIO (guess 568293cb26f4dbbc)", GET_DOOR_OPEN_RATIO),
     ("SET_DOOR_FLAG (guess e7b4fe10adc1e3b8)", SET_DOOR_FLAG),
-    ("SET_DOOR_OPEN_RATIO (guess d86113579ec79365)", SET_DOOR_OPEN_RATIO),
+    ("SET_DOOR_OPEN_RATIO (guess 74747c1f19ccfe39)", SET_DOOR_OPEN_RATIO),
 ];
 
 fn call(m: &Mod, hash: u64, name: &'static str, args: &Args) -> Option<Result4> {
@@ -145,7 +147,7 @@ impl Nat {
             Nat::Closed => "IS_DOOR_CLOSED",
             Nat::Flag => "GET_DOOR_FLAG (582304c39fd40485)",
             Nat::SetFlag => "SET_DOOR_FLAG (e7b4fe10adc1e3b8)",
-            Nat::SetRatio => "SET_DOOR_OPEN_RATIO (d86113579ec79365)",
+            Nat::SetRatio => "SET_DOOR_OPEN_RATIO (74747c1f19ccfe39)",
             Nat::Closest => "the closest listed object",
         }
     }
@@ -421,6 +423,8 @@ const SHOW_RADIUS: f32 = 80.0;
 /// The open ratio is pushed again when the door is this far off it, at most
 /// this often.
 const RATIO_OFF: f32 = 0.1;
+/// How long a door given back has to swing home before it is read again.
+const SWING: Duration = Duration::from_secs(3);
 const PUSH_EVERY: Duration = Duration::from_millis(500);
 /// Wrong-model answers from `the closest listed object` with no right one
 /// before it is taken for talking nonsense.
@@ -595,6 +599,8 @@ struct Mine {
 struct Counts {
     scans: u64,
     probed: u64,
+    /// Readings of a guest's door that stood open as the host's.
+    held: u64,
     rounds: u64,
     sent: u64,
     taken: u64,
@@ -618,6 +624,8 @@ pub struct Doors {
     known: HashMap<u64, HostDoor>,
     not_doors: HashSet<Guid>,
     listing: Option<Listing>,
+    /// Doors given back at a ratio, read once more a little later.
+    returned: Vec<(u64, f32, Instant)>,
     sample_at: usize,
     last_scan: Option<Instant>,
     last_sample: Option<Instant>,
@@ -646,6 +654,7 @@ impl Doors {
         w.doors_heard = self.counts.taken;
         w.doors_matched = self.counts.matched;
         w.doors_set = self.counts.locks + self.counts.ratios;
+        w.doors_held = self.counts.held;
     }
 
     fn active(&self) -> bool {
@@ -1019,6 +1028,12 @@ impl Doors {
                 c.want = d.clone();
             }
         }
+        let (due, later): (Vec<_>, Vec<_>) = std::mem::take(&mut self.returned).into_iter().partition(|r| now.saturating_duration_since(r.2) >= SWING);
+        self.returned = later;
+        for (handle, want, _) in due {
+            let r = call(m, GET_DOOR_OPEN_RATIO, "GET_DOOR_OPEN_RATIO", &Args::new().u64(handle)).map(Result4::float);
+            dlog!(Debug, "doors", "the door {handle:#x} given back at {want:.2} is at {r:.2?}");
+        }
         let mut looks = 0;
         let mut keys: Vec<Key> = self.mine.keys().copied().collect();
         keys.sort_unstable();
@@ -1129,6 +1144,9 @@ impl Doors {
         if !self.active() {
             return;
         }
+        if applied.open.is_some() && now_ratio.is_some_and(|r| want.state & door::OPEN != 0 && (r - want.open).abs() <= RATIO_OFF) {
+            self.counts.held += 1;
+        }
         // Kept up to date before each write, so a give-up part way through
         // undoes exactly what went through.
         if let Some(c) = self.mine.get_mut(&k) {
@@ -1160,6 +1178,9 @@ impl Doors {
                 self.counts.undone += 1;
             }
             for a in steps {
+                if let Act::Ratio(r) = a {
+                    self.returned.push((handle, r, Instant::now()));
+                }
                 // Not through `act`: giving up from here would recurse.
                 match a {
                     Act::Lock(on) => call(m, SET_DOOR_FLAG, "SET_DOOR_FLAG", &Args::new().u64(handle).u64(self.flag() as u64).bool(on)),
