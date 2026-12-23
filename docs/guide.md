@@ -65,7 +65,6 @@ Every feature, command and setting. To install the mod and start a session, see 
 - Two explosions at once within 8 m count as one.
 - Street people on the phone are shown just standing, and copies carry no guns.
 - Passengers of trains and other things that aren't shared are left out.
-- While you're down and watching your partner, the mod takes its own camera for a cutscene and hides their stand-in.
 - Melee: the stand-in doesn't throw punches when your partner fights (the log notes it). The catalogue's melee tasks need a target and arguments nobody has tried.
 - A pickup the guest takes as a copy (with `objects spawn on`) gives the guest nothing: only its own game's pickups do.
 - **Not possible in this game build:**

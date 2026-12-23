@@ -22,8 +22,16 @@ Press **Home** the moment something looks wrong: it marks the log.
          fully after? 3 s after it was let go the game read it at 0.16 (0 is shut). It was reported
          to open as the bot walked into it, but the bot came no nearer than 7.9 m in the log.
    - [x] the rain step: rain was seen to fall.
-2. **Drive a car as host.** `tools\test.ps1 -Auto`, then get in a car and drive on a road. This is
-   the one check that is always skipped (riding along).
+2. **Drive a car as host.** Not with `-Auto`: it always skips riding along. Start the game, host from
+   the menu (F3), then run `target\release\coop-bot.exe join 127.0.0.1:PORT --mode ride` (the port
+   is in the mod's settings).
+   - [x] done on 23 December: three drives in two cars, the bot in its seat in all 131 samples, up to
+         59 m/s, in and out with the driver each time (`coop-20261223-154910.log`).
+3. **Go down with a partner there.** With the same bot, get badly hurt and wait:
+   - [ ] the view goes to your partner after 1.5 s, from above and behind, and they stay visible.
+         Before the fix the mod took its own camera for a cutscene and hid them, and the camera went
+         under the road when they had been thrown out of a car. Fixed, not yet seen in the game.
+   - [ ] back up again, the view returns to you and they are still visible.
 
 ## With a second person
 
@@ -48,5 +56,3 @@ Follow [testing-world-sync.md](testing-world-sync.md). What matters most:
 - Copied street people carry no guns: giving one to a copy crashes the game.
 - Rain is on or off more than a matched strength, and the guest's own wind can't be calmed.
 - Passengers of things that aren't shared (trains) are left out rather than shown in the air.
-- While you are down and watching your partner, the mod takes its own camera for a cutscene and hides
-  the partner's stand-in (`coop-20261223-115210.log`, 11:54:16).
