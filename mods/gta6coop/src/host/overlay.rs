@@ -207,14 +207,22 @@ struct Shown {
     visible: bool,
 }
 
+/// A window of ours, hidden until it has a picture: layered, no clicks, no
+/// taskbar button, above others, never focused.
+fn make_window(class: &[u16], owner: Handle) -> Handle {
+    const EX: u32 = 0x0008_0000 | 0x20 | 0x80 | 0x08 | 0x0800_0000;
+    const POPUP: u32 = 0x8000_0000;
+    let none = std::ptr::null_mut();
+    // SAFETY: a class registered on this thread, and a window of ours or null.
+    unsafe { CreateWindowExW(EX, class.as_ptr(), class.as_ptr(), POPUP, 0, 0, 1, 1, owner, none, super::our_module(), none) }
+}
+
 impl Shown {
-    fn new(key: u32, class: &[u16]) -> Option<Shown> {
-        /// Layered, no clicks, no taskbar button, above others, never focused.
-        const EX: u32 = 0x0008_0000 | 0x20 | 0x80 | 0x08 | 0x0800_0000;
-        const POPUP: u32 = 0x8000_0000;
-        let none = std::ptr::null_mut();
-        // SAFETY: a class registered on this thread.
-        let window = unsafe { CreateWindowExW(EX, class.as_ptr(), class.as_ptr(), POPUP, 0, 0, 1, 1, none, none, super::our_module(), none) };
+    /// `owner` is a window of ours that is never shown: the first window
+    /// without an owner counts as a program's main one (for Windows' task
+    /// list, recorders, our own test script), and that must stay the game's.
+    fn new(key: u32, class: &[u16], owner: Handle) -> Option<Shown> {
+        let window = make_window(class, owner);
         (!window.is_null()).then_some(Shown { key, window, drawn: None, at: Point::default(), visible: false })
     }
 
@@ -325,6 +333,7 @@ fn draw_on() {
         SetThreadDpiAwarenessContext(PER_MONITOR_V2);
         RegisterClassW(&class);
     }
+    let owner = make_window(&name, none);
     let mut shown: Vec<Shown> = Vec::new();
     loop {
         // SAFETY: this thread's own messages.
@@ -344,7 +353,7 @@ fn draw_on() {
         if let Some(game) = game {
             for card in &cards {
                 let i = shown.iter().position(|s| s.key == card.key).or_else(|| {
-                    shown.push(Shown::new(card.key, &name)?);
+                    shown.push(Shown::new(card.key, &name, owner)?);
                     Some(shown.len() - 1)
                 });
                 if let Some(i) = i {
@@ -391,11 +400,20 @@ mod tests {
         show(vec![]);
     }
 
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn GetWindow(window: Handle, which: u32) -> Handle;
+    }
+
     /// The windows themselves: a layered window takes the picture.
     #[test]
     fn a_window_takes_a_picture() {
         let name = win::wide("Static");
-        let mut s = Shown::new(1, &name).expect("a window");
+        let owner = make_window(&name, std::ptr::null_mut());
+        let mut s = Shown::new(1, &name, owner).expect("a window");
+        const OWNER: u32 = 4;
+        // SAFETY: a window of ours.
+        assert_eq!(unsafe { GetWindow(s.window, OWNER) }, owner, "not taken for the game's main window");
         assert!(put(s.window, &Canvas::clear(8, 8), Point::default()));
         s.hide();
         assert!(!s.visible);

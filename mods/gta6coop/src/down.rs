@@ -123,6 +123,11 @@ impl Down {
         }
     }
 
+    /// Whether it is being kept down already.
+    pub fn held(&self) -> bool {
+        self.spell.is_some()
+    }
+
     /// The ped was put elsewhere, which ended its task: out again at once.
     pub fn moved(&mut self) {
         if let Some(s) = &mut self.spell {

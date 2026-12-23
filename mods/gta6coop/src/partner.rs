@@ -86,6 +86,9 @@ const GONE: Duration = Duration::from_secs(15);
 /// On foot, further than this from where it should be: put it there (m).
 const SNAP_M: f32 = 6.0;
 const SNAP_Z_M: f32 = 3.0;
+/// The same as they go down: once limp the stand-in can't walk the rest of
+/// the way, and they are revived beside it (within 2.5 m).
+const DOWN_SNAP_M: f32 = 1.0;
 /// A car further than this from where it should be: put it there (m), or
 /// further at speed: [`CAR_SNAP_S`] seconds of their travel.
 const CAR_SNAP_M: f32 = 10.0;
@@ -1086,7 +1089,13 @@ impl Partner {
         let order = crate::moves::water_order(at, s).unwrap_or_else(|| foot_order(at, heading, s));
         // Down: knocked out where they are.
         if s.has(flags::DOWNED) {
-            if let Order::Snap { at: to, heading } = order {
+            let put = match order {
+                Order::Snap { at: to, heading } => Some((to, heading)),
+                _ if falls_elsewhere(at, s, self.lying.held()) => Some((v3(s.pos), s.heading)),
+                _ => None,
+            };
+            if let Some((to, heading)) = put {
+                dlog!(Debug, "partner", "down: the stand-in was {:.2} m from them; placed at {}", world::flat_distance(at, to), debug::v(to));
                 world::stop(m, ped);
                 world::place(m, ped, to, heading);
                 self.lying.moved();
@@ -1513,6 +1522,12 @@ pub fn predicted(s: &PlayerState, lead_s: f32) -> PlayerState {
     p
 }
 
+/// Whether the stand-in at `at` would lie in the wrong place: asked as they
+/// go down, not later, when a body may slide a little.
+fn falls_elsewhere(at: Vector3, s: &PlayerState, lying: bool) -> bool {
+    !lying && world::flat_distance(at, v3(s.pos)) > DOWN_SNAP_M
+}
+
 /// How far a car copy may be from where it should be before it is put
 /// there: more at speed, where a state's age is many metres.
 pub fn car_snap_m(speed: f32) -> f32 {
@@ -1613,6 +1628,16 @@ mod tests {
         // An aim point without the aim button is old: ignored.
         let stale = PlayerState { aim: Some(aim), ..Default::default() };
         assert_eq!(foot_order(Vector3::new(0.0, 0.0, 0.0), 0.0, &stale), Order::Hold);
+    }
+
+    #[test]
+    fn a_downed_partner_lies_where_they_are() {
+        let them = standing(-1268.74, 813.66, 276.0);
+        let far = Vector3::new(-1266.75, 808.58, 0.0);
+        assert!(!matches!(foot_order(far, 276.0, &them), Order::Snap { .. }), "near enough to walk, for one who can");
+        assert!(falls_elsewhere(far, &them, false));
+        assert!(!falls_elsewhere(far, &them, true), "a body that slides is left alone");
+        assert!(!falls_elsewhere(v3(them.pos), &them, false));
     }
 
     #[test]
