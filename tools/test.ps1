@@ -91,6 +91,8 @@ if ($AutoGuest) { $Auto = $true }
 $root = Split-Path -Parent $PSScriptRoot
 Set-Location $root
 
+# The folder vodka.exe is in.
+$vodkaRoot = Split-Path -Parent $VodkaMods
 # The mod keeps its settings and logs in a gta6coop folder beside it.
 $dataDir = Join-Path $VodkaMods "gta6coop"
 
@@ -248,7 +250,7 @@ if ($Install) {
             if (-not (Test-Path $VodkaMods)) { throw "no VODKA mods folder at $VodkaMods (-VodkaMods)" }
             $to = Join-Path $VodkaMods "gta6coop.dll"
             # One from 0.4.1 or older, which ViceHook would load beside this one.
-            foreach ($old in @((Join-Path $VodkaMods "gta6coop.asi"), (Join-Path (Split-Path -Parent $VodkaMods) "plugins\gta6coop.asi"))) {
+            foreach ($old in @((Join-Path $VodkaMods "gta6coop.asi"), (Join-Path $vodkaRoot "plugins\gta6coop.asi"))) {
                 if (Test-Path $old) {
                     Move-Item $old "$old.old" -Force -ErrorAction Stop
                     $notes.Add("set aside $old (now gta6coop.asi.old)")
