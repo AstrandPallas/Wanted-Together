@@ -28,12 +28,13 @@ Press **Home** the moment something looks wrong: it marks the log.
    - [x] done on 23 December: three drives in two cars, the bot in its seat in all 131 samples, up to
          59 m/s, in and out with the driver each time (`coop-20261223-154910.log`).
 3. **Go down with a partner there.** With the same bot, get badly hurt and wait:
-   - [ ] the view goes to your partner after 1.5 s, from above and behind, and they stay visible.
-         Before the fix the mod took its own camera for a cutscene and hid them, and the camera went
-         under the road when they had been thrown out of a car. The first fix still let them
-         flicker (93 times in two downs, `coop-20261223-160956.log`): the game runs the mod on
-         several threads and only one knew of the camera. Fixed again, not yet seen in the game.
-   - [ ] back up again, the view returns to you and they are still visible.
+   - [x] the view goes to your partner after 1.5 s, from above and behind, and they stay visible:
+         seen by hand on 23 December, no flicker, hidden 0 times (`coop-20261223-171922.log`). It
+         took two fixes: the mod took its own camera for a cutscene, and then only one of the
+         threads the game runs the mod on knew of that camera.
+   - [x] back up again, the view returns to you and they are still visible.
+   - [ ] the camera stays above the road when your partner is thrown out of a car and tumbles. It
+         went 2 m under once; the fix for that has not been needed since, so it is untested.
 
 ## With a second person
 
