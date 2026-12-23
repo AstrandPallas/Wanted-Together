@@ -5,7 +5,8 @@ What is in this zip
 - gta6coop.asi   the mod
 - gta6coop.pdb   line tables, so a crash in the log names the file and line
 - coop-bot.exe   a fake second player, for trying the mod alone
-- README.md      the full guide: hosting, joining, keys, settings
+- README.md      installing, hosting, joining and keys (the full guide and
+                 every setting: https://github.com/TalonEye/gta6coop)
 - LICENSE        GPL-3.0-or-later
 
 Install (both players)
