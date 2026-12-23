@@ -338,8 +338,22 @@ fn end_session(m: &Mod, c: &mut Coop, why: &str) {
     c.rules_seen = None;
 }
 
+/// What a row selected on the phone's Co-op screen does. Host while already
+/// hosting only says so: the same press can also reach the mod's own menu.
+fn phone_choice(choice: phone::CoopChoice, hosting: bool) -> Result<Action, String> {
+    match choice {
+        phone::CoopChoice::Host if !hosting => Ok(Action::Host { port: None, code: None }),
+        phone::CoopChoice::Host | phone::CoopChoice::Players | phone::CoopChoice::Invite => Ok(Action::Status),
+        phone::CoopChoice::Join => Err("Joining from the phone needs your partner's address, which the phone can't type yet: join from the Co-op menu".into()),
+    }
+}
+
 fn tick(m: &Mod, menu: &mut Menu, typing: &mut Option<Typing>) {
     let mut actions = Vec::new();
+    // Run after the lock on COOP is let go: [`run`] takes it itself, and
+    // taking it twice froze the game for good (2026-12-23).
+    let mut choices = Vec::new();
+    let hosting;
     {
         let mut guard = coop();
         let Some(c) = guard.as_mut() else { return };
@@ -419,16 +433,13 @@ fn tick(m: &Mod, menu: &mut Menu, typing: &mut Option<Typing>) {
         let status = status_short(c);
         let free = c.me_state.as_ref().is_some_and(|s| s.activity == coop_net::activity::FREE && !s.scene && !s.dead);
         c.phone.tick(m, menu, c.settings.phone_app, c.settings.phone_screen, &status, free);
-        for choice in c.phone.take_choices() {
-            let result = match choice {
-                phone::CoopChoice::Host => run(m, Action::Host { port: None, code: None }),
-                phone::CoopChoice::Players | phone::CoopChoice::Invite => run(m, Action::Status),
-                phone::CoopChoice::Join => Err("Joining from the phone needs your partner's address, which the phone can't type yet: join from the Co-op menu".into()),
-            };
-            let text = result.unwrap_or_else(|e| e);
-            dlog!(Info, "phone", "Co-op menu {choice:?} -> {}", text.lines().next().unwrap_or(""));
-            m.notify(text.lines().next().unwrap_or(""), 8_000);
-        }
+        choices.extend(c.phone.take_choices());
+        hosting = c.session.as_ref().map(Session::view).is_some_and(|v| v.hosting && !matches!(v.status, Status::Closed(_)));
+    }
+    for choice in choices {
+        let text = phone_choice(choice, hosting).and_then(|a| run(m, a)).unwrap_or_else(|e| e);
+        dlog!(Info, "phone", "Co-op menu {choice:?} -> {}", text.lines().next().unwrap_or(""));
+        m.notify(text.lines().next().unwrap_or(""), 8_000);
     }
     for action in actions {
         dlog!(Info, "menu", "{action:?}");
@@ -910,5 +921,14 @@ mod tests {
     #[test]
     fn outside_vicehook_the_link_has_its_own_thread() {
         assert_eq!(link().0, Drive::Thread);
+    }
+
+    #[test]
+    fn a_row_on_the_phone_hosts_once() {
+        use phone::CoopChoice;
+        assert_eq!(phone_choice(CoopChoice::Host, false), Ok(Action::Host { port: None, code: None }));
+        assert_eq!(phone_choice(CoopChoice::Host, true), Ok(Action::Status), "already hosting: not started over");
+        assert_eq!(phone_choice(CoopChoice::Players, false), Ok(Action::Status));
+        assert!(phone_choice(CoopChoice::Join, false).is_err());
     }
 }
