@@ -68,7 +68,7 @@ Both players need the **same version**. Download the latest zip from [Releases](
 No other mod is needed.
 
 1. Copy `gta6coop.dll` into the `mods` folder beside `vodka.exe` (make the folder if it isn't there). Add `gta6coop.pdb` too if you want readable crash reports.
-2. **Coming from 0.4.1 or older?** Delete the old `gta6coop.asi` from `mods` and `plugins`. Your settings are kept.
+2. **Coming from 0.4.2 or older?** Delete the old `gta6coop.asi` from `mods` and `plugins`. Your settings are kept.
 3. Press **Play** in the VODKA launcher and load your story save.
 
 ```

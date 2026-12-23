@@ -250,7 +250,7 @@ if ($Install) {
         try {
             if (-not (Test-Path $VodkaMods)) { throw "no VODKA mods folder at $VodkaMods (-VodkaMods)" }
             $to = Join-Path $VodkaMods "gta6coop.dll"
-            # One from 0.4.1 or older, which ViceHook would load beside this one.
+            # One from 0.4.2 or older, which ViceHook would load beside this one.
             foreach ($old in @((Join-Path $VodkaMods "gta6coop.asi"), (Join-Path $vodkaRoot "plugins\gta6coop.asi"))) {
                 if (Test-Path $old) {
                     Move-Item $old "$old.old" -Force -ErrorAction Stop

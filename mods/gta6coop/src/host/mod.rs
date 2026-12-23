@@ -9,7 +9,7 @@
 //! names and notices in windows above the game's ([`overlay`]). The co-op
 //! menu as an app on the game's phone is [`phone`].
 //!
-//! Until 0.4.1 this came from ViceHook (MIT,
+//! Until 0.4.2 this came from ViceHook (MIT,
 //! https://github.com/ACDevkit/vicehook), which worked much of it out; see
 //! ATTRIBUTION.md. No file of it is needed, and it may run beside us.
 
