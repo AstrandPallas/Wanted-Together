@@ -30,7 +30,9 @@ Press **Home** the moment something looks wrong: it marks the log.
 3. **Go down with a partner there.** With the same bot, get badly hurt and wait:
    - [ ] the view goes to your partner after 1.5 s, from above and behind, and they stay visible.
          Before the fix the mod took its own camera for a cutscene and hid them, and the camera went
-         under the road when they had been thrown out of a car. Fixed, not yet seen in the game.
+         under the road when they had been thrown out of a car. The first fix still let them
+         flicker (93 times in two downs, `coop-20261223-160956.log`): the game runs the mod on
+         several threads and only one knew of the camera. Fixed again, not yet seen in the game.
    - [ ] back up again, the view returns to you and they are still visible.
 
 ## With a second person

@@ -10,7 +10,7 @@
 //! what it got, and any sign of trouble turns spectating off for the rest
 //! of the game: a script camera left rendering would lock the player's view.
 
-use std::cell::Cell;
+use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use coop_net::{PlayerState, flags};
@@ -41,8 +41,17 @@ enum Ours {
     Off(Instant),
 }
 
-thread_local! {
-    static OURS: Cell<Ours> = const { Cell::new(Ours::Never) };
+/// Shared by all threads: the game runs the mod's frame on several in turn.
+/// Kept per thread, only the one that made the camera knew of it, and the
+/// stand-in flickered.
+static OURS: Mutex<Ours> = Mutex::new(Ours::Never);
+
+fn ours() -> Ours {
+    *OURS.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn set_ours(to: Ours) {
+    *OURS.lock().unwrap_or_else(PoisonError::into_inner) = to;
 }
 
 /// Whether our camera explains the game's own being off the screen.
@@ -117,7 +126,7 @@ macro_rules! nat {
 /// The game's own camera is off the screen because of the spectator camera,
 /// not a cutscene (see [`world::watching_scene`]).
 pub fn has_the_screen(m: &Mod) -> bool {
-    let ours = OURS.get();
+    let ours = ours();
     let rendering = match ours {
         Ours::On(handle, _) => nat!(m, IS_CAM_RENDERING, &Args::new().int(handle)).map(|r| r.bool()),
         _ => None,
@@ -291,7 +300,7 @@ impl Spectate {
             return;
         }
         let active = nat!(m, SET_CAM_ACTIVE, &Args::new().int(handle).bool(true));
-        OURS.set(Ours::On(handle, Instant::now()));
+        set_ours(Ours::On(handle, Instant::now()));
         let render = nat!(m, RENDER_SCRIPT_CAMS, &Args::new().bool(true).bool(false).int(0).bool(true).bool(false).int(0));
         dlog!(Info, "spectate", "camera {handle} on: SET_CAM_ACTIVE {}, RENDER_SCRIPT_CAMS {}", active.is_some(), render.is_some());
         if active.is_none() || render.is_none() {
@@ -401,8 +410,8 @@ impl Spectate {
         };
         let shown = cam.since.elapsed();
         self.total += shown;
-        if matches!(OURS.get(), Ours::On(..)) {
-            OURS.set(Ours::Off(Instant::now()));
+        if matches!(ours(), Ours::On(..)) {
+            set_ours(Ours::Off(Instant::now()));
         }
         let render = nat!(m, RENDER_SCRIPT_CAMS, &Args::new().bool(false).bool(false).int(0).bool(true).bool(false).int(0));
         let active = nat!(m, SET_CAM_ACTIVE, &Args::new().int(cam.handle).bool(false));
@@ -574,6 +583,15 @@ mod tests {
         // Gone: the game's own camera gets a moment to come back.
         assert!(explains(Ours::Off(t0), None, at(1.0)));
         assert!(!explains(Ours::Off(t0), None, at(3.0)));
+    }
+
+    #[test]
+    fn every_thread_knows_of_our_camera() {
+        let on = Ours::On(7, Instant::now());
+        std::thread::spawn(move || set_ours(on)).join().unwrap();
+        assert_eq!(ours(), on);
+        assert_eq!(std::thread::spawn(ours).join().unwrap(), on);
+        set_ours(Ours::Never);
     }
 
     #[test]
