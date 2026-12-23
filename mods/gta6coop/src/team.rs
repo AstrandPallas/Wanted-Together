@@ -1,7 +1,7 @@
 //! Shared trouble, under the host's rules ([`coop_net::Rules`]):
 //!
-//! - **Wanted**: when your partner has more stars than you, the police are
-//!   told about you too; when they shake theirs, the stars you got from
+//! - **Wanted**: when your partner has more stars than you, yours are
+//!   raised to theirs; when they shake theirs, the stars you got from
 //!   them go as well.
 //! - **Revive**: at 1 health, or killed outright by one hit, you go down
 //!   instead of dying (on your knees, unable to move; a driver's car rolls
@@ -26,7 +26,7 @@ use crate::world;
 
 /// How often the stars are compared.
 const WANTED_EVERY: Duration = Duration::from_millis(500);
-/// The police are told about you at most this often.
+/// Your stars are raised at most this often.
 const REPORT_EVERY: Duration = Duration::from_secs(5);
 /// How long a downed player has before bleeding out.
 pub const BLEED_OUT: Duration = Duration::from_secs(45);
@@ -74,7 +74,7 @@ pub fn should_go_down(health: i32, threshold: i32, max_health: i32, dead: bool, 
 /// What the shared wanted level asks of this game.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WantedStep {
-    /// Tell the police about this player.
+    /// Raise this player's stars to theirs.
     Report,
     /// Their stars are gone: take these too.
     Clear,
@@ -340,8 +340,8 @@ impl Team {
             WantedStep::Report if self.last_report.is_none_or(|t| t.elapsed() >= REPORT_EVERY) => {
                 self.last_report = Some(Instant::now());
                 self.counts.reports += 1;
-                world::report_to_police(m, me);
-                dlog!(Info, "team", "{} has {theirs} stars, you {mine}: the police were told about you (now {:?})", c.name, world::wanted(m, me));
+                world::raise_wanted(m, me, theirs);
+                dlog!(Info, "team", "{} has {theirs} stars, you {mine}: yours are raised to theirs (now {:?})", c.name, world::wanted(m, me));
                 if mine == 0 {
                     m.notify(&format!("co-op: the police are after {} - and you", c.name), 4000);
                 }

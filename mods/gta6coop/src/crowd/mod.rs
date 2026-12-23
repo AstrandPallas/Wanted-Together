@@ -594,6 +594,9 @@ struct Counts {
     lost: u64,
     deaths: u64,
     snaps: u64,
+    /// Of those, for being too high or low, and of vehicles.
+    snaps_height: u64,
+    snaps_cars: u64,
     impacts_sent: u64,
     cleared: u64,
     /// Entities of this game's street found round peds further out.
@@ -730,6 +733,7 @@ impl Crowd {
             }
         }
         w.deaths = self.counts.deaths;
+        w.snaps = self.counts.snaps;
         w.faced = self.counts.faced;
         w.tasks = self.counts.tasks_given;
         w.car_changes = self.counts.car_changes;

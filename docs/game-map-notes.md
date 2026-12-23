@@ -95,6 +95,12 @@ A crash at larp-image+0x29e0880 (`mov [0], ...`) is that watchdog: the game **fr
 earlier. The stacks of every thread are in the game's stderr (`bot-logs\auto-game-errors.txt`) after
 "no frame begun for 20 s".
 
+### Raising a player's stars
+
+A player's stars are raised with `88c97e5e37d82c5f(player, stars)` (handler 0x3e91db0): it reads the
+same field as `GET_PLAYER_WANTED_LEVEL` (player component +0x5f2c) and files a crime big enough to
+reach the level; 0 clears. `REPORT_POLICE_SPOTTED_PLAYER` does nothing for a player without stars.
+
 ### Natives not used yet that may help later
 
 - `GET_SAFE_COORD_FOR_PED (v i q i)`: used by bring and catch-up (2026-12-18). The planned spot 2 m
@@ -260,3 +266,26 @@ vicerpf convert -r pack\story000\story000_script.rpf -o <dir>    (script listing
 - Also there: `relationships.meta` (ped groups), `interiors.meta`, `area.meta`,
   `locationnamelookups.meta`, `pedcomponentsets.meta` and `vehiclecomponentsets.meta` (LOD distances
   only, nothing about looks), `ai/vehiclepoints/*.meta`.
+
+## Sirens
+
+`IS_VEHICLE_SIREN_ON` reads the siren's own state (bits 3-5 of the byte at
++0x60 of the siren component). `SET_VEHICLE_SIREN` changes only the lights
+bit, so a car set with it alone still reads "off".
+`_SET_EMERGENCY_VEHICLE_SIREN_STATE` (`23e82748bcee97b8`; vehicle, state 0-5,
+how 0-2, time) writes the state itself. The mod calls both.
+
+## Rain and wind
+
+- `GET_RAIN_LEVEL` reads `0xab46204`, filled every frame by `0x2371230` from
+  the weather types being blended. `SET_RAIN` writes `0xab46404`, which no
+  code was found reading for that value: the level comes from the weather
+  type, and the host's type is what brings its rain. The type called `RAIN`
+  is joaat `54a69840`.
+- `SET_WIND_SPEED` writes an override (`0x9e70e00`, in use while `0x9e70e08`
+  is set; a negative speed lets go). The game takes the stronger of its own
+  wind and the override: wind can be raised but not calmed.
+- `a0a82dd5d52bbf6e`, once guessed to be `SET_WIND_DIRECTION`, writes
+  `0xab46410`: another strength (0 or more overrides, negative lets go), not
+  an angle. The mod no longer calls it, and no way to set the direction is
+  known.

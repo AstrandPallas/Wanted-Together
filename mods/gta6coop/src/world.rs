@@ -124,6 +124,7 @@ pub const NATIVES: &[(&str, u64)] = &[
     ("SET_VEHICLE_BODY_HEALTH", n::SET_VEHICLE_BODY_HEALTH),
     ("IS_VEHICLE_SIREN_ON", n::IS_VEHICLE_SIREN_ON),
     ("SET_VEHICLE_SIREN", n::SET_VEHICLE_SIREN),
+    ("_SET_EMERGENCY_VEHICLE_SIREN_STATE", n::_SET_EMERGENCY_VEHICLE_SIREN_STATE),
     ("GET_VEHICLE_MAX_NUMBER_OF_PASSENGERS", n::GET_VEHICLE_MAX_NUMBER_OF_PASSENGERS),
     ("TASK_ENTER_VEHICLE", n::TASK_ENTER_VEHICLE),
     ("TASK_LEAVE_VEHICLE", n::TASK_LEAVE_VEHICLE),
@@ -132,7 +133,7 @@ pub const NATIVES: &[(&str, u64)] = &[
     ("SET_VEHICLE_EXCLUSIVE_DRIVER", n::SET_VEHICLE_EXCLUSIVE_DRIVER),
     // The police, the map, money, the screen.
     ("GET_PLAYER_WANTED_LEVEL", n::GET_PLAYER_WANTED_LEVEL),
-    ("REPORT_POLICE_SPOTTED_PLAYER", n::REPORT_POLICE_SPOTTED_PLAYER),
+    ("SET_PLAYER_WANTED_LEVEL", SET_PLAYER_WANTED_LEVEL),
     ("CLEAR_PLAYER_WANTED_LEVEL", n::CLEAR_PLAYER_WANTED_LEVEL),
     ("IS_WAYPOINT_ACTIVE", n::IS_WAYPOINT_ACTIVE),
     ("_GET_WAYPOINT_COORDS", n::_GET_WAYPOINT_COORDS),
@@ -865,9 +866,11 @@ pub fn siren_on(m: &Mod, vehicle: Guid) -> bool {
     nat!(m, IS_VEHICLE_SIREN_ON, &Args::new().guid(vehicle)).is_some_and(|r| r.bool())
 }
 
-/// Not live-tested (laid out from IDA).
+/// The lights bit, and the siren's own state (0 off, 1 to 5 its sounds),
+/// which is the one [`siren_on`] reads.
 pub fn set_siren(m: &Mod, vehicle: Guid, on: bool) {
     nat!(m, SET_VEHICLE_SIREN, &Args::new().guid(vehicle).bool(on));
+    nat!(m, _SET_EMERGENCY_VEHICLE_SIREN_STATE, &Args::new().guid(vehicle).int(i32::from(on)).int(0).int(0));
 }
 
 /// Passenger seats `vehicle` has (not counting the driver's).
@@ -904,10 +907,15 @@ pub fn wanted(m: &Mod, ped: Guid) -> Option<u8> {
     nat!(m, GET_PLAYER_WANTED_LEVEL, &Args::new().guid(ped)).map(|r| r.int().clamp(0, 10) as u8)
 }
 
-/// Tells the police they saw `ped` (`REPORT_POLICE_SPOTTED_PLAYER`), which
-/// should raise a wanted level. Not live-tested: the mod logs what it did.
-pub fn report_to_police(m: &Mod, ped: Guid) {
-    nat!(m, REPORT_POLICE_SPOTTED_PLAYER, &Args::new().guid(ped).int(0));
+/// `(player, stars)`, unnamed in the lists (docs/game-map-notes.md): files a
+/// crime big enough for that many stars, on top of what the player has.
+/// `REPORT_POLICE_SPOTTED_PLAYER` gives a player without stars none.
+const SET_PLAYER_WANTED_LEVEL: u64 = 0x88C9_7E5E_37D8_2C5F;
+
+/// Raises `ped`'s wanted level to `stars` (at least one: [`clear_wanted`]
+/// takes them away).
+pub fn raise_wanted(m: &Mod, ped: Guid, stars: u8) {
+    call(m, SET_PLAYER_WANTED_LEVEL, "SET_PLAYER_WANTED_LEVEL", &Args::new().guid(ped).int(i32::from(stars.clamp(1, 5))));
 }
 
 pub fn clear_wanted(m: &Mod, ped: Guid) {

@@ -125,6 +125,8 @@ pub struct Crowd {
     pub detail: bool,
     /// `crowd phone`: the walker before the last is on its phone.
     pub phoning: bool,
+    /// Where on its round the phoner stopped to call (`t` then).
+    pub phone_t: f32,
     /// Totals, for the status line.
     pub sent: u64,
     pub packets: u64,
@@ -148,6 +150,7 @@ impl Default for Crowd {
             shooting: false,
             detail: false,
             phoning: false,
+            phone_t: 0.0,
             sent: 0,
             packets: 0,
         }
@@ -283,6 +286,11 @@ impl Crowd {
                         // At the player's chest, when their place is known.
                         e.aim = self.player.map(|p| [p[0], p[1], p[2] + 0.5]);
                     } else if self.phoning && j == self.phoner() {
+                        // It stands still to call, as people do.
+                        let ([x, y], [vx, vy]) = orbit(j, walkers, WALK_SPEED, self.phone_t, 0.4);
+                        e.pos = [c[0] + x, c[1] + y, c[2]];
+                        e.rot = [0.0, 0.0, heading_of(vx, vy)];
+                        e.vel = [0.0; 3];
                         e.task = ent::task::PHONE;
                     }
                     out.push(e);

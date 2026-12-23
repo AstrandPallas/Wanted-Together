@@ -148,8 +148,8 @@ impl SelfTest {
         match self.wanted_before {
             None => self.add("stars not readable: no shared wanted level".into(), Outcome::Fails),
             Some(w) => {
-                world::report_to_police(m, me);
-                self.add(format!("{w} stars; police told about you (result follows)"), Outcome::Note);
+                world::raise_wanted(m, me, w.saturating_add(1));
+                self.add(format!("{w} stars; asked for one more (result follows)"), Outcome::Note);
             }
         }
         // A blip with a name, at your feet.

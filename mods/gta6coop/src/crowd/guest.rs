@@ -1438,9 +1438,9 @@ fn update_ped(
     let order = partner::foot_order(at, heading, &state);
     if c.task != ent::task::NONE {
         // Busy in place: only a snap (far off) moves it.
-        if let Order::Snap { at, heading } = order {
-            counts.snaps += 1;
-            world::place(m, g, at, heading);
+        if let Order::Snap { at: to, heading } = order {
+            note_snap(counts, id, at, to);
+            world::place(m, g, to, heading);
             c.task = ent::task::NONE;
             c.task_at = None;
         }
@@ -1453,9 +1453,9 @@ fn update_ped(
         return;
     }
     match order {
-        Order::Snap { at, heading } => {
-            counts.snaps += 1;
-            world::place(m, g, at, heading);
+        Order::Snap { at: to, heading } => {
+            note_snap(counts, id, at, to);
+            world::place(m, g, to, heading);
         }
         Order::Go { to, speed, heading } => {
             world::go_to(m, g, to, speed, heading);
@@ -1467,6 +1467,17 @@ fn update_ped(
         Order::Hold => {}
     }
     c.order = Some((now, order));
+}
+
+/// Counts a copy put in its place outright, and logs the first ones and
+/// every hundredth.
+fn note_snap(counts: &mut Counts, id: u16, from: Vector3, to: Vector3) {
+    counts.snaps += 1;
+    let up = from.z - to.z;
+    counts.snaps_height += u64::from(up.abs() > SNAP_Z_M);
+    if counts.snaps <= 20 || counts.snaps.is_multiple_of(100) {
+        dlog!(Debug, "crowd", "snap {}: the copy of {id} was {:.1} m away ({up:.1} m up/down) from {to}", counts.snaps, world::flat_distance(from, to));
+    }
 }
 
 /// Gives a copy standing at `at` a task in place (an `acts::here` value).
@@ -1631,7 +1642,8 @@ fn update_vehicle(
     let vel = v3(c.ent.vel);
     let gap = world::flat_distance(car_at, at);
     if gap > CAR_SNAP_M || (car_at.z - at.z).abs() > SNAP_Z_M {
-        counts.snaps += 1;
+        counts.snaps_cars += 1;
+        note_snap(counts, id, car_at, at);
         world::place(m, g, at, c.ent.rot[2]);
         world::set_rotation(m, g, v3(c.ent.rot));
         world::set_velocity(m, g, vel);

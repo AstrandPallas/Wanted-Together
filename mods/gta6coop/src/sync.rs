@@ -17,8 +17,8 @@
 //! when its own reading stays off the host's for two seconds, and from then
 //! on follows the host's changes. There is no native to read the wind's
 //! direction (none falls between `GET_CURR_WEATHER_STATE` and
-//! `GET_WIND_SPEED`), so the host sends none; a guest given one sets it with
-//! the unnamed row that falls where `SET_WIND_DIRECTION` would (a guess).
+//! `GET_WIND_SPEED`) or to set it, so it is not followed. The game takes the
+//! stronger of its own wind and the one set: it can be raised, not calmed.
 //!
 //! The guest's side of rain and wind is experimental and off by default
 //! (`air_sync` in `settings.txt`, `mod coop sync air on|off`, the menu's
@@ -59,14 +59,7 @@ pub const NATIVES: &[(&str, u64)] = &[
     ("GET_WIND_SPEED", n::GET_WIND_SPEED),
     ("SET_RAIN", n::SET_RAIN),
     ("SET_WIND_SPEED", n::SET_WIND_SPEED),
-    ("SET_WIND_DIRECTION?", SET_WIND_DIRECTION),
 ];
-
-/// `void SET_WIND_DIRECTION(float)`, a guess: the only row between
-/// `SET_WEATHER_TYPE` and `SET_WIND_SPEED` in docs/game-map.md (handler
-/// 0x3e92150, one float, nothing back). Given radians, as this build's
-/// headings are.
-const SET_WIND_DIRECTION: u64 = 0xa0a8_2dd5_d52b_bf6e;
 
 /// A calendar date as the game counts it: day of month (1-31), month (0-11),
 /// year.
@@ -290,17 +283,6 @@ fn wind_of(raw: f32) -> Option<f32> {
     (raw.is_finite() && (-0.01..=100.0).contains(&raw)).then(|| raw.max(0.0))
 }
 
-/// A wind direction in degrees, if it is one, as 0 to 360.
-fn dir_of(deg: f32) -> Option<f32> {
-    (deg.is_finite() && deg.abs() <= 3600.0).then(|| deg.rem_euclid(360.0))
-}
-
-/// Degrees between two directions, the short way round.
-fn angle_gap(a: f32, b: f32) -> f32 {
-    let d = (a - b).rem_euclid(360.0);
-    d.min(360.0 - d)
-}
-
 /// Unanswered or nonsense reads in a row after which the host stops asking.
 const READ_TRIES: u8 = 3;
 
@@ -390,14 +372,12 @@ struct Tune {
 const RAIN: Tune = Tune { off_by: 0.1, step: 0.05 };
 /// Metres a second.
 const WIND: Tune = Tune { off_by: 1.0, step: 0.5 };
-/// Degrees the host's wind must turn before it is set again.
-const DIR_STEP: f32 = 10.0;
 /// Seconds in a row the guest's own value must be off the host's before it
 /// is set: the blend set this second may not have reached it yet.
 const OFF_FOR: u8 = 2;
-/// Sets in a row that do not read back before the guest stops setting (the
-/// game may ease towards a set value).
-const SET_TRIES: u8 = 5;
+/// Sets in a row (a second apart) that do not read back before the guest
+/// stops setting: the game eases towards a set value over many seconds.
+const SET_TRIES: u8 = 60;
 
 /// What the guest does about one of the host's values (rain or wind speed).
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -476,12 +456,6 @@ fn next(hold: Hold, mine: Option<f32>, want: f32, t: Tune) -> (Hold, Step) {
     }
 }
 
-/// Whether the guest sets the host's wind direction again: the first time,
-/// or once it has turned [`DIR_STEP`] from what was set.
-fn dir_due(set: Option<f32>, want: f32) -> bool {
-    set.is_none_or(|was| angle_gap(was, want) > DIR_STEP)
-}
-
 /// What `SET_RAIN` and `SET_WIND_SPEED` are given to let the game's own
 /// weather drive them again (GTA V's way; untested in this build).
 const LET_GO: f32 = -1.0;
@@ -496,10 +470,6 @@ struct Air {
     /// The first comparison has been logged.
     rain_told: bool,
     wind_told: bool,
-    /// The wind direction last set, in degrees, and whether setting it is
-    /// given up.
-    dir: Option<f32>,
-    dir_off: bool,
 }
 
 fn rain_level(m: &Mod) -> Option<f32> {
@@ -535,25 +505,6 @@ impl Air {
         let mine = want.and_then(|_| wind_speed(m).and_then(wind_of));
         let (hold, step) = plan(self.wind, on, want, mine, WIND);
         self.wind = Self::apply(m, "SET_WIND_SPEED", n::SET_WIND_SPEED, "wind", (self.wind, hold), step, mine, want, &mut self.wind_told);
-        // The guessed native is only ever called for a direction the host
-        // sent (none so far: see the top of this file), never at load or on
-        // release.
-        if let Some(want) = w.wind_dir.and_then(dir_of)
-            && on
-            && !self.dir_off
-            && dir_due(self.dir, want)
-        {
-            let r = call(m, SET_WIND_DIRECTION, "SET_WIND_DIRECTION?", &Args::new().float(want.to_radians()));
-            if r.is_some() {
-                if self.dir.is_none() {
-                    dlog!(Info, "world", "SET_WIND_DIRECTION? (unnamed row {SET_WIND_DIRECTION:#x}, a guess) set to the host's {want:.0} degrees");
-                }
-                self.dir = Some(want);
-            } else {
-                dlog!(Warn, "world", "SET_WIND_DIRECTION? ({SET_WIND_DIRECTION:#x}) could not be called: the wind's direction is not followed");
-                self.dir_off = true;
-            }
-        }
     }
 
     /// Does `step` for one value and logs what is worth knowing; the new hold.
@@ -628,12 +579,6 @@ impl Air {
                 call(m, hash, name, &Args::new().float(LET_GO));
                 dlog!(Info, "world", "{name}({LET_GO}): this game's own again (untested in this build)");
             }
-        }
-        if self.dir.is_some() {
-            // No reading to put back, and no known way to let go of it: the
-            // game's next weather change moves it, or it stays. The guessed
-            // native is not called here.
-            dlog!(Info, "world", "the wind's direction stays where the host's was (no way to give it back is known)");
         }
         *self = self.fresh();
     }
@@ -972,26 +917,11 @@ mod tests {
         assert_eq!(wind_of(-1.0), None);
         assert_eq!(wind_of(250.0), None);
         assert_eq!(wind_of(f32::NAN), None);
-        assert_eq!(dir_of(90.0), Some(90.0));
-        assert_eq!(dir_of(-90.0), Some(270.0));
-        assert_eq!(dir_of(720.0), Some(0.0));
-        assert_eq!(dir_of(1.0e6), None);
-        assert_eq!(dir_of(f32::NAN), None);
         // Whatever is taken passes the protocol's own check.
         for raw in [-0.01, 0.0, 0.5, 1.01] {
             let w = WorldState { rain: rain_of(raw), wind: wind_of(raw * 100.0), ..WorldState::default() };
             assert!(w.is_sane(), "{raw}");
         }
-    }
-
-    #[test]
-    fn wind_turns_the_short_way_round() {
-        assert!((angle_gap(350.0, 10.0) - 20.0).abs() < 1e-4);
-        assert!((angle_gap(10.0, 350.0) - 20.0).abs() < 1e-4);
-        assert!((angle_gap(0.0, 180.0) - 180.0).abs() < 1e-4);
-        assert!(dir_due(None, 0.0), "the first one is always set");
-        assert!(!dir_due(Some(355.0), 3.0));
-        assert!(dir_due(Some(355.0), 20.0));
     }
 
     #[test]
@@ -1114,14 +1044,14 @@ mod tests {
 
     #[test]
     fn release_starts_the_guest_side_afresh_and_keeps_the_host_readers() {
-        let mut air = Air { rain: Hold::Set { to: 0.4, misses: 0 }, wind: Hold::Off, rain_told: true, dir: Some(90.0), ..Air::default() };
+        let mut air = Air { rain: Hold::Set { to: 0.4, misses: 0 }, wind: Hold::Off, rain_told: true, ..Air::default() };
         air.rain_read.off = true;
         let reader = air.rain_read;
         // `release` itself needs the game; what it leaves behind is this.
         air = air.fresh();
         assert_eq!(air.rain, Hold::Own { off: 0 });
         assert_eq!(air.wind, Hold::Own { off: 0 });
-        assert!(!air.rain_told && air.dir.is_none());
+        assert!(!air.rain_told);
         assert_eq!(air.rain_read, reader);
     }
 

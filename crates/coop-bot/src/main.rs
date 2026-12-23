@@ -23,6 +23,7 @@ use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 mod crowd;
+mod heard;
 
 use crowd::{Crowd, Who};
 
@@ -135,8 +136,9 @@ const CROWD_TOUR: &[Step] = &[
     Step { name: "phoning", cmds: &["crowd phone"], secs: 8, see: "one walking person is on their phone" },
     Step { name: "fire", cmds: &["crowd fire"], secs: 12, see: "a small fire 10 m south of you, from the host's hazards (fires sync on)" },
     Step { name: "door", cmds: &["crowd door"], secs: 10, see: "the game's log looks for its own door 4 m south-west of you and opens it (a made-up model: none is found unless you give crowd door HEX)" },
-    Step { name: "weather", cmds: &["rain 0.8", "wind 12 90"], secs: 15, see: "heavy rain and a 12 m/s wind blowing west, from the host's world" },
-    Step { name: "crowd off", cmds: &["crowd off", "rain 0", "wind 0"], secs: 15, see: "the copies go, the fire goes out, the door shuts, the rain stops, and your own street comes back" },
+    Step { name: "weather", cmds: &["weather rain", "rain 0.8", "wind 12"], secs: 30, see: "heavy rain and a 12 m/s wind blowing west, from the host's world" },
+    Step { name: "crowd off", cmds: &["crowd off", "rain 0", "wind 0", "weather 939fde02"], secs: 15, see: "the copies go, the fire goes out, the door shuts, the rain stops, and your own street comes back" },
+    Step { name: "street", cmds: &["crowd replay"], secs: 45, see: "the street an earlier run recorded from a real host (nothing without one)" },
 ];
 
 /// The guest's own world changes, when the bot joins: the host's game makes
@@ -304,6 +306,8 @@ enum Cmd {
     Cause(CauseCmd),
     /// When hosting: the rain sent (0 to 1), or none.
     Rain(Option<f32>),
+    /// The weather type sent (a 32-bit name hash).
+    Weather(Option<u32>),
     /// When hosting: the wind sent (m/s, and where it blows to), or none.
     Wind(Option<(f32, Option<f32>)>),
     /// When hosting: a mission starts (with a name) or ends.
@@ -323,6 +327,8 @@ enum CrowdCmd {
     /// Start, with this many (or as many as before).
     On(Option<usize>),
     Off,
+    /// The street an earlier run recorded from a real host ([`heard`]).
+    Replay,
     Kill,
     Cops,
     Car(u64),
@@ -422,6 +428,16 @@ fn joaat(text: &str) -> u32 {
     h.max(1)
 }
 
+/// joaat("RAIN"), as the game's weather types are named.
+const RAIN_WEATHER: u32 = 0x54a6_9840;
+
+/// `HEX,X,Y,Z`: a door's model and where it stands.
+fn parse_door(s: &str) -> Option<(u64, [f32; 3])> {
+    let (model, at) = s.split_once(',')?;
+    let at: Vec<f32> = at.split(',').map(|c| c.trim().parse().ok()).collect::<Option<_>>()?;
+    Some((parse_hex(model).filter(|m| *m != 0)?, at.try_into().ok()?))
+}
+
 fn parse_crowd(arg: &str) -> Result<CrowdCmd, String> {
     const HOW: &str = "crowd [N], crowd off, crowd kill, crowd cops, crowd car HEX, crowd ped HEX, crowd pickup [HEX], crowd prop [HEX], crowd boom [TYPE], crowd shoot, crowd lights, crowd phone, crowd fire or crowd door [HEX]";
     let (what, rest) = arg.split_once(char::is_whitespace).map_or((arg, ""), |(w, r)| (w, r.trim()));
@@ -429,6 +445,7 @@ fn parse_crowd(arg: &str) -> Result<CrowdCmd, String> {
     Ok(match what.to_ascii_lowercase().as_str() {
         "" | "on" => CrowdCmd::On(None),
         "off" | "stop" => CrowdCmd::Off,
+        "replay" => CrowdCmd::Replay,
         "kill" | "dead" => CrowdCmd::Kill,
         "cops" | "cop" | "police" => CrowdCmd::Cops,
         "car" => CrowdCmd::Car(hex()?),
@@ -633,6 +650,11 @@ fn parse_cmd(line: &str) -> Result<Cmd, String> {
         "armour" | "armor" => Cmd::Armour(num("armour, 0 to 100")?.min(MAX_ARMOUR as u32) as i32),
         "crowd" | "street" => Cmd::Crowd(parse_crowd(arg)?),
         "cause" => Cmd::Cause(parse_cause(arg)?),
+        "weather" => Cmd::Weather(match arg {
+            "off" => None,
+            "rain" => Some(RAIN_WEATHER),
+            hex => Some(parse_hex(hex).and_then(|h| u32::try_from(h).ok()).ok_or("weather rain, HEX or off")?),
+        }),
         "rain" => Cmd::Rain(parse_rain(arg)?),
         "wind" => Cmd::Wind(parse_wind(arg)?),
         "mission" | "job" => Cmd::Mission(parse_mission(arg)),
@@ -728,6 +750,7 @@ struct Settings {
     code: String,
     mode: Mode,
     car: Option<u64>,
+    door: Option<(u64, [f32; 3])>,
     time: (u8, u8),
     log_dir: PathBuf,
     /// No port forwarding: hosting, punch this address; joining, bind
@@ -871,9 +894,15 @@ struct Bot {
     /// their last rounds went.
     hazards: crowd::Hazards,
     last_hazards: Instant,
+    /// When joining: what the host sends of its world, and when it was last logged.
+    heard: heard::Heard,
+    /// When hosting: a recorded street being sent, from when.
+    replay: Option<(Instant, heard::Rounds)>,
+    last_heard: Instant,
     doors: crowd::Doors,
     last_doors: Instant,
     /// When hosting: the rain and wind sent with the world (`rain`, `wind`).
+    weather: Option<u32>,
     rain: Option<f32>,
     wind: Option<f32>,
     wind_dir: Option<f32>,
@@ -969,8 +998,12 @@ impl Bot {
             last_props: now,
             hazards: crowd::Hazards::default(),
             last_hazards: now,
+            heard: heard::Heard::default(),
+            replay: None,
+            last_heard: now,
             doors: crowd::Doors::default(),
             last_doors: now,
+            weather: None,
             rain: None,
             wind: None,
             wind_dir: None,
@@ -1269,7 +1302,15 @@ impl Bot {
                     ),
                 );
             }
+            CrowdCmd::Replay => match heard::load(&self.set.log_dir) {
+                Some(r) => {
+                    self.log.say("crowd", &format!("replaying {} rounds of a real host's street", r.len()));
+                    self.replay = Some((Instant::now(), r));
+                }
+                None => self.log.say("crowd", "no recorded street: join a game that shares its crowd first"),
+            },
             CrowdCmd::Off => {
+                self.replay = None;
                 let was = self.crowd.on;
                 self.crowd.stop();
                 self.props.clear();
@@ -1325,6 +1366,7 @@ impl Bot {
             },
             CrowdCmd::Phone => {
                 self.crowd.phoning = true;
+                self.crowd.phone_t = self.crowd.t;
                 self.log.say("crowd", &format!("crowd ped #{} is on its phone (task PHONE)", crowd::walker_id(self.crowd.phoner())));
             }
             CrowdCmd::Fire | CrowdCmd::Door(_) => {
@@ -1333,6 +1375,12 @@ impl Bot {
                     return;
                 };
                 if let CrowdCmd::Door(model) = c {
+                    // A real one of the map, if `--door` named it.
+                    if let Some((model, pos)) = self.set.door.filter(|_| model.is_none()) {
+                        self.doors.open(model, pos);
+                        self.log.say("crowd", &format!("the door {model:016x} at ({:.1}, {:.1}, {:.1}) is open now", pos[0], pos[1], pos[2]));
+                        return;
+                    }
                     let pos = [at[0] - 4.0, at[1] - 4.0, at[2]];
                     let note = if model.is_none() { " (a made-up model: your game finds no door of its own; give a real hash to see one)" } else { "" };
                     if self.doors.open(model.unwrap_or(crowd::SOME_DOOR), pos) {
@@ -1419,6 +1467,25 @@ impl Bot {
     }
 
     /// A round of the crowd, when it is due and the game has joined.
+    /// Sends the recorded street's rounds as they come due.
+    fn replay_tick(&mut self, s: &Session, now: Instant, connected: bool) {
+        let Some((from, rounds)) = &mut self.replay else { return };
+        if !s.hosting() || !connected {
+            return;
+        }
+        let ms = now.saturating_duration_since(*from).as_millis() as u64;
+        while rounds.front().is_some_and(|r| r.0 <= ms) {
+            if let Some((_, ents)) = rounds.pop_front() {
+                self.crowd.round = self.crowd.round.wrapping_add(1);
+                s.send_ents(self.crowd.round, &ents);
+            }
+        }
+        if rounds.is_empty() {
+            self.replay = None;
+            self.log.say("crowd", "the recorded street is over");
+        }
+    }
+
     fn crowd_tick(&mut self, s: &Session, now: Instant, connected: bool) {
         if !self.crowd.on || !s.hosting() || !connected || now.duration_since(self.last_crowd) < crowd::ROUND_EVERY {
             return;
@@ -1748,6 +1815,11 @@ impl Bot {
                 self.down = on.unwrap_or(!self.down);
                 if self.down {
                     self.health = MAX_HEALTH / 2 + 10;
+                    // With nobody to walk up to it, it goes down in reach.
+                    if let Some(a) = self.anchor.as_ref().filter(|_| self.set.auto.is_some()) {
+                        let (fx, fy) = forward(a.heading);
+                        self.pos = [a.pos[0] + fx * 1.5, a.pos[1] + fy * 1.5, a.pos[2]];
+                    }
                 }
                 self.log.say("team", &format!("down: {}{}", self.down, if self.down { " (revive it with the interact key, H)" } else { "" }));
             }
@@ -1814,6 +1886,10 @@ impl Bot {
                 } else {
                     self.causes.push((now + CAUSE_AFTER, c));
                 }
+            }
+            Cmd::Weather(w) => {
+                self.weather = w;
+                self.log.say("world", &format!("weather {}", w.map_or("not sent".to_owned(), |w| format!("{w:08x}"))));
             }
             Cmd::Rain(r) => {
                 self.rain = r;
@@ -1896,6 +1972,15 @@ impl Bot {
             }
             return None;
         }
+        if self.auto.over_at.is_none() && self.set.host_port.is_none() {
+            match self.heard.save(&self.set.log_dir) {
+                Ok(n) => self.log.say("auto", &format!("recorded {n} rounds of the host's street, for -AutoGuest")),
+                Err(e) => self.log.warn("auto", &format!("could not keep the host's street: {e}")),
+            }
+            for (verdict, what) in self.heard.report() {
+                self.log.say("auto", &format!("HEARD {verdict} {what}"));
+            }
+        }
         let over = *self.auto.over_at.get_or_insert(now);
         if now.duration_since(over) >= AUTO_LINGER {
             self.log.say("auto", "the tour is over: leaving");
@@ -1930,6 +2015,24 @@ impl Bot {
         println!("{line}");
     }
 
+    /// Notes what the host sends of its world.
+    fn hear(&mut self, s: &Session, world: Option<WorldState>, now: Instant) {
+        self.heard.ents(s.take_ents(), now);
+        self.heard.props(s.take_props());
+        self.heard.hazards(s.take_hazards());
+        for line in self.heard.doors(s.take_doors()) {
+            self.log.info("heard", &line);
+        }
+        if let Some(w) = world {
+            self.heard.rain = w.rain;
+            self.heard.wind = w.wind;
+        }
+        if now.duration_since(self.last_heard) >= heard::SAY_EVERY {
+            self.last_heard = now;
+            self.log.info("heard", &self.heard.line());
+        }
+    }
+
     /// One frame. `dt` is the time since the last one.
     fn tick(&mut self, now: Instant, dt: f32) {
         if let Some(until) = self.frozen_until {
@@ -1945,6 +2048,9 @@ impl Bot {
         self.drain(&s);
         self.bring_tick(&s, now);
         let view = s.view();
+        if !s.hosting() {
+            self.hear(&s, view.partner.as_ref().and_then(|p| p.world), now);
+        }
         let stats = s.stats();
 
         match &view.status {
@@ -2003,9 +2109,9 @@ impl Bot {
                 hour: (t / 3600) as u8,
                 minute: (t / 60 % 60) as u8,
                 second: (t % 60) as u8,
-                weather: None,
+                weather: self.weather.map(|w| (w, w, 1.0)),
                 rules: self.rules,
-                crowd: self.crowd.on,
+                crowd: self.crowd.on || self.replay.is_some(),
                 rain: self.rain,
                 wind: self.wind,
                 wind_dir: self.wind_dir,
@@ -2021,6 +2127,7 @@ impl Bot {
 
         let connected = view.status == Status::Connected;
         self.crowd_tick(&s, now, connected);
+        self.replay_tick(&s, now, connected);
         self.mission_tick(&s, now, connected);
         self.props_tick(&s, now, connected);
         self.hazards_tick(&s, now, connected);
@@ -2312,6 +2419,7 @@ options:
   --car HEX                 the car drive mode uses (default: the last one you were in)
   --time HH:MM              when hosting: the game clock it starts at (default 12:00)
   --crowd N                 when hosting: send N (1 to 48) fake people and cars as the host's street
+  --door HEX,X,Y,Z          hosting: the door the tour opens (a real one of the map)
   --log DIR                 where its log goes (default bot-logs, beside where it runs)
   --auto MINUTES            nobody at the keyboard: wait for the game, run the tour, quit
                             (exit 0 done, 3 link lost during it, 4 no game or not done in time)
@@ -2350,6 +2458,7 @@ fn parse_args(args: &[String]) -> Result<Settings, String> {
         car: None,
         time: (12, 0),
         log_dir: PathBuf::from("bot-logs"),
+        door: None,
         punch: None,
         crowd: None,
         auto: None,
@@ -2363,6 +2472,7 @@ fn parse_args(args: &[String]) -> Result<Settings, String> {
             "--code" => set.code = clean_code(&value()?),
             "--mode" => set.mode = Mode::parse(&value()?).ok_or("--mode follow, circle, drive, mirror or still")?,
             "--car" => set.car = Some(parse_hex(&value()?).ok_or("--car needs a hex hash")?),
+            "--door" => set.door = Some(parse_door(&value()?).ok_or("--door needs HEX,X,Y,Z")?),
             "--time" => set.time = parse_time(&value()?).ok_or("--time HH:MM")?,
             "--log" => set.log_dir = PathBuf::from(value()?),
             "--crowd" => {
@@ -2598,6 +2708,7 @@ mod tests {
             code: String::new(),
             mode: Mode::Follow,
             car: None,
+            door: None,
             time: (12, 0),
             log_dir: std::env::temp_dir().join(format!("coop-bot-test-{dir}-{}", std::process::id())),
             punch: None,
@@ -2627,7 +2738,7 @@ mod tests {
             names,
             [
                 "crowd", "crowd dead", "crowd police", "mission start", "mission passed", "mission again", "mission failed", "explosion", "pickup", "crowd shooting", "car detail", "phoning", "fire", "door",
-                "weather", "crowd off", "done",
+                "weather", "crowd off", "street", "done",
             ]
         );
     }
@@ -2641,6 +2752,11 @@ mod tests {
         assert!(parse_cmd("cause flood").is_err());
         assert!(parse_cmd("cause").is_err());
         assert_eq!(parse_cmd("rain 0.8"), Ok(Cmd::Rain(Some(0.8))));
+        assert_eq!(parse_cmd("weather rain"), Ok(Cmd::Weather(Some(RAIN_WEATHER))));
+        assert_eq!(parse_cmd("weather off"), Ok(Cmd::Weather(None)));
+        assert_eq!(parse_door("00000000000000ff,-1.5,2,3.25"), Some((0xff, [-1.5, 2.0, 3.25])));
+        assert_eq!(parse_door("0,1,2,3"), None);
+        assert_eq!(parse_door("ff,1,2"), None);
         assert_eq!(parse_cmd("rain off"), Ok(Cmd::Rain(None)));
         assert!(parse_cmd("rain 2").is_err());
         assert_eq!(parse_cmd("wind 12 90"), Ok(Cmd::Wind(Some((12.0, Some(90.0))))));

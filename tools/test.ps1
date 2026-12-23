@@ -75,6 +75,9 @@ param(
     # With -Auto: the car model (hex) the bot drives in its fast-car step.
     # Default: test_car, else test_police, from the mod's settings.
     [string]$BotCar = "",
+    # -AutoGuest: a real door for the bot to open, "HEX,X,Y,Z". Default: the
+    # last one a host run sent (the bot's logs), if there is one.
+    [string]$BotDoor = "",
     # With -Auto: don't press Enter in the game's window while it loads.
     [switch]$NoEnter,
     # The unattended phone probe (implies -Install).
@@ -373,8 +376,8 @@ if ($Auto) {
         $askFile = Join-Path $dataDir "autotest.txt"
         $resultFile = Join-Path $dataDir "autotest-result.txt"
         Remove-Item -Path $resultFile -ErrorAction SilentlyContinue
-        $ask = @("world_minutes $WorldMinutes", "join_minutes $WorldMinutes", "minutes $AutoMinutes", "run objects booms on", "run objects fires on")
-        if ($AutoGuest) { $ask += @("join 127.0.0.1:$port", "run crowd on", "run objects on", "run doors on", "run sync air on") }
+        $ask = @("world_minutes $WorldMinutes", "join_minutes $WorldMinutes", "minutes $AutoMinutes", "run objects booms on", "run objects fires on", "run crowd on", "run objects on", "run doors on", "run sync air on")
+        if ($AutoGuest) { $ask += "join 127.0.0.1:$port" }
         Set-Content -Path $askFile -Value $ask -Encoding ascii
         # The test turns switches on and may join an address, and the mod keeps
         # both (extras.txt, settings.txt): the files are put back (or removed,
@@ -395,6 +398,16 @@ if ($Auto) {
         $botArgs = $verb + @("--auto", "$AutoMinutes", "--log", "`"$botLogs`"")
         if ($set["code"]) { $botArgs += @("--code", "`"$($set["code"])`"") }
         if ($car) { $botArgs += @("--car", $car) }
+        if ($AutoGuest) {
+            $door = $BotDoor
+            if (-not $door) {
+                foreach ($l in (Get-ChildItem -Path $botLogs -Filter "coop-bot-*.log" -ErrorAction SilentlyContinue | Sort-Object LastWriteTime -Descending)) {
+                    $hit = Select-String -Path $l.FullName -Pattern 'a door: model ([0-9a-f]{16}) at \((-?[\d.]+), (-?[\d.]+), (-?[\d.]+)\)' | Select-Object -First 1
+                    if ($hit) { $door = ($hit.Matches[0].Groups[1..4] | ForEach-Object { $_.Value }) -join ","; break }
+                }
+            }
+            if ($door) { $botArgs += @("--door", $door); Write-Host "  the bot opens the door $door" }
+        }
         $started = Get-Date
         $botProc = Start-Process -FilePath $botExe -ArgumentList $botArgs -WorkingDirectory $root -NoNewWindow -PassThru `
             -RedirectStandardInput $noInput -RedirectStandardOutput (Join-Path $botLogs "auto-bot-console.txt") -RedirectStandardError (Join-Path $botLogs "auto-bot-errors.txt")
@@ -485,6 +498,16 @@ if ($Auto) {
                 $note = "{0} passed, {1} warned, {2} skipped, {3} failed; bot exit {4}" -f $n["PASS"], $n["WARN"], $n["SKIP"], $n["FAIL"], $botCode
                 $verdict = if (@($lines | Where-Object { $_ -eq "result PASS" }).Count -gt 0) { "PASS" } else { "FAIL" }
                 Add-Result "auto" $verdict $note
+                # What the bot, as the guest, heard of this game's world.
+                if ($autoBotLog -and -not $AutoGuest) {
+                    $heard = @(Select-String -Path $autoBotLog.FullName -CaseSensitive -Pattern 'HEARD (PASS|WARN|FAIL) (.*)$' | ForEach-Object { $_.Matches[0] })
+                    foreach ($h in $heard) {
+                        $c = @{ PASS = "Green"; WARN = "Yellow"; FAIL = "Red" }[$h.Groups[1].Value]
+                        Write-Host ("  [{0}] {1}" -f $h.Groups[1].Value, $h.Groups[2].Value) -ForegroundColor $c
+                    }
+                    $bad = @($heard | Where-Object { $_.Groups[1].Value -eq "FAIL" }).Count
+                    Add-Result "sent" $(if ($heard.Count -gt 0 -and $bad -eq 0) { "PASS" } else { "FAIL" }) "the host's world as the bot heard it: $($heard.Count) parts, $bad failed"
+                }
                 $logLine = $lines | Where-Object { $_ -match '^log (.+)$' } | Select-Object -First 1
                 if ($logLine -and $logLine -match '^log (.+)$' -and (Test-Path $Matches[1])) { $Log = $Matches[1] } else { $LatestLog = $true }
             }

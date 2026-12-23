@@ -634,6 +634,7 @@ impl Doors {
     pub fn world_seen(&self, w: &mut crate::autotest::World) {
         w.doors_heard = self.counts.taken;
         w.doors_matched = self.counts.matched;
+        w.doors_set = self.counts.locks + self.counts.ratios;
     }
 
     fn active(&self) -> bool {
