@@ -16,6 +16,10 @@
 //! - `limp`: knocks this player out in four ways, [`LIMP_FOR`] each, and logs
 //!   whether the game counts it as a knock-out and answers with a scene, a
 //!   fade or a respawn. Stops at the first that does.
+//! - `limp died`: kills this player, brings them back as the mod does when a
+//!   hit kills them, kneels, and knocks them out after a delay ([`DIED_DELAYS`]).
+//!   Switch the revive rule off first (`rule revive off`), or going down
+//!   does it too.
 //! - `native <hash> [arg...]`: any native of this build, with `me`, `car`,
 //!   `ped` (the nearest other ped), `here` (this player's place), `i:N`,
 //!   `f:X`, `b:0|1`, `h:HEX` (a 32-bit hash) or `q:HEX` (64 bits) as
@@ -59,7 +63,7 @@ pub(crate) enum Job {
     Clothes,
     Native { hash: u64, args: Vec<Arg> },
     Auto,
-    Limp,
+    Limp { died: bool },
     Stop,
 }
 
@@ -73,6 +77,8 @@ pub(crate) enum Step {
     /// This player knocked out: `permanent`, and with ped flag 378 set (the
     /// game's scripts set it before they knock the player out themselves).
     Limp { permanent: bool, flag: bool },
+    /// Killed, brought back at once, knocked out this long after.
+    Died { delay: Duration },
     /// On their feet again for a while.
     Rest(Duration),
     Summary,
@@ -92,6 +98,18 @@ pub(crate) fn limp_plan() -> Vec<Step> {
         .collect()
 }
 
+/// How long after being brought back `probe limp died` knocks out, in ms: the
+/// respawn seen on 2026-12-23 came with none, so that is tried last.
+const DIED_DELAYS: [u64; 4] = [3000, 1000, 300, 0];
+
+/// The steps of `probe limp died`.
+pub(crate) fn died_plan() -> Vec<Step> {
+    DIED_DELAYS
+        .into_iter()
+        .flat_map(|ms| [Step::Died { delay: Duration::from_millis(ms) }, Step::Rest(Duration::from_secs(5))])
+        .collect()
+}
+
 /// What one way of `probe limp` showed.
 #[derive(Default)]
 struct Limp {
@@ -102,6 +120,33 @@ struct Limp {
     limp: u32,
     counted: u32,
     scene: bool,
+    /// `limp died`: killed and brought back then.
+    back: Option<Instant>,
+    tries: u32,
+}
+
+impl Limp {
+    /// Reads and logs this frame: whether the player was respawned.
+    fn sample(&mut self, m: &Mod, me: Guid, after: Duration) -> bool {
+        let s = (world::is_ragdoll(m, me), world::is_knocked_out(m, me), world::watching_scene(m));
+        self.samples += 1;
+        self.limp += u32::from(s.0);
+        self.counted += u32::from(s.1);
+        self.scene |= s.2;
+        if self.state != Some(s) {
+            self.state = Some(s);
+            dlog!(Info, "probe", "limp: after {:.2} s: ragdoll {}, counted as knocked out {}, scene or fade {}", after.as_secs_f32(), s.0, s.1, s.2);
+        }
+        self.moved(m, me) > 50.0
+    }
+
+    fn moved(&self, m: &Mod, me: Guid) -> f32 {
+        self.from.zip(world::coords(m, me)).map_or(0.0, |(a, b)| world::flat_distance(a, b))
+    }
+
+    fn result(&self, m: &Mod, me: Guid, what: &str, after: Duration) {
+        dlog!(Info, "probe", "limp result: {what}: ragdoll {}/{n}, counted as knocked out {}/{n}, scene or fade {}, moved {:.1} m, {:.1} s", self.limp, self.counted, self.scene, self.moved(m, me), after.as_secs_f32(), n = self.samples);
+    }
 }
 
 /// How long each traffic window counts new vehicles.
@@ -161,7 +206,7 @@ pub struct Probe {
     auto: Option<Auto>,
 }
 
-const USAGE: &str = "probe auto | probe limp | probe stop | probe traffic off [a b] | probe traffic on | probe generators off|on [radius] | probe clothes | probe native <hash> [me|car|ped|here|i:N|f:X|b:0|1|h:HEX|q:HEX ...]";
+const USAGE: &str = "probe auto | probe limp [died] | probe stop | probe traffic off [a b] | probe traffic on | probe generators off|on [radius] | probe clothes | probe native <hash> [me|car|ped|here|i:N|f:X|b:0|1|h:HEX|q:HEX ...]";
 
 fn hex(s: &str) -> Option<u64> {
     u64::from_str_radix(s.trim_start_matches("0x"), 16).ok()
@@ -210,7 +255,8 @@ pub(crate) fn parse(words: &[&str]) -> Result<Job, String> {
         },
         ["clothes"] => Job::Clothes,
         ["auto"] => Job::Auto,
-        ["limp"] => Job::Limp,
+        ["limp"] => Job::Limp { died: false },
+        ["limp", "died"] => Job::Limp { died: true },
         ["stop"] | ["auto", "stop"] => Job::Stop,
         ["native", h, args @ ..] => Job::Native {
             hash: hex(h).ok_or("native <hash in hex> [args]")?,
@@ -323,22 +369,57 @@ impl Probe {
                     l.last = Some(now);
                     world::knock_out(m, me, 5000, permanent);
                 }
-                let s = (world::is_ragdoll(m, me), world::is_knocked_out(m, me), world::watching_scene(m));
-                l.samples += 1;
-                l.limp += u32::from(s.0);
-                l.counted += u32::from(s.1);
-                l.scene |= s.2;
                 let after = now.duration_since(entered);
-                if l.state != Some(s) {
-                    l.state = Some(s);
-                    dlog!(Info, "probe", "limp: after {:.2} s: ragdoll {}, counted as knocked out {}, scene or fade {}", after.as_secs_f32(), s.0, s.1, s.2);
-                }
-                let moved = l.from.zip(world::coords(m, me)).map_or(0.0, |(a, b)| world::flat_distance(a, b));
-                let respawned = moved > 50.0;
+                let respawned = l.sample(m, me, after);
                 let over = after >= LIMP_FOR || respawned;
                 if over {
-                    dlog!(Info, "probe", "limp result: permanent {permanent}, flag 378 {flag}: ragdoll {}/{n}, counted as knocked out {}/{n}, scene or fade {}, moved {moved:.1} m, {:.1} s", l.limp, l.counted, l.scene, after.as_secs_f32(), n = l.samples);
+                    l.result(m, me, &format!("permanent {permanent}, flag 378 {flag}"), after);
                     call(m, n::SET_PED_CONFIG_FLAG, &Args::new().guid(me).int(378).bool(false));
+                    world::stop(m, me);
+                    debug::flush();
+                }
+                if respawned || (over && l.scene) {
+                    dlog!(Info, "probe", "limp done: stopped there, the game answered with a scene");
+                    return false;
+                }
+                over
+            }
+            Step::Died { delay } => {
+                if first {
+                    a.limp = Limp { from: world::coords(m, me), ..Limp::default() };
+                    dlog!(Info, "probe", "limp {}/{total}: killed, knocked out {} ms after being brought back", a.at + 1, delay.as_millis());
+                    debug::flush();
+                    world::set_health(m, me, 0);
+                    return true;
+                }
+                let l = &mut a.limp;
+                let after = now.duration_since(entered);
+                let Some(back) = l.back else {
+                    if world::is_dead(m, me)
+                        && let Some(at) = world::coords(m, me)
+                    {
+                        l.tries += 1;
+                        world::resurrect(m, at, world::heading(m, me).unwrap_or(0.0));
+                        if !world::is_dead(m, me) {
+                            l.back = Some(now);
+                            world::duck(m, me, 5000);
+                            dlog!(Info, "probe", "limp: back after {:.2} s, try {}", after.as_secs_f32(), l.tries);
+                        }
+                    }
+                    if l.back.is_none() && after > Duration::from_secs(5) {
+                        dlog!(Info, "probe", "limp done: not killed, or not brought back ({} tries)", l.tries);
+                        return false;
+                    }
+                    return true;
+                };
+                if now.duration_since(back) >= delay && l.last.is_none_or(|t| now.duration_since(t) >= LIMP_AGAIN) {
+                    l.last = Some(now);
+                    world::knock_out(m, me, 5000, false);
+                }
+                let respawned = l.sample(m, me, after);
+                let over = after >= LIMP_FOR + delay || respawned;
+                if over {
+                    l.result(m, me, &format!("killed, out {} ms after", delay.as_millis()), after);
                     world::stop(m, me);
                     debug::flush();
                 }
@@ -417,8 +498,12 @@ impl Probe {
                 let model = world::model_of(m, other).map_or("?".into(), |h| format!("{h:016x}"));
                 format!("this player's inventory {mine:#x?}; nearest ped {other} (model {model}) inventory {theirs:#x?}")
             }
-            Job::Auto | Job::Limp => {
-                let steps = if *job == Job::Limp { limp_plan() } else { plan() };
+            Job::Auto | Job::Limp { .. } => {
+                let steps = match job {
+                    Job::Limp { died: true } => died_plan(),
+                    Job::Limp { died: false } => limp_plan(),
+                    _ => plan(),
+                };
                 self.auto = Some(Auto {
                     steps,
                     at: 0,
@@ -430,7 +515,7 @@ impl Probe {
                     lines: Vec::new(),
                     limp: Limp::default(),
                 });
-                if *job == Job::Limp {
+                if matches!(job, Job::Limp { .. }) {
                     return "limp test started (about 85 s): stay on foot".into();
                 }
                 format!(
@@ -568,7 +653,10 @@ mod tests {
         let steps = limp_plan();
         assert_eq!(steps.first(), Some(&Step::Limp { permanent: true, flag: true }));
         assert_eq!(steps[steps.len() - 2], Step::Limp { permanent: false, flag: false });
-        assert_eq!(parse(&["limp"]), Ok(Job::Limp));
+        assert_eq!(parse(&["limp"]), Ok(Job::Limp { died: false }));
+        assert_eq!(parse(&["limp", "died"]), Ok(Job::Limp { died: true }));
+        assert_eq!(died_plan().first(), Some(&Step::Died { delay: Duration::from_secs(3) }));
+        assert_eq!(died_plan()[6], Step::Died { delay: Duration::ZERO });
         assert!(LIMP_FOR > Duration::from_secs(13));
     }
 
