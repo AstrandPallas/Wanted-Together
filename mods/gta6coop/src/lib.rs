@@ -6,9 +6,10 @@
 //! leave`, `mod coop role jason|lucia|auto`, `mod coop tp`, `mod coop`
 //! for the status. F7 opens the same as a menu.
 //!
-//! Under ViceHook (VODKA and other larp forks; the file is then
-//! `gta6coop.asi`) there is no console: the menu (F1 there; F7 under larp) does all of it, with
-//! fields to type the address, name and code into. See `vicehook.rs`.
+//! On VODKA there is no console and no mod table: the mod finds the game's
+//! natives itself (`host/mod.rs`), needs no other mod, and the menu (F1
+//! there) does all of it, with fields to type the address, name and code
+//! into.
 //!
 //! For testing: every game session writes a detailed log (`mod coop log`),
 //! F8 (or `mod coop mark <note>`) marks a moment in both players' logs, and
@@ -53,7 +54,7 @@ mod summary;
 mod sync;
 mod team;
 mod together;
-mod vicehook;
+mod host;
 mod weather_names;
 mod wheel;
 mod world;
@@ -93,13 +94,11 @@ const QUIET_AFTER: Duration = Duration::from_secs(2);
 
 /// Who reads the link, and how long the partner may be silent.
 ///
-/// Under ViceHook the game reads it once a frame: a thread of ours would
-/// outlive the plugin on hot reload (Insert), and Windows would hang
-/// waiting for it in DllMain. The game stops our frames on loading
-/// screens (a story load can take over a minute), so the partner is given
-/// two minutes before the link gives up.
+/// On VODKA the game reads it once a frame, as it always has there. The game
+/// stops our frames on loading screens (a story load can take over a
+/// minute), so the partner is given two minutes before the link gives up.
 fn link() -> (Drive, Timing) {
-    if vicehook::active() {
+    if host::active() {
         (Drive::Polled, Timing { peer_timeout: Duration::from_secs(120), give_up: Duration::from_secs(120), ..Timing::default() })
     } else {
         (Drive::Thread, Timing::default())
@@ -186,6 +185,9 @@ fn coop() -> MutexGuard<'static, Option<Coop>> {
 }
 
 fn main(m: Mod) {
+    if !host::may_start() {
+        return;
+    }
     let settings = Settings::load(&m);
     let path = debug::open(&m, settings.log_level);
     debug::install_panic_hook();
@@ -242,7 +244,7 @@ fn main(m: Mod) {
     m.log(&format!(
         "Wanted Together loaded: {} for the menu{}. Log: {}",
         key_name(menu_key),
-        if vicehook::active() { "" } else { ", or `mod coop` in the console" },
+        if host::active() { "" } else { ", or `mod coop` in the console" },
         path.map_or_else(|| "(none: see above)".into(), |p| p.display().to_string())
     ));
 
@@ -504,23 +506,27 @@ fn auto_frame(m: &Mod, c: &mut Coop) {
     c.auto_wants.extend(wants);
 }
 
-/// Every native this mod uses, looked up once in this game build. Takes
-/// the mod's state from the caller: it runs inside a frame, which already
-/// holds the lock (taking it again here would hang the game).
-fn check_natives(m: &Mod, c: &Coop) {
-    let mut all: Vec<(&str, u64)> = world::NATIVES.to_vec();
+/// Every native this mod uses, by name and id.
+fn natives_used(features: &feature::Features) -> Vec<(&'static str, u64)> {
+    let mut all: Vec<(&'static str, u64)> = world::NATIVES.to_vec();
     all.extend_from_slice(sync::NATIVES);
     all.extend_from_slice(phone::NATIVES);
     all.extend_from_slice(glass::NATIVES);
     all.extend_from_slice(moves::NATIVES);
-    for f in c.features.all_ref() {
+    for f in features.all_ref() {
         all.extend_from_slice(f.natives());
     }
     all.sort_unstable();
     all.dedup();
+    all
+}
+
+/// Every native this mod uses, looked up once in this game build. Takes
+/// the mod's state from the caller: it runs inside a frame, which already
+/// holds the lock (taking it again here would hang the game).
+fn check_natives(m: &Mod, c: &Coop) {
+    let all = natives_used(&c.features);
     let missing: Vec<&str> = all.iter().filter(|(_, hash)| !m.native_exists(*hash)).map(|(name, _)| *name).collect();
-    // ViceHook makes peds and cars itself (`spawnPed` / `spawnVehicle`).
-    let missing: Vec<&str> = missing.into_iter().filter(|n| !(vicehook::active() && matches!(*n, "CREATE_PED" | "CREATE_VEHICLE"))).collect();
     if missing.is_empty() {
         dlog!(Info, "native", "all {} natives the mod uses are in this game build", all.len());
     } else {
@@ -919,7 +925,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn outside_vicehook_the_link_has_its_own_thread() {
+    fn on_larp_the_link_has_its_own_thread() {
         assert_eq!(link().0, Drive::Thread);
     }
 

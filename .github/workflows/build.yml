@@ -91,7 +91,7 @@ jobs:
       - name: Build release
         run: cargo build --release -p gta6coop -p coop-bot
 
-      # The DLL is the mod; ViceHook loads it under the name gta6coop.asi.
+      # The DLL is the mod, for VODKA and Larp alike.
       # A release is named after its version, any other build after its commit.
       - name: Package
         id: package
@@ -105,7 +105,7 @@ jobs:
           }
           $dir = "dist\$name"
           New-Item -ItemType Directory -Force $dir | Out-Null
-          Copy-Item target\release\gta6coop.dll "$dir\gta6coop.asi"
+          Copy-Item target\release\gta6coop.dll "$dir\gta6coop.dll"
           Copy-Item target\release\gta6coop.pdb "$dir\gta6coop.pdb"
           Copy-Item target\release\coop-bot.exe "$dir\coop-bot.exe"
           Copy-Item README.md, LICENSE "$dir\"

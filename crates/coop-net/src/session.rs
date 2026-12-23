@@ -229,7 +229,7 @@ pub struct View {
 pub enum Drive {
     /// A thread of the session's own, which answers even while the game is
     /// on a loading screen. Not for a plugin host that unloads DLLs without
-    /// letting their threads finish (ViceHook's hot reload).
+    /// letting their threads finish (a hot reload).
     Thread,
     /// The game: [`Session::poll`] once a frame reads what arrived and keeps
     /// the link up. No thread.

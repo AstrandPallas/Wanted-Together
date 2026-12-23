@@ -6,7 +6,7 @@
 
 use std::sync::OnceLock;
 
-/// RGBA pixels, `w` by `h`, opaque.
+/// RGBA pixels, `w` by `h`.
 pub struct Canvas {
     pub w: usize,
     pub h: usize,
@@ -27,6 +27,11 @@ impl Canvas {
         Canvas { w, h, px }
     }
 
+    /// A canvas with nothing on it, to be laid over something else.
+    pub fn clear(w: usize, h: usize) -> Self {
+        Canvas { w, h, px: vec![0; w * h * 4] }
+    }
+
     /// Lays `rgba` over the pixel at (`x`, `y`), `cover` of it (0..1)
     /// times the colour's own alpha.
     fn blend(&mut self, x: usize, y: usize, rgba: u32, cover: f32) {
@@ -35,10 +40,14 @@ impl Canvas {
         if a <= 0.0 || x >= self.w || y >= self.h {
             return;
         }
-        let p = &mut self.px[(y * self.w + x) * 4..][..3];
+        let p = &mut self.px[(y * self.w + x) * 4..][..4];
+        // What is under it counts by its own alpha.
+        let under = f32::from(p[3]) / 255.0 * (1.0 - a);
+        let all = a + under;
         for i in 0..3 {
-            p[i] = (f32::from(p[i]) * (1.0 - a) + f32::from(c[i]) * a).round() as u8;
+            p[i] = ((f32::from(p[i]) * under + f32::from(c[i]) * a) / all).round() as u8;
         }
+        p[3] = (all * 255.0).round() as u8;
     }
 
     /// Fills the polygon with corners `pts` (x, y pairs, pixels), smoothed
@@ -215,7 +224,7 @@ struct Glyph {
 
 /// Glyphs of one font, as `tools/make_phone_font.py` writes them.
 pub struct Font {
-    em: u16,
+    pub em: u16,
     line: u16,
     /// Sorted by code point.
     glyphs: Vec<Glyph>,

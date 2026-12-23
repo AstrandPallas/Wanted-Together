@@ -1,6 +1,6 @@
 //! Where your partner is, at a glance: a blue blip with their name on the
 //! map, a blip on the waypoint they set (this game has no native to set
-//! yours), their name and distance over their head (ViceHook only: larp
+//! yours), their name and distance over their head (VODKA only: larp
 //! cannot draw text at a point), and a small panel top right with name,
 //! distance, direction, health, stars and what to press.
 
@@ -11,7 +11,7 @@ use larp_mod_api::panel::{Panel, Surface};
 use larp_mod_api::{Guid, Mod, Tone, Vector3};
 
 use crate::debug::dlog;
-use crate::{vicehook, world};
+use crate::{host, world};
 
 /// How often the blips move and the panel is redrawn.
 const BLIP_EVERY: Duration = Duration::from_millis(100);
@@ -151,7 +151,7 @@ impl Hud {
 
     /// Their name and distance over their head, when they are on screen.
     fn name_tag(&self, m: &Mod, info: &Info, them: &PlayerState, at: Vector3) {
-        if !vicehook::active() || them.scene {
+        if !host::active() || them.scene {
             return;
         }
         let Some(ped) = info.stand_in else { return };
@@ -164,7 +164,7 @@ impl Hud {
         let down = them.has(flags::DOWNED);
         let text = if down { format!("{} - DOWN", info.name) } else { format!("{}  {}", info.name, distance_text(gap)) };
         let colour = if down { 0xEC60_60FF } else { 0x7EC8_FFFF };
-        vicehook::label(&text, x, y - 0.03, 1.0, colour);
+        host::label(&text, x, y - 0.03, 1.0, colour);
     }
 
     fn panel(&mut self, m: &Mod, info: &Info, them: &PlayerState, at: Vector3) {

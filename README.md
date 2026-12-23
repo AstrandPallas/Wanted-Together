@@ -65,22 +65,24 @@ Both players need the **same version**. Download the latest zip from [Releases](
 
 ### Install on VODKA
 
-1. Install [ViceHook](https://github.com/ACDevkit/vicehook) if you don't have it. The simplest way is Kerosene's `install.bat` (the `-larp` zip). By hand, put `xinput1_4.dll` beside `vodka.exe` and `ViceHook.dll` in the `mods` folder.
-2. Copy `gta6coop.asi` into that same `mods` folder. Add `gta6coop.pdb` too if you want readable crash reports.
+No other mod is needed.
+
+1. Copy `gta6coop.dll` into the `mods` folder beside `vodka.exe` (make the folder if it isn't there). Add `gta6coop.pdb` too if you want readable crash reports.
+2. **Coming from 0.4.1 or older?** Delete the old `gta6coop.asi` from `mods` and `plugins`. Your settings are kept.
 3. Press **Play** in the VODKA launcher and load your story save.
 
 ```
-VODKA\xinput1_4.dll
-VODKA\mods\ViceHook.dll
-VODKA\mods\gta6coop.asi
+VODKA\mods\gta6coop.dll
 VODKA\mods\gta6coop\        (made by the mod: settings.txt and logs\)
 ```
 
-**With VISE**, the mod goes in `VODKA\plugins` instead, and its settings and logs in `VODKA\gta6coop`. See [The Co-op app on the phone](docs/guide.md#the-co-op-app-on-the-phone).
+You can keep ViceHook, VISE or Kerosene for your other mods: Wanted Together doesn't use them, with one exception. The **Co-op app on the in-game phone** is an extra that still needs [VISE](docs/guide.md#the-co-op-app-on-the-phone). Without it, the F1 menu does everything.
+
+Play in a window or borderless: the menu is drawn above the game, and exclusive full screen hides it.
 
 ### Install on Larp
 
-1. Rename `gta6coop.asi` to `gta6coop.dll` and copy it into your runner's mods folder, typically `bin\mods`.
+1. Copy `gta6coop.dll` into your runner's mods folder, typically `bin\mods`.
 2. Start Larp with mods enabled and load your story save.
 
 Don't join a SixM server at the same time: both mods would draw the same person.
@@ -126,7 +128,7 @@ You need Windows, [Rust](https://rustup.rs) 1.88 or newer, and the Visual Studio
 cargo build --release -p gta6coop
 ```
 
-The mod is `target\release\gta6coop.dll`. For VODKA, rename it to `gta6coop.asi`. [Development and testing](docs/development.md) covers the tests, the bot, the logs and releases.
+The mod is `target\release\gta6coop.dll`, for VODKA and Larp alike. [Development and testing](docs/development.md) covers the tests, the bot, the logs and releases.
 
 ## More to read
 

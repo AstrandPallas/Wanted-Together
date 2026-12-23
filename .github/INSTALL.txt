@@ -2,7 +2,7 @@ Wanted Together: story co-op for Larp and VODKA
 ==============================================
 
 What is in this zip
-- gta6coop.asi   the mod (it keeps its old name, so it replaces older versions)
+- gta6coop.dll   the mod
 - gta6coop.pdb   line tables, so a crash in the log names the file and line
 - coop-bot.exe   a fake second player, for trying the mod alone
 - README.md      installing, hosting, joining and keys (the full guide and
@@ -11,8 +11,10 @@ What is in this zip
 
 Install (both players)
 1. Close the game.
-2. Install ViceHook if you don't have it yet (see README.md, "Install on VODKA").
-3. Copy gta6coop.asi (and gta6coop.pdb beside it) into VODKA's "mods" folder.
+2. Delete an older gta6coop.asi from VODKA's "mods" and "plugins" folders, if
+   there is one. Your settings are kept.
+3. Copy gta6coop.dll (and gta6coop.pdb beside it) into the "mods" folder beside
+   vodka.exe. No other mod is needed.
 4. Start the game. One player hosts, the other joins by address.
    Over the internet the host forwards the UDP port (see README.md).
 

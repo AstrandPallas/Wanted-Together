@@ -1,0 +1,493 @@
+//! Running the mod in the game without any other mod (VODKA and other
+//! runners that load a mod's DLL and nothing more).
+//!
+//! The mod itself is written against larp's mod table ([`Api`]). Where the
+//! runner hands one over (`larp_mod_main`), that is used and nothing here
+//! runs. VODKA hands over none, so here the table is made: the game's
+//! natives, found in its memory ([`image`]) and called on its script thread
+//! once a frame ([`run`]), keys and controllers ([`input`]), and panels,
+//! names and notices in windows above the game's ([`overlay`]).
+//!
+//! Until 0.4.1 this came from ViceHook (MIT,
+//! https://github.com/ACDevkit/vicehook), which worked much of it out; see
+//! ATTRIBUTION.md. No file of it is needed, and it may run beside us.
+
+mod checks;
+mod detour;
+mod guard;
+mod image;
+mod input;
+mod overlay;
+mod panels;
+mod run;
+mod win;
+
+use std::ffi::{CStr, CString, c_char, c_void};
+use std::io::Write;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
+use std::time::Instant;
+
+use larp_mod_api::{Api, CommandFn, RawPad, RawRow, ScriptStartFn, TickFn, VERSION};
+
+pub use checks::{door_can_be_asked, free_holds};
+pub use input::{pad_seen, set_game_pad};
+pub use run::may_start;
+
+use overlay::{Card, Look};
+use panels::{OwnedPanel, OwnedRow, OwnedSpan, panel_ops, panel_size, phone_app_layout};
+
+static ACTIVE: AtomicBool = AtomicBool::new(false);
+static MODULE: AtomicUsize = AtomicUsize::new(0);
+static LOADED_AT: OnceLock<Instant> = OnceLock::new();
+static TICKS_RUN: AtomicU64 = AtomicU64::new(0);
+
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn cstring(s: &str) -> CString {
+    CString::new(s.replace('\0', " ")).unwrap_or_default()
+}
+
+/// Whether the mod runs on this host, not on a runner's own mod table.
+pub fn active() -> bool {
+    ACTIVE.load(Ordering::Relaxed)
+}
+
+fn go_active() {
+    bring_settings();
+    ACTIVE.store(true, Ordering::Release);
+}
+
+/// Where the game's image is loaded (its RVAs are offsets from here).
+pub fn game_base() -> Option<usize> {
+    run::image().map(|i| i.base)
+}
+
+/// "game build 1794606036, 6820 natives", for the log.
+pub fn describe() -> Option<String> {
+    let i = run::image().filter(|_| active())?;
+    Some(format!("game build {}, {} natives", i.build, run::natives_found()))
+}
+
+/// Has `watcher` told of each call a game script makes to native `id`. False
+/// when it can't be. Call from the tick.
+pub fn watch_native(id: u64, watcher: run::NativeWatcher) -> bool {
+    active() && run::watch(id, watcher)
+}
+
+// ---- Loading ----------------------------------------------------------------
+
+/// The Windows loader's call.
+#[unsafe(no_mangle)]
+pub extern "system" fn DllMain(module: win::Module, reason: u32, _reserved: *mut c_void) -> i32 {
+    const PROCESS_ATTACH: u32 = 1;
+    if reason == PROCESS_ATTACH {
+        let _ = LOADED_AT.set(Instant::now());
+        MODULE.store(module as usize, Ordering::Relaxed);
+        pin(module);
+        run::start();
+    }
+    1
+}
+
+/// Keeps this DLL loaded for good: the game's code jumps into it.
+fn pin(module: win::Module) {
+    const PIN: u32 = 1;
+    const FROM_ADDRESS: u32 = 4;
+    let mut out = std::ptr::null_mut();
+    // SAFETY: an address in this module, and a handle to fill.
+    unsafe { win::GetModuleHandleExW(PIN | FROM_ADDRESS, module as *const u16, &mut out) };
+}
+
+fn our_module() -> win::Module {
+    MODULE.load(Ordering::Relaxed) as win::Module
+}
+
+// ---- Files ------------------------------------------------------------------
+
+/// `gta6coop` beside our DLL (`VODKA\mods\gta6coop`).
+pub fn data_folder() -> PathBuf {
+    let dir = home().unwrap_or_else(std::env::temp_dir).join("gta6coop");
+    let _ = std::fs::create_dir_all(&dir);
+    dir
+}
+
+/// The folder our DLL is in. ViceHook runs its plugins from copies in the
+/// temporary folder, which it empties: for one of those, ViceHook's own.
+fn home() -> Option<PathBuf> {
+    let ours = our_module();
+    if ours.is_null() {
+        return None;
+    }
+    let ours = win::module_path(ours)?;
+    let vicehook = win::module("ViceHook.dll");
+    let from = if ours.starts_with(std::env::temp_dir()) && !vicehook.is_null() { win::module_path(vicehook)? } else { ours };
+    from.parent().map(PathBuf::from)
+}
+
+/// Takes over the settings of an older version, which kept them one folder
+/// up (as a plugin beside VISE's), when there are none here yet.
+fn bring_settings() {
+    const NAME: &str = "settings.txt";
+    let Some(home) = home() else { return };
+    let to = data_folder().join(NAME);
+    let Some(from) = home.parent().map(|p| p.join("gta6coop").join(NAME)) else { return };
+    if !to.exists() && from.is_file() {
+        match std::fs::copy(&from, &to) {
+            Ok(_) => say(&format!("your settings were taken over from {}", from.display())),
+            Err(e) => say(&format!("your settings in {} couldn't be copied: {e}", from.display())),
+        }
+    }
+}
+
+static LOG: Mutex<Option<std::fs::File>> = Mutex::new(None);
+
+fn open_log() {
+    *lock(&LOG) = std::fs::File::create(data_folder().join("host.log")).ok();
+}
+
+/// A line in `host.log`, if it is open.
+fn say(text: &str) {
+    if let Some(f) = lock(&LOG).as_mut() {
+        let _ = writeln!(f, "[{:9.3}] {text}", seconds());
+    }
+}
+
+// ---- The tick ---------------------------------------------------------------
+
+/// One frame of the mod: starts it the first time, then runs its ticks.
+fn round() {
+    static STARTED: AtomicBool = AtomicBool::new(false);
+    input::begin_tick();
+    if !STARTED.swap(true, Ordering::Relaxed) && std::panic::catch_unwind(|| crate::larp_mod_main(&API)).is_err() {
+        say("the mod failed to start (see its log)");
+    }
+    let ticks: Vec<(TickFn, usize)> = lock(&TICKS).clone();
+    for (f, user) in ticks {
+        f(user as *mut c_void);
+    }
+    overlay::show(cards());
+    TICKS_RUN.fetch_add(1, Ordering::Relaxed);
+}
+
+// ---- The table --------------------------------------------------------------
+
+static TICKS: Mutex<Vec<(TickFn, usize)>> = Mutex::new(Vec::new());
+
+fn text_of(p: *const c_char) -> String {
+    if p.is_null() {
+        return String::new();
+    }
+    // SAFETY: by the ABI, a NUL-ended string.
+    unsafe { CStr::from_ptr(p) }.to_string_lossy().into_owned()
+}
+
+extern "C" fn log(module: *const c_char, text: *const c_char) {
+    say(&format!("[{}] {}", text_of(module), text_of(text)));
+}
+
+extern "C" fn on_tick(tick: TickFn, user: *mut c_void) {
+    lock(&TICKS).push((tick, user as usize));
+}
+
+extern "C" fn native_exists(hash: u64) -> bool {
+    run::exists(hash)
+}
+
+extern "C" fn invoke(hash: u64, args: *const u64, count: u32, result: *mut u64) -> bool {
+    if count as usize > run::MAX_ARGS || (args.is_null() && count > 0) {
+        return false;
+    }
+    // SAFETY: `count` slots, by the ABI.
+    let args = if count == 0 { &[][..] } else { unsafe { std::slice::from_raw_parts(args, count as usize) } };
+    let Some(got) = run::invoke(hash, args) else { return false };
+    if !result.is_null() {
+        // SAFETY: four result slots, by the ABI.
+        unsafe { std::ptr::copy_nonoverlapping(got.as_ptr(), result, got.len()) };
+    }
+    true
+}
+
+extern "C" fn key_pressed(vk: u32) -> bool {
+    input::key_pressed(vk)
+}
+
+extern "C" fn key_down(vk: u32) -> bool {
+    input::key_down(vk)
+}
+
+extern "C" fn tick_count() -> u64 {
+    TICKS_RUN.load(Ordering::Relaxed)
+}
+
+extern "C" fn on_command(name: *const c_char, _: CommandFn, _: *mut c_void) {
+    say(&format!("`mod {}` is not available here (there is no console): use the co-op menu (F1 unless settings.txt says otherwise)", text_of(name)));
+}
+
+extern "C" fn reply(text: *const c_char) {
+    say(&text_of(text));
+}
+
+extern "C" fn notify(text: *const c_char, ms: u32) {
+    const DEFAULT_MS: u32 = 5000;
+    overlay::notice(&text_of(text), if ms == 0 { DEFAULT_MS } else { ms });
+}
+
+extern "C" fn capture_input(on: bool) {
+    input::capture(on);
+}
+
+extern "C" fn get_pad(out: *mut RawPad) -> bool {
+    let p = input::pad_now();
+    if !out.is_null() {
+        // SAFETY: the caller's RawPad.
+        unsafe { *out = p };
+    }
+    p.connected != 0
+}
+
+extern "C" fn pad_pressed(buttons: u32) -> bool {
+    input::pad_pressed(buttons)
+}
+
+extern "C" fn data_dir() -> *const c_char {
+    static DATA_DIR: OnceLock<CString> = OnceLock::new();
+    DATA_DIR.get_or_init(|| cstring(&data_folder().to_string_lossy())).as_ptr()
+}
+
+/// Never called: this DLL stays until the game ends, and then Windows
+/// takes everything down at once.
+extern "C" fn on_unload(_: TickFn, _: *mut c_void) {}
+
+extern "C" fn seconds() -> f64 {
+    LOADED_AT.get().map_or(0.0, |t| t.elapsed().as_secs_f64())
+}
+
+extern "C" fn on_script_start(_: ScriptStartFn, _: *mut c_void) {}
+
+extern "C" fn bare_content(_: bool) {}
+
+extern "C" fn want_text(on: bool) {
+    input::want_text(on);
+}
+
+extern "C" fn typed(out: *mut u32, max: u32) -> u32 {
+    let text = input::typed(max as usize);
+    // SAFETY: room for `max`, by the ABI, and no more than that taken.
+    unsafe { std::ptr::copy_nonoverlapping(text.as_ptr(), out, text.len()) };
+    text.len() as u32
+}
+
+// ---- Panels -----------------------------------------------------------------
+
+/// The menu, and the panel in the corner.
+static PANELS: Mutex<[Option<OwnedPanel>; 2]> = Mutex::new([None, None]);
+
+extern "C" fn show_panel(surface: u32, columns: u16, rows: *const RawRow, row_count: u32) -> bool {
+    if surface > 1 || (rows.is_null() && row_count > 0) || columns == 0 {
+        return false;
+    }
+    // SAFETY: `row_count` rows, each with `span_count` spans, by the ABI.
+    let rows = if row_count == 0 { &[][..] } else { unsafe { std::slice::from_raw_parts(rows, row_count as usize) } };
+    let owned = rows
+        .iter()
+        .map(|r| {
+            // SAFETY: as above.
+            let spans = if r.span_count == 0 || r.spans.is_null() { &[][..] } else { unsafe { std::slice::from_raw_parts(r.spans, r.span_count as usize) } };
+            let own = |s: &larp_mod_api::RawSpan| {
+                let text = text_of(s.text);
+                OwnedSpan { chars: text.chars().count(), text, column: s.column, tone: s.tone, rgb: s.rgb }
+            };
+            OwnedRow { spans: spans.iter().map(own).collect(), band: r.band, rgb: r.rgb, value: r.value }
+        })
+        .collect();
+    lock(&PANELS)[surface as usize] = Some(OwnedPanel { columns, rows: owned });
+    true
+}
+
+extern "C" fn hide_panel(surface: u32) {
+    if let Some(p) = lock(&PANELS).get_mut(surface as usize) {
+        *p = None;
+    }
+}
+
+/// Text placed on the screen for this frame only (a name over a head).
+struct Label {
+    text: String,
+    at: [f32; 2],
+    scale: f32,
+    rgba: u32,
+}
+
+static LABELS: Mutex<Vec<Label>> = Mutex::new(Vec::new());
+
+/// Draws `text` centred at (`x`, `y`) on screen (0 to 1) this frame, `scale`
+/// times the panel text size, in `rgba`. False on a runner's own table (it
+/// has no way to draw text at a point).
+pub fn label(text: &str, x: f32, y: f32, scale: f32, rgba: u32) -> bool {
+    /// More names than this at once can't be read anyway.
+    const AT_MOST: usize = 32;
+    if !active() {
+        return false;
+    }
+    let mut labels = lock(&LABELS);
+    let room = labels.len() < AT_MOST;
+    if room {
+        labels.push(Label { text: text.to_string(), at: [x, y], scale, rgba });
+    }
+    room
+}
+
+/// Where the menu is drawn as a phone app.
+struct InPhone {
+    /// The phone's screen: x, y, w, h as fractions of the window.
+    rect: [f32; 4],
+    /// The window's width over its height (for round corners and a square icon).
+    aspect: f32,
+    status: String,
+}
+
+/// The menu is drawn on the phone's screen instead of the left side.
+static IN_PHONE: Mutex<Option<InPhone>> = Mutex::new(None);
+
+/// Draws the menu surface on the phone's screen (`Some`: the screen, the
+/// window's width over its height, the status bar's words), or back on the
+/// left side (`None`). See `phone.rs`.
+pub fn menu_in_phone(at: Option<([f32; 4], f32, &str)>) {
+    *lock(&IN_PHONE) = at.map(|(rect, aspect, status)| InPhone { rect, aspect, status: status.to_string() });
+}
+
+/// The menu surface is drawn into the phone's picture (`menu_picture`)
+/// instead of on the screen. See `phone.rs`.
+static INTO_PICTURE: AtomicBool = AtomicBool::new(false);
+
+/// What the last picture of the menu drew, to make a new one only when
+/// something changed.
+static LAST_PICTURE: Mutex<Vec<panels::Op>> = Mutex::new(Vec::new());
+
+/// Draws the menu surface into the phone's picture (true), which keeps it
+/// off the screen, or back on the screen (false).
+pub fn menu_into_picture(on: bool) {
+    INTO_PICTURE.store(on, Ordering::Relaxed);
+    lock(&LAST_PICTURE).clear();
+}
+
+/// The menu as the phone app, drawn into a `w` by `h` RGBA picture, with
+/// `status` in its status bar; `None` when the menu isn't up or nothing
+/// changed since the last picture.
+pub fn menu_picture(w: usize, h: usize, status: &str) -> Option<Vec<u8>> {
+    let ops = {
+        let panels = lock(&PANELS);
+        let p = panels[0].as_ref()?;
+        phone_app_layout(p, [0.0, 0.0, 1.0, 1.0], w as f32 / h as f32, status, input::using_pad())
+    };
+    let mut last = lock(&LAST_PICTURE);
+    if *last == ops {
+        return None;
+    }
+    let px = panels::draw_picture(&ops, w, h);
+    *last = ops;
+    Some(px)
+}
+
+/// Whether the menu is on a page below its first (its title has a " > ").
+pub fn menu_nested() -> bool {
+    lock(&PANELS)[0].as_ref().is_some_and(|p| p.rows.iter().find(|r| r.band == 1).and_then(|r| r.spans.first()).is_some_and(|s| s.text.contains(" > ")))
+}
+
+/// What to show over the game after this tick.
+fn cards() -> Vec<Card> {
+    const MENU: u32 = 1;
+    const CORNER: u32 = 2;
+    const FIRST_LABEL: u32 = 100;
+    /// The menu's top left; the corner panel's right edge and top.
+    const MENU_AT: [f32; 2] = [0.015, 0.12];
+    const CORNER_AT: [f32; 2] = [0.985, 0.03];
+    let mut out: Vec<Card> = lock(&LABELS)
+        .drain(..)
+        .enumerate()
+        .map(|(i, l)| Card {
+            key: FIRST_LABEL + i as u32,
+            at: l.at,
+            look: Look::Text { text: l.text, size: panels::TEXT_H * l.scale, colour: l.rgba, boxed: false },
+        })
+        .collect();
+    let panels = lock(&PANELS);
+    let plain = |p: &OwnedPanel| Look::Drawing { size: panel_size(p).into(), ops: panel_ops(p) };
+    if let Some(p) = panels[0].as_ref().filter(|_| !INTO_PICTURE.load(Ordering::Relaxed)) {
+        out.push(match lock(&IN_PHONE).as_ref() {
+            Some(phone) => {
+                let [x, y, w, h] = phone.rect;
+                let ops = phone_app_layout(p, phone.rect, phone.aspect, &phone.status, input::using_pad());
+                Card { key: MENU, at: [x, y], look: Look::Drawing { size: [w, h], ops: panels::moved(ops, -x, -y) } }
+            }
+            None => Card { key: MENU, at: MENU_AT, look: plain(p) },
+        });
+    }
+    if let Some(p) = &panels[1] {
+        out.push(Card { key: CORNER, at: [CORNER_AT[0] - panel_size(p).0, CORNER_AT[1]], look: plain(p) });
+    }
+    out
+}
+
+static API: Api = Api {
+    size: std::mem::size_of::<Api>() as u32,
+    version: VERSION,
+    log,
+    on_tick,
+    invoke,
+    key_pressed,
+    key_down,
+    native_exists,
+    tick_count,
+    on_command,
+    reply,
+    show_panel,
+    hide_panel,
+    notify,
+    capture_input,
+    pad: get_pad,
+    pad_pressed,
+    data_dir,
+    on_unload,
+    seconds,
+    on_script_start,
+    bare_content,
+    want_text,
+    typed,
+};
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn without_the_game_nothing_is_called_or_drawn() {
+        assert!(!active());
+        assert!(!invoke(1, std::ptr::null(), 0, std::ptr::null_mut()));
+        assert!(!label("name", 0.5, 0.5, 1.0, 0xFFFF_FFFF));
+        assert!(describe().is_none());
+        assert!(game_base().is_none());
+    }
+
+    #[test]
+    fn panels_become_cards_where_they_belong() {
+        let panel = |columns: u16| OwnedPanel { columns, rows: vec![] };
+        *lock(&PANELS) = [Some(panel(46)), Some(panel(20))];
+        let both = cards();
+        assert_eq!(both.iter().map(|c| c.key).collect::<Vec<_>>(), [1, 2]);
+        assert_eq!(both[0].at, [0.015, 0.12]);
+        assert!((both[1].at[0] + 20.0 * 0.0064 - 0.985).abs() < 1e-5);
+        menu_into_picture(true);
+        assert_eq!(cards().len(), 1, "the menu is in the phone's picture instead");
+        menu_into_picture(false);
+        menu_in_phone(Some(([0.7, 0.4, 0.13, 0.48], 16.0 / 9.0, "Hosting")));
+        assert_eq!(cards()[0].at, [0.7, 0.4]);
+        menu_in_phone(None);
+        *lock(&PANELS) = [None, None];
+        assert!(cards().is_empty());
+    }
+}

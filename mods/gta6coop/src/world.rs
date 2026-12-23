@@ -247,28 +247,13 @@ fn ped_args(model: u64, at: Vector3, heading_degrees: f32) -> Args {
 /// What asking for an entity gave.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Spawned {
-    /// Queued (larp's `CREATE_*`): find it afterwards by place and model.
+    /// Queued: find it afterwards by place and model.
     Queued,
-    /// Made and waited for (ViceHook's `spawnPed` / `spawnVehicle`).
-    Made(Guid),
     Refused,
 }
 
-/// A ped of `model`: under ViceHook made at once, under larp queued with
-/// `CREATE_PED` (find it afterwards with [`closest_ped_of`]).
-pub fn request_ped(m: &Mod, model: u64, at: Vector3, heading_degrees: f32) -> Spawned {
-    if crate::vicehook::active() {
-        let made = crate::vicehook::spawn_ped(model, at, heading_degrees);
-        crate::debug::native("spawnPed", made.is_some());
-        return made.map_or(Spawned::Refused, Spawned::Made);
-    }
-    if nat!(m, CREATE_PED, &ped_args(model, at, heading_degrees)).is_some() { Spawned::Queued } else { Spawned::Refused }
-}
-
-/// Queues the game's own `CREATE_PED` even under ViceHook (where
-/// [`request_ped`] uses `spawnPed`, whose peds have no clothes, so nothing
-/// is drawn): find the ped afterwards with [`closest_ped_of`]. First tried
-/// under ViceHook 2026-12-19.
+/// Queues the game's own `CREATE_PED`: find the ped afterwards with
+/// [`closest_ped_of`].
 pub fn create_ped(m: &Mod, model: u64, at: Vector3, heading_degrees: f32) -> Spawned {
     if nat!(m, CREATE_PED, &ped_args(model, at, heading_degrees)).is_some() { Spawned::Queued } else { Spawned::Refused }
 }
@@ -287,9 +272,7 @@ pub fn clone_ped(m: &Mod, ped: Guid) -> Spawned {
 
 /// Queues `CREATE_VEHICLE` (a 60h-byte struct: +0 model, +20h position, +30h
 /// heading in radians, flags at +18h and +38h as the story sets them): find
-/// the vehicle afterwards with [`closest_vehicle`]. ViceHook's `spawnVehicle`
-/// is not used: it finds what it made with `GET_CLOSEST_VEHICLE`, which
-/// froze the game (docs/game-map-notes.md).
+/// the vehicle afterwards with [`closest_vehicle`].
 pub fn request_vehicle(m: &Mod, model: u64, at: Vector3, heading_degrees: f32) -> Spawned {
     let mut s = Packed::new(14);
     s.u64(0, model)
@@ -319,14 +302,14 @@ pub fn listed_near(m: &Mod, at: Vector3, radius: f32, vehicles: bool) -> Vec<Gui
     listed(m, at, radius, if vehicles { 2 } else { 1 })
 }
 
-/// Free holds on entities (`vicehook::free_holds`) below which nothing is
+/// Free holds on entities (`host::free_holds`) below which nothing is
 /// listed: a round of listings, one near each player, takes up to 512, and the game
 /// needs some too.
 const HOLDS_KEPT: usize = 700;
 
 /// Whether the game has room for another listing.
 pub fn room_to_list() -> bool {
-    !crate::vicehook::active() || crate::vicehook::free_holds(HOLDS_KEPT).is_none_or(|n| n >= HOLDS_KEPT)
+    !crate::host::active() || crate::host::free_holds(HOLDS_KEPT).is_none_or(|n| n >= HOLDS_KEPT)
 }
 
 /// Faster than this (m/s) nobody has the objects round them listed: each

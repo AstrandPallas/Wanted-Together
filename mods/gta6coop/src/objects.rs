@@ -590,7 +590,7 @@ impl Objects {
                 self.counts.no_room += 1;
             }
             if self.counts.scans.is_multiple_of(30) {
-                dlog!(Debug, "objects", "free holds on entities: {:?}; listings left out {}", crate::vicehook::free_holds(100_000), self.counts.no_room);
+                dlog!(Debug, "objects", "free holds on entities: {:?}; listings left out {}", crate::host::free_holds(100_000), self.counts.no_room);
             }
         }
         self.hazards.host_step(m, f, &anchors, now);

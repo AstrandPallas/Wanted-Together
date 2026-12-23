@@ -2,7 +2,7 @@
 //! quick lines ("Wait for me", ...) to the partner.
 //!
 //! A ping is a blip on the map with a label, and while it lasts a marker
-//! over the spot on screen (ViceHook only, as the name over the partner's
+//! over the spot on screen (VODKA only, as the name over the partner's
 //! head). Each side keeps one ping of its own and one of the partner's; a
 //! new one replaces the old.
 
@@ -15,7 +15,7 @@ use larp_mod_api::{Guid, Mod, Vector3};
 use crate::debug::dlog;
 use crate::feature::{Feature, Frame};
 use crate::hud::distance_text;
-use crate::{vicehook, world};
+use crate::{host, world};
 
 /// How long a ping stays on the map and the screen.
 const PING_LASTS: Duration = Duration::from_secs(20);
@@ -136,7 +136,7 @@ impl Signals {
             return;
         }
         let Some(p) = slot.as_ref() else { return };
-        if !vicehook::active() {
+        if !host::active() {
             return;
         }
         let at = Vector3::new(p.pos[0], p.pos[1], p.pos[2] + 1.0);
@@ -145,7 +145,7 @@ impl Signals {
             Some(me) => format!("v {}  {}", p.who, distance_text(gap(me, p.pos))),
             None => format!("v {}", p.who),
         };
-        vicehook::label(&text, x, y, 1.0, colour);
+        host::label(&text, x, y, 1.0, colour);
     }
 
     fn send_ping(&mut self, m: &Mod, f: &Frame) {

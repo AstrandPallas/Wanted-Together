@@ -55,7 +55,7 @@ pub(crate) enum Action {
     /// Starts or stops the call-screen test card (`callcard.rs`).
     PhonePictureAppTest,
     /// A whole `mod coop` command typed into the menu (where there is no
-    /// console, as under ViceHook): parsed and run by the menu.
+    /// console, as on VODKA): parsed and run by the menu.
     Typed(String),
 }
 

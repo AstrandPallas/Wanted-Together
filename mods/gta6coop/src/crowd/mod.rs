@@ -18,10 +18,8 @@
 //! dead dies here, a copy that dies here while the host's lives is made
 //! again, and health lost here is reported and put back to the host's.
 //!
-//! Under ViceHook (VODKA) a spawn is made at once but blocks for a few
-//! frames, so the guest makes one copy at a time with a gap between. Under
-//! larp a spawn is queued and the copy is found by place and model the
-//! frames after, one at a time.
+//! A spawn is queued and the copy is found by place and model the frames
+//! after, one at a time.
 //!
 //! Several natives used here are not confirmed in this build: the first
 //! answer of each is logged once (see `UNTESTED`).

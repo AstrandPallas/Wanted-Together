@@ -18,10 +18,10 @@
 //! each tick the game's own control actions for the phone, its menus and
 //! play are switched off (`DISABLE_CONTROL_ACTION`, as VISE's menus do),
 //! for the keyboard and every pad the game reads. The menu reads the keys
-//! and the pad from ViceHook, under the game's controls, so it still works.
+//! and the pad from the host, under the game's controls, so it still works.
 //!
 //! Without VISE, or on a game build VISE has not checked, nothing here runs
-//! and the menu key opens the menu as before. Only under ViceHook: larp
+//! and the menu key opens the menu as before. Only on VODKA: larp
 //! draws the menu itself and cannot place it on the phone.
 
 use std::ffi::{CStr, c_char, c_void};
@@ -39,7 +39,7 @@ const PROBE_STEPS: [u64; 3] = [500, 2500, 6000];
 const SCREEN_FILE_KEY: u64 = 0xd563_0d25_1068_3c12;
 
 use crate::debug::dlog;
-use crate::vicehook;
+use crate::host;
 
 type Module = *mut c_void;
 
@@ -421,7 +421,7 @@ const PHONE_CONTROLS: [&str; 12] = [
 ];
 
 /// The game's menu controls the menu reads a pad through, for pads that
-/// ViceHook does not see (it reads XInput and SDL pads; the game reads
+/// the host does not see (it reads XInput and SDL pads; the game reads
 /// more): each button from three families (GAME_MENU_*, SCRIPT_PAD_*,
 /// FRONTEND_*), as VISE's menus read them on this build. Only the back
 /// controls the phone itself answers ([`PHONE_BACK`]) are switched off;
@@ -571,7 +571,7 @@ pub struct Phone {
     seen: u64,
     /// The game's menu controls seen pressed (one bit each), for the log.
     seen_menu: u32,
-    /// ViceHook's pad buttons logged already.
+    /// The pad's buttons logged already.
     seen_pad: u16,
     /// Research on drawing on the phone's own screen (`glass.rs`).
     glass: crate::glass::Glass,
@@ -654,13 +654,16 @@ impl Phone {
     }
 
     pub fn tick(&mut self, m: &Mod, menu: &mut Menu, wanted: bool, custom: Option<[u16; 4]>, status: &str, free: bool) {
-        if !vicehook::active() {
+        if !host::active() {
             return;
         }
         let now = m.tick_count();
         let phone_open = self.vise.as_ref().map(Vise::is_open);
-        self.glass.tick(m, phone_open);
-        self.uibind.tick();
+        // These patch natives of the phone's: only where there can be an app.
+        if self.vise.is_some() {
+            self.glass.tick(m, phone_open);
+            self.uibind.tick();
+        }
         if self.vise.is_none() && now >= self.next_try {
             self.next_try = now + RETRY_TICKS;
             match Vise::connect() {
@@ -757,7 +760,7 @@ impl Phone {
                 menu.set_open(m, false);
                 self.leave(m);
             } else if let Some(rect) = screen(v, custom) {
-                vicehook::menu_in_phone(Some((rect, window_aspect().unwrap_or(SIXTEEN_NINE), status)));
+                host::menu_in_phone(Some((rect, window_aspect().unwrap_or(SIXTEEN_NINE), status)));
                 *lock_shown() = Some(rect);
             }
         }
@@ -774,7 +777,7 @@ impl Phone {
                 // picture app shows it, sent again whenever it changes.
                 // Until the first goes in, the mod's own file of that name
                 // (gta6coop_screen) is what shows.
-                vicehook::menu_into_picture(true);
+                host::menu_into_picture(true);
                 menu.set_open(m, true);
                 self.in_app = Some((std::time::Instant::now(), false));
                 self.picture_wait = true;
@@ -793,7 +796,7 @@ impl Phone {
         if menu.is_open() {
             self.read_game_pad(m);
         } else {
-            vicehook::set_game_pad(0);
+            host::set_game_pad(0);
         }
         if self.showing || self.hold > 0 {
             self.keep_still(m);
@@ -882,11 +885,11 @@ impl Phone {
             if let Some(why) = why {
                 dlog!(Info, "phone", "the Co-op app is off the phone's screen: {why} ({} pictures sent)", self.pictures);
                 self.in_picture = None;
-                vicehook::menu_into_picture(false);
+                host::menu_into_picture(false);
                 if menu.is_open() {
                     menu.set_open(m, false);
                 }
-                vicehook::set_game_pad(0);
+                host::set_game_pad(0);
                 // Back at the menu's first page is the phone's too: it
                 // closes the app in the same press, so nothing is held.
                 return false;
@@ -896,7 +899,7 @@ impl Phone {
                 self.picture_wait = false;
             }
             if self.picture_wait {
-                vicehook::set_game_pad(0);
+                host::set_game_pad(0);
             } else {
                 self.read_game_pad(m);
             }
@@ -905,7 +908,7 @@ impl Phone {
             for &hash in PLAY_CONTROLS.iter() {
                 m.call(n::DISABLE_CONTROL_ACTION, &Args::new().int(0).uint(hash).bool(false));
             }
-            if vicehook::menu_nested() {
+            if host::menu_nested() {
                 for &hash in PHONE_BACK.iter().chain(&[joaat("INPUT_CELLPHONE_CANCEL")]) {
                     m.call(n::DISABLE_CONTROL_ACTION, &Args::new().int(0).uint(hash).bool(false));
                 }
@@ -942,7 +945,7 @@ impl Phone {
             self.probe = 0;
             self.probe_from = Some(std::time::Instant::now());
             self.picture_next = 0;
-            vicehook::menu_into_picture(true);
+            host::menu_into_picture(true);
             menu.set_open(m, true);
             return true;
         }
@@ -971,7 +974,7 @@ impl Phone {
     fn upload_screen(&mut self, status: &str) {
         let Some(v) = self.vise.as_ref() else { return };
         // `None`: the menu isn't up, or nothing changed since the last one.
-        let Some(px) = vicehook::menu_picture(SCREEN_W as usize, SCREEN_H as usize, status) else { return };
+        let Some(px) = host::menu_picture(SCREEN_W as usize, SCREEN_H as usize, status) else { return };
         let mut key = 0;
         let s = (v.picture_rgba)(v.ctx, c"gta6coop_screen".as_ptr(), SCREEN_W, SCREEN_H, px.as_ptr(), px.len(), &mut key);
         self.pictures += 1;
@@ -1006,11 +1009,11 @@ impl Phone {
         if let Some(why) = why {
             dlog!(Info, "phone", "the Co-op app is closed: {why} ({} pictures sent)", self.pictures);
             self.in_app = None;
-            vicehook::menu_into_picture(false);
+            host::menu_into_picture(false);
             if menu.is_open() {
                 menu.set_open(m, false);
             }
-            vicehook::set_game_pad(0);
+            host::set_game_pad(0);
             return false;
         }
         // The press that opened the app isn't the menu's.
@@ -1018,7 +1021,7 @@ impl Phone {
             self.picture_wait = false;
         }
         if self.picture_wait {
-            vicehook::set_game_pad(0);
+            host::set_game_pad(0);
         } else {
             self.read_game_pad(m);
         }
@@ -1034,7 +1037,7 @@ impl Phone {
 
     fn send_picture(&mut self, status: &str) {
         let Some(v) = self.vise.as_ref() else { return };
-        let Some(px) = vicehook::menu_picture(SCREEN_W as usize, SCREEN_H as usize, status) else { return };
+        let Some(px) = host::menu_picture(SCREEN_W as usize, SCREEN_H as usize, status) else { return };
         let mut key = 0;
         let name = TURN_NAMES[self.turn];
         let s = (v.picture_rgba)(v.ctx, name.as_ptr(), SCREEN_W, SCREEN_H, px.as_ptr(), px.len(), &mut key);
@@ -1084,7 +1087,7 @@ impl Phone {
     }
 
     /// The pad as the game's menu controls see it, for the menu's next tick:
-    /// any pad the game reads works, not only those ViceHook sees.
+    /// any pad the game reads works, not only those the host sees.
     fn read_game_pad(&mut self, m: &Mod) {
         let mut buttons = 0;
         for (i, (action, bit, names)) in MENU_CONTROLS.iter().enumerate() {
@@ -1099,12 +1102,12 @@ impl Phone {
                 }
             }
         }
-        vicehook::set_game_pad(buttons);
-        if let Some((true, raw)) = vicehook::vicehook_pad()
+        host::set_game_pad(buttons);
+        if let Some(raw) = host::pad_seen()
             && raw & !self.seen_pad != 0
         {
             self.seen_pad |= raw;
-            dlog!(Info, "phone", "controller: ViceHook's pad read gives buttons 0x{raw:04X}");
+            dlog!(Info, "phone", "controller: buttons read: 0x{raw:04X}");
         }
     }
 
@@ -1169,14 +1172,10 @@ impl Phone {
             (None, None) => "VISE's (the window's shape is unknown)".to_string(),
         };
         dlog!(Info, "phone", "the Co-op app was opened: the menu is on the phone's screen at {rect:?} ({how})");
-        let pad_now = match vicehook::vicehook_pad() {
-            None => "ViceHook has no pad read (getPadState)".to_string(),
-            Some((false, _)) => "ViceHook sees no pad: the game's menu controls stand in".to_string(),
-            Some((true, raw)) => format!("ViceHook sees a pad (buttons 0x{raw:04X})"),
-        };
+        let pad_now = host::pad_seen().map_or_else(|| "none seen: the game's menu controls stand in".to_string(), |raw| format!("seen (buttons 0x{raw:04X})"));
         dlog!(Info, "phone", "controller: {pad_now}");
         *lock_shown() = Some(rect);
-        vicehook::menu_in_phone(Some((rect, window_aspect().unwrap_or(SIXTEEN_NINE), status)));
+        host::menu_in_phone(Some((rect, window_aspect().unwrap_or(SIXTEEN_NINE), status)));
         v.overlay(true);
         menu.set_open(m, true);
         self.showing = true;
@@ -1189,7 +1188,7 @@ impl Phone {
             return;
         }
         self.showing = false;
-        vicehook::menu_in_phone(None);
+        host::menu_in_phone(None);
         if let Some(v) = self.vise.as_ref() {
             v.overlay(false);
         }
@@ -1200,13 +1199,13 @@ impl Phone {
     /// The mod is unloading: the tile off the phone.
     pub fn unload(&mut self, m: &Mod) {
         if self.in_picture.take().is_some() {
-            vicehook::menu_into_picture(false);
+            host::menu_into_picture(false);
         }
         self.glass.unload(m);
         if let (Some(v), Some(tile)) = (self.vise.as_ref(), self.picture_app.take()) {
             (v.app_remove)(v.ctx, tile);
         }
-        vicehook::menu_in_phone(None);
+        host::menu_in_phone(None);
         if let Some(v) = self.vise.as_ref() {
             v.overlay(false);
         }
@@ -1230,7 +1229,7 @@ unsafe extern "system" {
 }
 
 /// The game window's width over its height (its class, `sgaWindowClass`,
-/// as ViceHook's log names it), when it can be found.
+/// as the runner names it), when it can be found.
 pub fn window_aspect() -> Option<f32> {
     let class: Vec<u16> = "sgaWindowClass".encode_utf16().chain(Some(0)).collect();
     // SAFETY: a NUL-terminated class name and no title; null is handled.

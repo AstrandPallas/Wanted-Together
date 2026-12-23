@@ -1,4 +1,4 @@
-//! The co-op menu (F7 under larp, F1 under ViceHook, or the phone app):
+//! The co-op menu (F7 under larp, F1 on VODKA, or the phone app):
 //! its items, and the fields typed into from it.
 
 use coop_net::{DEFAULT_PORT, Role, Status};
@@ -21,7 +21,7 @@ pub(crate) enum Field {
     PunchFriend,
     /// Joining without port forwarding: the host's address.
     PunchHost,
-    /// Any `mod coop` command, without the `mod coop` (no console under ViceHook).
+    /// Any `mod coop` command, without the `mod coop` (no console on VODKA).
     Command,
 }
 

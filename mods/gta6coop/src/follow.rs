@@ -15,7 +15,7 @@
 //!
 //! Larp only: strict mode (`mod coop follow strict on`) refuses, on the
 //! guest, a script start the host is not running, that was not running at
-//! the start, and that the player has not allowed. Under ViceHook (VODKA)
+//! the start, and that the player has not allowed. On VODKA
 //! the game cannot refuse a script start, so strict mode is not offered.
 //!
 //! The VODKA path (`follow_strict_vodka` in `settings.txt`, Settings menu;
@@ -926,7 +926,7 @@ impl Follow {
 
     /// Registers the script-start filter once strict mode is asked for.
     fn register(&mut self, m: &Mod) {
-        if !std::mem::take(&mut self.want_filter) || crate::vicehook::active() {
+        if !std::mem::take(&mut self.want_filter) || crate::host::active() {
             return;
         }
         if !REGISTERED.swap(true, Ordering::SeqCst) {
@@ -941,8 +941,8 @@ impl Follow {
 
     fn status(&self) -> String {
         let s = strict();
-        let mode = if crate::vicehook::active() {
-            "unavailable under ViceHook".to_owned()
+        let mode = if crate::host::active() {
+            "unavailable on VODKA".to_owned()
         } else {
             format!(
                 "{} ({} allowed by hand, {} refused)",
@@ -1052,8 +1052,8 @@ impl Feature for Follow {
             }
             ["strict", on @ ("on" | "off")] => {
                 let on = *on == "on";
-                if on && crate::vicehook::active() {
-                    Err("strict mode is unavailable under ViceHook (VODKA): the game cannot refuse a script start there; the host's new scripts are still watched and told. See follow_strict_vodka in settings.txt (Settings > Experimental probes)".into())
+                if on && crate::host::active() {
+                    Err("strict mode is unavailable on VODKA: the game cannot refuse a script start there; the host's new scripts are still watched and told. See follow_strict_vodka in settings.txt (Settings > Experimental probes)".into())
                 } else {
                     strict().on = on;
                     self.want_filter |= on;

@@ -10,7 +10,7 @@ use larp_mod_api::{Mod, Vector3, game};
 use crate::debug::{self, Level, dlog};
 use crate::settings::{describe_rules, key_name};
 use crate::commands::status_line;
-use crate::{Coop, SNAPSHOT_EVERY, STATS_EVERY, vicehook, world};
+use crate::{Coop, SNAPSHOT_EVERY, STATS_EVERY, host, world};
 
 /// What a player is doing, to log when it changes.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -115,8 +115,8 @@ pub(crate) fn header(m: &Mod, c: &Coop) {
     let build = env!("COOP_BUILD_UNIX").parse::<u64>().unwrap_or(0) * 1000;
     dlog!(Info, "mod", "gta6coop {} (protocol {PROTOCOL}), built {}", env!("CARGO_PKG_VERSION"), debug::utc(build));
     dlog!(Info, "mod", "this PC's clock {}, {} {}, process {}", debug::utc(debug::unix_ms()), std::env::consts::OS, std::env::consts::ARCH, std::process::id());
-    match vicehook::describe() {
-        Some(host) => dlog!(Info, "mod", "running as a ViceHook plugin: {host}; the link is read each frame"),
+    match host::describe() {
+        Some(host) => dlog!(Info, "mod", "running on our own host: {host}; the link is read each frame"),
         None => dlog!(Info, "mod", "running as a larp mod (larp-mod-api {})", larp_mod_api::VERSION),
     }
     dlog!(Info, "mod", "data folder {}", m.data_dir().display());

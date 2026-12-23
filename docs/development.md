@@ -4,8 +4,8 @@ Building the mod, testing it (alone, unattended or with a partner), reading its 
 release. To play, see the [README](../README.md); for every feature and command, the
 [full guide](guide.md).
 
-The mod was called gta6coop, and its code still is: the crate, `gta6coop.asi`, the data folder and the
-logs. A renamed `.asi` would load beside an old one instead of replacing it, and lose its settings.
+The mod was called gta6coop, and its code still is: the crate, `gta6coop.dll`, the data folder and the
+logs. Under another name it would load beside an old one instead of replacing it, and lose its settings.
 
 - [Build](#build)
 - [Testing each update](#testing-each-update)
@@ -26,11 +26,7 @@ You need Windows, [Rust](https://rustup.rs) and the Visual Studio C++ build tool
 cargo build --release -p gta6coop
 ```
 
-The mod is `target\release\gta6coop.dll`. For VODKA and other larp forks that run plugins through ViceHook, copy it to `gta6coop.asi`: it's the same file, and the name decides how it starts.
-
-```powershell
-Copy-Item target\release\gta6coop.dll target\release\gta6coop.asi
-```
+The mod is `target\release\gta6coop.dll`. The same file works on VODKA and Larp. On VODKA it must stay a `.dll`: VODKA leaves `.asi` files to ViceHook when that is installed.
 
 Beside it, `gta6coop.pdb` holds the line tables that let a crash report in the log name the file and line.
 
@@ -46,7 +42,7 @@ It builds the workspace, runs every test, runs clippy (any warning in `mods\` or
 
 Switches:
 
-- `-Install`: copies the release into the game. In VODKA's mods folder (`-VodkaMods`, default `E:\Gta6lol\New folder\VODKA\mods`) it becomes `gta6coop.asi`, with the `.pdb` beside it. The old one is kept as `gta6coop.asi.bak`. If `E:\Gta6lol\Larp\mods` exists (`-LarpMods`), it goes there as `gta6coop.dll`. It refuses while the game is running.
+- `-Install`: copies the release into the game. In VODKA's mods folder (`-VodkaMods`, default `E:\Gta6lol\New folder\VODKA\mods`) it becomes `gta6coop.dll`, with the `.pdb` beside it. The old one is kept as `gta6coop.dll.bak`, and a `gta6coop.asi` from 0.4.1 or older, there or in VISE's `plugins`, is renamed to `gta6coop.asi.old`. If `E:\Gta6lol\Larp\mods` exists (`-LarpMods`), it goes there as `gta6coop.dll`. It refuses while the game is running.
 - `-Log PATH` or `-LatestLog`: checks a game log, the given one or the newest in `<VodkaMods>\gta6coop\logs`. If the game crashed after that log began, it also shows the last crash from `crashes.log` (`-CrashLog`).
 - `-Bot`: starts `coop-bot host --crowd 12` (`-Crowd N`) in a new window, and prints what to do in the game: join `127.0.0.1`, watch the street, shoot one copy, drive fast for a minute, then leave. The bot's `tour` now also drives fast (`fast`) and goes quiet for 25 s like a loading screen.
 
@@ -242,6 +238,7 @@ All of this builds and passes its tests. When this list was written nobody had c
 - the character switch (`SET_PLAYER_MODEL`): its arguments are a guess, so save first;
 - the pause and loading checks (`GET_IS_LOADING_SCREEN_ACTIVE`, `IS_SCREEN_FADED_OUT`, `IS_PLAYER_SWITCH_IN_PROGRESS`);
 - the driver swap's seat moves and `SET_VEHICLE_EXCLUSIVE_DRIVER` being cleared;
+- the mod's own host on VODKA (`host/`), which replaced ViceHook after 0.4.1: the tick on the game's script thread, the calls, keys and pads, and the menu, names and notices above the game. `host.log` says how far it got;
 - hole punching across real routers;
 - the host's world on the guest (`crowd/`): `GET_PED_NEARBY_VEHICLES` (whose result is read in either of two possible forms; anything odd switches it off), `GET_ENTITY_POPULATION_TYPE`, `IS_ENTITY_A_MISSION_ENTITY`, `IS_PED_A_PLAYER`, `SET_CREATE_RANDOM_COPS`, `SET_RANDOM_TRAINS`, `SET_RANDOM_BOATS`, and the door locks;
 - the host's save (`savesync.rs`): whether `_REQUEST_STORY_RESUME` picks up a save written while the game runs, and whether it loads the host's one and not a newer save of the guest's. If not, quit to the main menu and use Load Game, or restart the game;
@@ -264,7 +261,7 @@ The log notes each of these as it happens. Please send it after trying them.
 | Path | What |
 |---|---|
 | `crates/coop-net` | The two-player link: protocol, handshake, keep-alive, time-outs. No game code, tested on its own (`cargo test -p coop-net`). |
-| `mods/gta6coop` | The mod: the entry point, the frame and its events (`lib.rs`), the `mod coop` commands (`commands.rs`), the menu (`menu.rs`), the settings and keys (`settings.rs`), the log's header, marks and dumps (`report.rs`), the partner's stand-in (`partner.rs`), what is sent and the host's world on the guest (`sync.rs`), the shared rules (`team.rs`), the newer features (`feature.rs` is their common interface; `together.rs` bring and catch up, `spectate.rs`, `story.rs` activity and character switches, `signals.rs` pings and lines, `share.rs` gifts, `wheel.rs` driver swap), the session report (`summary.rs`), the two-player field test (`fieldtest.rs`), the native self-test (`selftest.rs`), blips, name tags and the corner panel (`hud.rs`), the host's street on the guest (`crowd/`: `mod.rs` the feature, `host.rs` collecting and sending, `guest.rs` hiding the guest's own street and keeping the copies, `bubble.rs` the distance it shows within), the host's explosions, objects and pickups (`objects.rs`), fires (`objects/hazards.rs`), doors (`doors.rs`), what the guest asks the host to make (`asked.rs`), the unattended test (`autotest.rs`), swimming and fights (`moves.rs`), the host's save (`savesync.rs`), the host's story (`follow.rs`), the host's missions (`mission_sync.rs`), sending logs (`logshare.rs`), the Co-op app on the phone (`phone.rs`), game natives (`world.rs`, ported from SixM), the log (`debug.rs`), and running as a ViceHook plugin (`vicehook.rs`). |
+| `mods/gta6coop` | The mod: the entry point, the frame and its events (`lib.rs`), the `mod coop` commands (`commands.rs`), the menu (`menu.rs`), the settings and keys (`settings.rs`), the log's header, marks and dumps (`report.rs`), the partner's stand-in (`partner.rs`), what is sent and the host's world on the guest (`sync.rs`), the shared rules (`team.rs`), the newer features (`feature.rs` is their common interface; `together.rs` bring and catch up, `spectate.rs`, `story.rs` activity and character switches, `signals.rs` pings and lines, `share.rs` gifts, `wheel.rs` driver swap), the session report (`summary.rs`), the two-player field test (`fieldtest.rs`), the native self-test (`selftest.rs`), blips, name tags and the corner panel (`hud.rs`), the host's street on the guest (`crowd/`: `mod.rs` the feature, `host.rs` collecting and sending, `guest.rs` hiding the guest's own street and keeping the copies, `bubble.rs` the distance it shows within), the host's explosions, objects and pickups (`objects.rs`), fires (`objects/hazards.rs`), doors (`doors.rs`), what the guest asks the host to make (`asked.rs`), the unattended test (`autotest.rs`), swimming and fights (`moves.rs`), the host's save (`savesync.rs`), the host's story (`follow.rs`), the host's missions (`mission_sync.rs`), sending logs (`logshare.rs`), the Co-op app on the phone (`phone.rs`), game natives (`world.rs`, ported from SixM), the log (`debug.rs`), and running in the game without another mod (`host/`: `image.rs` finds the game and its natives, `detour.rs` and `guard.rs` hook and call them, `run.rs` is the tick, `input.rs` the keys and pads, `overlay.rs` and `panels.rs` the drawing). |
 | `tools/test.ps1` | Builds, tests, lints and installs each update (see Testing each update). |
 | `tools/check_log.py` | Checks a game log for problems. |
 | `tools/release.ps1` | Bumps the version and starts a release (see Making a release). |
@@ -286,11 +283,12 @@ These cover:
 - command and address parsing
 - the log's line format and UTC times
 - the stand-in's movement decisions
-- the link read once a frame with no thread (as under ViceHook), and the menu's typing fields and key names
+- the link read once a frame with no thread (as on VODKA), and the menu's typing fields and key names
 - the mission channel: its messages, the host's passed/failed guess, and the notices
 - the test bot: joining and following a host, lost updates, markers, being timed out when frozen, hosting and sending the clock, its crowd (the round's cars, drivers and walkers, hits, deaths, police cars, crowd off), its pickups, objects and explosions (and a pickup taken once), swimming and fights, its missions and their blips, sending its log, and its log
 - the explosion finder (narrowing a circle down to a few metres), which objects are worth sending, and the decisions on a pickup taken
 - the log checker: `python tools\check_log.py --selftest`
+- the host: its detours, its guard against faults, and the menu's drawing. With `GTA6COOP_IMAGE` set to a dump of the game's image, it also finds every native the mod uses in it
 
 To run all of these with the lints and the release build, see "Testing each update".
 

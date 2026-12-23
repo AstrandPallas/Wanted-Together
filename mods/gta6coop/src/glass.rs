@@ -11,7 +11,7 @@
 //! `slot` (0..7: TV channels, plain colour when empty) as a rect into the
 //! current render id; with the default one that is the whole screen.
 //!
-//! Here ViceHook's `nativeWatch` tells of the scripts' own calls to those
+//! Here the host's `watch_native` tells of the scripts' own calls to those
 //! natives, so the phone hands us its prop and target; nothing is guessed.
 //! The test then paints each id the game gave, in turn, with an empty
 //! video slot (plain colour) through `SET_TEXT_RENDER_ID`, and the player
@@ -24,7 +24,7 @@ use larp_mod_api::natives as n;
 use larp_mod_api::{Args, Guid, Mod};
 
 use crate::debug::dlog;
-use crate::vicehook;
+use crate::host;
 
 const CREATE_TARGET: u64 = 0x1c97_bb4b_5767_1734;
 const BIND_TARGET: u64 = 0x8322_b519_6d98_c143;
@@ -80,12 +80,12 @@ fn calls() -> MutexGuard<'static, VecDeque<Seen>> {
     CALLS.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// ViceHook's watcher: copies the call and returns.
+/// The watcher: copies the call and returns.
 extern "C" fn on_call(id: u64, args: *const u64, argc: i32, ret: *const u64) {
     let mut a = [0u64; 4];
     if !args.is_null() {
         for (i, cell) in a.iter_mut().enumerate().take(argc.clamp(0, 4) as usize) {
-            // SAFETY: ViceHook gives `argc` readable cells at `args`.
+            // SAFETY: the host gives `argc` readable cells at `args`.
             *cell = unsafe { *args.add(i) };
         }
     }
@@ -111,11 +111,11 @@ pub struct Glass {
 }
 
 impl Glass {
-    /// Once a tick (under ViceHook): watches the natives once, logs the
+    /// Once a tick (on VODKA): watches the natives once, logs the
     /// calls seen, and paints the id of the moment while the test runs.
     pub fn tick(&mut self, m: &Mod, phone_open: Option<bool>) {
         if self.watching.is_none() {
-            let ok: Vec<&str> = WATCHED.iter().filter(|(id, _)| vicehook::watch_native(*id, on_call)).map(|(_, name)| *name).collect();
+            let ok: Vec<&str> = WATCHED.iter().filter(|(id, _)| host::watch_native(*id, on_call)).map(|(_, name)| *name).collect();
             dlog!(Info, "glass", "watching the scripts' render-target calls: {} of {} ({})", ok.len(), WATCHED.len(), ok.join(", "));
             self.watching = Some(!ok.is_empty());
         }
@@ -158,7 +158,7 @@ impl Glass {
             return Ok("the phone screen test is running: watch the phone".into());
         }
         if self.watching != Some(true) {
-            return Err("this ViceHook can't watch natives (needs nativeWatch, ViceHook 0.10.0+), so the test can't find the phone".into());
+            return Err("the natives can't be watched, so the test can't find the phone".into());
         }
         let Some((prop, theirs)) = self.bound else {
             return Err("No phone screen seen yet: put the phone away, take it out again, then start the test.".into());
@@ -273,8 +273,8 @@ const MOST_BLOCKS: usize = 64;
 /// Logs every live entry of the texture table, to learn its layout and
 /// whether VISE's pictures are in it.
 fn dump_table(deep: Option<i32>) {
-    let Some(base) = vicehook::game_base() else {
-        dlog!(Info, "glass", "table: no game base from ViceHook");
+    let Some(base) = host::game_base() else {
+        dlog!(Info, "glass", "table: no game base");
         return;
     };
     // SAFETY: two globals of the game's image at fixed RVAs of this build;
@@ -311,7 +311,7 @@ fn dump_table(deep: Option<i32>) {
 
 /// The table entry of render id `id`, if it is in the table.
 fn entry_of(id: i32) -> Option<usize> {
-    let base = vicehook::game_base()?;
+    let base = host::game_base()?;
     // SAFETY: as in `dump_table`.
     let (blocks, table) = unsafe { (((base + TABLE_BLOCKS_RVA) as *const u32).read() as usize, ((base + TABLE_RVA) as *const usize).read()) };
     if blocks == 0 || blocks > MOST_BLOCKS || table < 0x10000 {

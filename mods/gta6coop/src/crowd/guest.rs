@@ -28,12 +28,13 @@ const FRESH: Duration = Duration::from_millis(500);
 const MAX_COPIES: usize = MAX_ENTS;
 /// Copies are made only within this of the guest (m).
 const SPAWN_RANGE: f32 = 220.0;
-/// The least time between two spawns (ViceHook's block the fiber a while).
+/// The least time between two spawns.
 const SPAWN_GAP: Duration = Duration::from_millis(150);
-/// Under ViceHook a spawn holds the game for a few frames, so copies come
-/// slower there, and slower still while this player moves fast (driving
-/// through traffic made the guest's game stall for seconds in 0.2.0).
-const SPAWN_GAP_VICEHOOK: Duration = Duration::from_millis(450);
+/// On VODKA copies come slower (a spawn held the game for a few frames
+/// under ViceHook, and nobody has tried faster since), and slower still
+/// while this player moves fast (driving through traffic made the guest's
+/// game stall for seconds in 0.2.0).
+const SPAWN_GAP_VODKA: Duration = Duration::from_millis(450);
 const SPAWN_GAP_FAST: Duration = Duration::from_millis(900);
 /// This player moves fast above this (m/s): only vehicles are copied,
 /// and only nearer ones.
@@ -311,7 +312,7 @@ pub(super) fn warmup(since: Duration) -> u8 {
 }
 
 /// At most this many copies of Jason's or Lucia's model at once. The bot
-/// sends its crowd's walkers as the other protagonist; under ViceHook the
+/// sends its crowd's walkers as the other protagonist; on VODKA the
 /// 6th such ped (with the stand-in, the 7th) faulted inside VISE's
 /// spawnPed and stopped the mod (2026-12-18). A real host's street is of
 /// ambient models, so this only holds the odd story ped back.
@@ -586,8 +587,8 @@ impl Crowd {
         let fast = self.speed > FAST_MPS;
         let gap = if fast {
             SPAWN_GAP_FAST
-        } else if crate::vicehook::active() {
-            SPAWN_GAP_VICEHOOK
+        } else if crate::host::active() {
+            SPAWN_GAP_VODKA
         } else {
             SPAWN_GAP
         };
@@ -609,7 +610,7 @@ impl Crowd {
             dlog!(
                 Warn,
                 "crowd",
-                "the host sends people of Jason's or Lucia's model: only {PROTAGONIST_COPIES} are copied (VISE's spawnPed faulted on the 6th, 2026-12-18)"
+                "the host sends people of Jason's or Lucia's model: only {PROTAGONIST_COPIES} are copied (making the 6th faulted once, 2026-12-18)"
             );
         }
         let cands: Vec<(u16, f32)> = self
@@ -673,14 +674,12 @@ impl Crowd {
             let got = if vehicle {
                 world::request_vehicle(m, model, at, heading)
             } else {
-                // Not spawnPed (`request_ped`): its peds are not drawn.
                 world::create_ped(m, model, at, heading)
             };
             if let Some(c) = self.copies.get_mut(&id) {
                 c.loading_since = None;
             }
             match got {
-                Spawned::Made(g) => self.setup(m, id, g, car, vehicle, now),
                 Spawned::Queued => {
                     if let Some(c) = self.copies.get_mut(&id) {
                         c.slot = Slot::Asked { at, since: now };

@@ -48,7 +48,7 @@ tools\test.ps1 -PhoneProbe -CloseGame
 param(
     # Copy the release build into the game folders.
     [switch]$Install,
-    # The VODKA mods folder (gta6coop.asi goes here; with VISE, in plugins beside it).
+    # The VODKA mods folder (gta6coop.dll goes here).
     [string]$VodkaMods = "E:\Gta6lol\New folder\VODKA\mods",
     # The Larp mods folder (gta6coop.dll goes here, if the folder exists).
     [string]$LarpMods = "E:\Gta6lol\Larp\mods",
@@ -91,12 +91,8 @@ if ($AutoGuest) { $Auto = $true }
 $root = Split-Path -Parent $PSScriptRoot
 Set-Location $root
 
-# With VISE installed beside vodka.exe, the mod lives in VISE's plugins
-# folder and keeps its settings and logs in a gta6coop folder beside
-# ViceHook.dll, which is then beside vodka.exe too.
-$vodkaRoot = Split-Path -Parent $VodkaMods
-$vodkaVise = Join-Path $vodkaRoot "vise_core.dll"
-$dataDir = if (Test-Path $vodkaVise) { Join-Path $vodkaRoot "gta6coop" } else { Join-Path $VodkaMods "gta6coop" }
+# The mod keeps its settings and logs in a gta6coop folder beside it.
+$dataDir = Join-Path $VodkaMods "gta6coop"
 
 $results = New-Object System.Collections.Generic.List[object]
 function Add-Result([string]$Step, [string]$Result, [string]$Note) {
@@ -250,16 +246,18 @@ if ($Install) {
         $ok = $true
         try {
             if (-not (Test-Path $VodkaMods)) { throw "no VODKA mods folder at $VodkaMods (-VodkaMods)" }
-            # With VISE, plugins go in its plugins folder, on its ViceHook.
-            $into = if (Test-Path $vodkaVise) { Join-Path $vodkaRoot "plugins" } else { $VodkaMods }
-            $asi = Join-Path $into "gta6coop.asi"
-            if (Test-Path $asi) { Copy-Item $asi "$asi.bak" -Force -ErrorAction Stop }
-            Copy-Item $dll $asi -Force -ErrorAction Stop
-            if (Test-Path $pdb) { Copy-Item $pdb (Join-Path $into "gta6coop.pdb") -Force -ErrorAction Stop }
-            if ((Test-Path $vodkaVise) -and (Test-Path (Join-Path $VodkaMods "ViceHook.dll"))) {
-                $notes.Add("WARNING: mods\ViceHook.dll is back beside VISE; move it to mods_disabled_external")
+            $to = Join-Path $VodkaMods "gta6coop.dll"
+            # One from 0.4.1 or older, which ViceHook would load beside this one.
+            foreach ($old in @((Join-Path $VodkaMods "gta6coop.asi"), (Join-Path (Split-Path -Parent $VodkaMods) "plugins\gta6coop.asi"))) {
+                if (Test-Path $old) {
+                    Move-Item $old "$old.old" -Force -ErrorAction Stop
+                    $notes.Add("set aside $old (now gta6coop.asi.old)")
+                }
             }
-            $notes.Add("VODKA: $asi (old one in gta6coop.asi.bak)")
+            if (Test-Path $to) { Copy-Item $to "$to.bak" -Force -ErrorAction Stop }
+            Copy-Item $dll $to -Force -ErrorAction Stop
+            if (Test-Path $pdb) { Copy-Item $pdb (Join-Path $VodkaMods "gta6coop.pdb") -Force -ErrorAction Stop }
+            $notes.Add("VODKA: $to (the one before is gta6coop.dll.bak)")
         } catch {
             $ok = $false
             $notes.Add("VODKA: $_")

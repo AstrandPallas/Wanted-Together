@@ -921,7 +921,7 @@ struct Bot {
 }
 
 fn timing() -> Timing {
-    // As the game under ViceHook: a minute of silence before giving up, so
+    // As the game on VODKA: a minute of silence before giving up, so
     // a loading screen on either side does not end the session.
     Timing { peer_timeout: Duration::from_secs(60), give_up: Duration::from_secs(60), ..Timing::default() }
 }

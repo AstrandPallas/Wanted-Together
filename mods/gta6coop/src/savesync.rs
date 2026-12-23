@@ -1109,8 +1109,8 @@ impl SaveSync {
                     "save",
                     "saves are in {} (found {why}; {})",
                     saves_dir(p).display(),
-                    if crate::vicehook::active() {
-                        "ViceHook"
+                    if crate::host::active() {
+                        "VODKA"
                     } else {
                         "Larp"
                     }

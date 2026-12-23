@@ -36,51 +36,34 @@ use crate::world::{self, Spawned};
 const CLONE_MARK: &str = "clone_pending.txt";
 const CLONE_CRASHED: &str = "clone_crashed.txt";
 const CLONE_SURVIVED: Duration = Duration::from_secs(10);
-/// The same for the game's own `CREATE_PED` under ViceHook (see
-/// [`world::create_ped`]): found at the next stand-in, spawnPed is used.
-const CREATE_MARK: &str = "create_ped_pending.txt";
-const CREATE_CRASHED: &str = "create_ped_crashed.txt";
-
-/// Whether `CREATE_PED` under ViceHook crashed the game before (as for
-/// [`clone_crashed_before`]).
-fn create_crashed_before() -> bool {
-    let dir = crate::vicehook::data_folder();
-    let crashed = dir.join(CREATE_CRASHED);
-    let mark = dir.join(CREATE_MARK);
-    if mark.exists() {
-        let _ = std::fs::rename(&mark, &crashed);
-    }
-    crashed.exists()
-}
-
 /// Whether a partner who plays this player's own character is shown as a
-/// copy of the player (`CLONE_PED`). Not under ViceHook: the copy crashed
+/// copy of the player (`CLONE_PED`). Not on VODKA: the copy crashed
 /// the game there (2026-12-18, and a guest's game on 2026-12-23, seconds
 /// after joining), while the game's own `CREATE_PED` made the same model
 /// and the game lived on.
-fn copies_the_player(same_character: bool, vicehook: bool, failed_before: bool) -> bool {
-    same_character && !vicehook && !failed_before
+fn copies_the_player(same_character: bool, on_vodka: bool, failed_before: bool) -> bool {
+    same_character && !on_vodka && !failed_before
 }
 
 /// How long the phone must be away before the player is copied.
 const PHONE_SETTLE: Duration = Duration::from_secs(3);
 
 fn write_clone_mark() -> Instant {
-    let path = crate::vicehook::data_folder().join(CLONE_MARK);
+    let path = crate::host::data_folder().join(CLONE_MARK);
     let _ = std::fs::write(&path, "CLONE_PED was called and the game had not yet lived on 10 s after it\n");
     Instant::now()
 }
 
 fn clear_clone_mark(marked: Option<Instant>) {
     if marked.is_some() {
-        let _ = std::fs::remove_file(crate::vicehook::data_folder().join(CLONE_MARK));
+        let _ = std::fs::remove_file(crate::host::data_folder().join(CLONE_MARK));
     }
 }
 
 /// Whether a copy crashed the game before: a mark left by an earlier run
 /// (turned into [`CLONE_CRASHED`] here), or that file already.
 fn clone_crashed_before() -> bool {
-    let dir = crate::vicehook::data_folder();
+    let dir = crate::host::data_folder();
     let crashed = dir.join(CLONE_CRASHED);
     let mark = dir.join(CLONE_MARK);
     if mark.exists() {
@@ -330,11 +313,10 @@ pub fn model_for(m: &Mod, s: &PlayerState, role: Option<Role>) -> u64 {
 enum Slot {
     Empty,
     /// Asked for; `before` is a same-model entity that was already there, so
-    /// it is not mistaken for ours; `made`, the entity when the host made
-    /// it at once (ViceHook).
+    /// it is not mistaken for ours.
     /// `clone`: a copy of the player (see [`world::clone_ped`]); it turns up
     /// where the player stands, so then `at` is there.
-    Asked { model: u64, at: Vector3, since: Instant, before: Option<Guid>, made: Option<Guid>, clone: bool },
+    Asked { model: u64, at: Vector3, since: Instant, before: Option<Guid>, clone: bool },
     Have { guid: Guid, model: u64 },
     Failed { since: Instant },
 }
@@ -413,14 +395,7 @@ pub struct Partner {
     /// waiting for the phone is logged.
     clone_marked: Option<Instant>,
     phone_wait_logged: bool,
-    /// The game's `CREATE_PED` under ViceHook failed once (or crashed the
-    /// game before): spawnPed from then on.
-    no_create: bool,
-    /// When this run wrote [`CREATE_MARK`].
-    create_marked: Option<Instant>,
-    /// The stand-in being made comes from `CREATE_PED` under ViceHook.
-    created: bool,
-    /// The stand-in came from `CREATE_PED` under ViceHook: it has the
+    /// The stand-in came from `CREATE_PED` on VODKA: it has the
     /// game's own brain, which brakes a car the mod moves unless told to
     /// drive on (see [`world::drive_on`]).
     has_brain: bool,
@@ -436,7 +411,7 @@ pub struct Partner {
     /// Since when a real gun is surely in the stand-in's hand (put there and
     /// seen to be); `None` while it is bare-handed or one is on its way.
     armed_since: Option<Instant>,
-    /// The stand-in was made by ViceHook's spawnPed (not a copy of the
+    /// The stand-in was made fresh on VODKA (not a copy of the
     /// player): it has no inventory, and a weapon put in its hand crashes
     /// the game (a read of 0 at larp-image+0x558f29b, 2026-12-19: fresh
     /// Jason/Lucia and street peds alike). It is left bare-handed.
@@ -487,9 +462,6 @@ impl Default for Partner {
             first_wanted: None,
             clone_marked: None,
             phone_wait_logged: false,
-            no_create: false,
-            create_marked: None,
-            created: false,
             has_brain: false,
             driving_on: None,
             prev_flags: 0,
@@ -549,7 +521,7 @@ impl Partner {
             self.resume(m, age);
         }
         if age > GONE {
-            // Usually a loading screen: under ViceHook their game sends
+            // Usually a loading screen: on VODKA their game sends
             // nothing then. The stand-in waits where it is, as through a
             // dropped link, rather than being deleted and made again (which
             // holds this game for a moment); the link's own timeout ends it.
@@ -622,10 +594,7 @@ impl Partner {
             dlog!(Info, "partner", "the stand-in held through the dropped link is gone now");
         }
         clear_clone_mark(self.clone_marked.take());
-        if self.create_marked.take().is_some() {
-            let _ = std::fs::remove_file(crate::vicehook::data_folder().join(CREATE_MARK));
-        }
-        *self = Partner { counts, no_clone: self.no_clone, no_create: self.no_create, ..Partner::default() };
+        *self = Partner { counts, no_clone: self.no_clone, ..Partner::default() };
     }
 
     /// Whether the stand-in is held through a dropped link (see [`hold`]).
@@ -807,38 +776,6 @@ impl Partner {
         }
     }
 
-    /// A fresh ped of `model` for the stand-in. Under ViceHook the game's own
-    /// `CREATE_PED` first: spawnPed's peds have no clothes, so nothing is
-    /// drawn (2026-12-19). spawnPed when that failed or crashed before.
-    fn fresh_ped(&mut self, m: &Mod, model: u64, at: Vector3, heading: f32) -> Spawned {
-        self.created = false;
-        if !crate::vicehook::active() || self.no_create {
-            return world::request_ped(m, model, at, heading);
-        }
-        if self.create_marked.is_none() {
-            if create_crashed_before() {
-                dlog!(Warn, "partner", "CREATE_PED under ViceHook crashed the game before ({CREATE_CRASHED} found): spawnPed from now on; delete it to try again");
-                self.no_create = true;
-                return world::request_ped(m, model, at, heading);
-            }
-            let _ = std::fs::write(crate::vicehook::data_folder().join(CREATE_MARK), "CREATE_PED was called and the game had not yet lived on 10 s after it\n");
-            self.create_marked = Some(Instant::now());
-        }
-        dlog!(Info, "partner", "about to call the game's own CREATE_PED under ViceHook for {model:016x} (a crash here is the answer)");
-        debug::flush();
-        match world::create_ped(m, model, at, heading) {
-            Spawned::Refused => {
-                dlog!(Warn, "partner", "the game refused CREATE_PED under ViceHook: spawnPed from now on");
-                self.no_create = true;
-                world::request_ped(m, model, at, heading)
-            }
-            got => {
-                self.created = true;
-                got
-            }
-        }
-    }
-
     /// Everything that belongs to one stand-in ped, forgotten.
     fn forget_ped(&mut self) {
         self.ped = Slot::Empty;
@@ -859,10 +796,6 @@ impl Partner {
         if self.clone_marked.is_some_and(|t| t.elapsed() > CLONE_SURVIVED) {
             // The game lived on after the copy: the mark goes.
             clear_clone_mark(self.clone_marked.take());
-        }
-        if self.create_marked.is_some_and(|t| t.elapsed() > CLONE_SURVIVED) {
-            self.create_marked = None;
-            let _ = std::fs::remove_file(crate::vicehook::data_folder().join(CREATE_MARK));
         }
         let model = model_for(m, s, role);
         let at = v3(s.pos);
@@ -910,9 +843,9 @@ impl Partner {
                     dlog!(Debug, "partner", "model {model:016x} loaded in {:.2} s", since.elapsed().as_secs_f32());
                 }
                 // They play the same character as this player: on Larp, copy
-                // the player. The copy turns up where they stand. Under
-                // ViceHook they get a fresh ped like anyone else.
-                let hook = crate::vicehook::active();
+                // the player. The copy turns up where they stand. On
+                // VODKA they get a fresh ped like anyone else.
+                let hook = crate::host::active();
                 let same_character = me.filter(|&p| world::model_of(m, p) == Some(model));
                 if same_character.is_some() && hook {
                     dlog!(Info, "partner", "you both play the same character ({model:016x}): a fresh one for the stand-in, not a copy of you (the copy crashed the game)");
@@ -948,30 +881,29 @@ impl Partner {
                         Spawned::Refused => {
                             dlog!(Warn, "partner", "the game refused CLONE_PED: spawning a plain {model:016x}, which may be invisible since you play the same character");
                             self.no_clone = true;
-                            (world::request_ped(m, model, at, s.heading), at, false)
+                            (world::create_ped(m, model, at, s.heading), at, false)
                         }
                         got => {
                             dlog!(Info, "partner", "you both play the same character ({model:016x}): copying your ped (CLONE_PED), since a fresh one of the player's model is invisible");
                             (got, spot, true)
                         }
                     },
-                    None => (self.fresh_ped(m, model, at, s.heading), at, false),
+                    None => (world::create_ped(m, model, at, s.heading), at, false),
                 };
                 match got {
                     Spawned::Refused => {
-                        dlog!(Warn, "partner", "the game refused the stand-in {model:016x} (CREATE_PED / spawnPed)");
+                        dlog!(Warn, "partner", "the game refused the stand-in {model:016x} (CREATE_PED)");
                         self.counts.ped_spawn_failures += 1;
                         self.ped = Slot::Failed { since: Instant::now() };
                     }
-                    got => {
-                        let made = if let Spawned::Made(g) = got { Some(g) } else { None };
-                        dlog!(Info, "partner", "asked the game for a stand-in {model:016x} at {}{}", debug::v(spot), made.map_or(String::new(), |g| format!(": made {g} in {:.2} s", asked_at.elapsed().as_secs_f32())));
-                        self.ped = Slot::Asked { model, at: spot, since: asked_at, before, made, clone };
+                    Spawned::Queued => {
+                        dlog!(Info, "partner", "asked the game for a stand-in {model:016x} at {}", debug::v(spot));
+                        self.ped = Slot::Asked { model, at: spot, since: asked_at, before, clone };
                     }
                 }
                 false
             }
-            Slot::Asked { model: asked, at: asked_at, since, before, made, clone } => {
+            Slot::Asked { model: asked, at: asked_at, since, before, clone } => {
                 if asked != model {
                     dlog!(Info, "partner", "their model changed while spawning ({asked:016x} -> {model:016x}): asking again");
                     self.ped = Slot::Empty;
@@ -979,7 +911,7 @@ impl Partner {
                 }
                 let mut not = not;
                 not.extend(before);
-                if let Some(guid) = made.or_else(|| world::closest_ped_of(m, asked_at, FIND_RADIUS, asked, &not)) {
+                if let Some(guid) = world::closest_ped_of(m, asked_at, FIND_RADIUS, asked, &not) {
                     world::make_obedient(m, guid);
                     // Their game decides whether they live: ours keeps the
                     // stand-in from dying here and drifting out of step
@@ -987,31 +919,18 @@ impl Partner {
                     world::set_invincible(m, guid, true);
                     self.forget_ped();
                     self.ped = Slot::Have { guid, model: asked };
-                    // A ped spawnPed made has no inventory: a weapon put in
-                    // its hand crashes the game (a read of 0 at
+                    // A ped made here has no inventory: a weapon put in its
+                    // hand crashes the game (a read of 0 at
                     // larp-image+0x558f29b: fresh Jason/Lucia, and a street
                     // ped too, 2026-12-19). The copy of the player has one.
-                    // The game's own CREATE_PED gives a ped with clothes (it
-                    // is drawn), but a gun in its hand still crashed the game
-                    // (2026-12-19): no inventory either.
-                    self.bare = !clone && crate::vicehook::active();
-                    self.has_brain = std::mem::take(&mut self.created);
+                    self.bare = !clone && crate::host::active();
+                    self.has_brain = self.bare;
                     self.driving_on = None;
-                    if self.has_brain {
-                        dlog!(Info, "partner", "the stand-in came from the game's own CREATE_PED (not spawnPed), so it is drawn; it stays bare-handed");
-                    }
                     self.counts.ped_spawns += 1;
                     let off = world::coords(m, guid).map_or(-1.0, |p| world::flat_distance(p, asked_at));
                     dlog!(Info, "partner", "stand-in {asked:016x} is here{}: {guid}, {off:.2} m from the spot, after {:.2} s", if clone { " (a copy of you)" } else { "" }, since.elapsed().as_secs_f32());
                     m.log(&format!("partner: stand-in {asked:016x} is here"));
                     return true;
-                }
-                if since.elapsed() > FIND_FOR && self.created {
-                    dlog!(Warn, "partner", "the game's CREATE_PED stand-in did not turn up within {} s: spawnPed from now on", FIND_FOR.as_secs());
-                    self.no_create = true;
-                    self.created = false;
-                    self.ped = Slot::Empty;
-                    return false;
                 }
                 if since.elapsed() > FIND_FOR {
                     dlog!(Warn, "partner", "stand-in {asked:016x} did not turn up within {} s at {}; trying again", FIND_FOR.as_secs(), debug::v(asked_at));
@@ -1122,7 +1041,7 @@ impl Partner {
         if self.bare && want != world::UNARMED {
             if !self.bare_logged {
                 self.bare_logged = true;
-                dlog!(Info, "partner", "they hold {want:08x}, but the stand-in stays bare-handed: a ped made by spawnPed has no inventory, and a weapon in its hand crashes the game");
+                dlog!(Info, "partner", "they hold {want:08x}, but the stand-in stays bare-handed: a ped made fresh has no inventory, and a weapon in its hand crashes the game");
             }
             return;
         }
@@ -1338,14 +1257,13 @@ impl Partner {
                     let asked_at = Instant::now();
                     self.car = match world::request_vehicle(m, v.model, at, v.rot[2]) {
                         Spawned::Refused => {
-                            dlog!(Warn, "partner", "the game refused a copy of {:016x} (CREATE_VEHICLE / spawnVehicle)", v.model);
+                            dlog!(Warn, "partner", "the game refused a copy of {:016x} (CREATE_VEHICLE)", v.model);
                             self.counts.car_spawn_failures += 1;
                             Slot::Failed { since: Instant::now() }
                         }
-                        got => {
-                            let made = if let Spawned::Made(g) = got { Some(g) } else { None };
-                            dlog!(Info, "partner", "they are in vehicle {:016x} (seat {}): asked for a copy at {}{}", v.model, v.seat, debug::a3(v.pos), made.map_or(String::new(), |g| format!(": made {g} in {:.2} s", asked_at.elapsed().as_secs_f32())));
-                            Slot::Asked { model: v.model, at, since: asked_at, before, made, clone: false }
+                        Spawned::Queued => {
+                            dlog!(Info, "partner", "they are in vehicle {:016x} (seat {}): asked for a copy at {}", v.model, v.seat, debug::a3(v.pos));
+                            Slot::Asked { model: v.model, at, since: asked_at, before, clone: false }
                         }
                     };
                 } else if !matches!(self.loading, Some((was, _)) if was == v.model) {
@@ -1354,8 +1272,8 @@ impl Partner {
                 }
                 return;
             }
-            Slot::Asked { model, at: asked_at, since, before, made, .. } => {
-                match made.or_else(|| world::closest_vehicle(m, asked_at, FIND_RADIUS, model).filter(|g| Some(*g) != before && Some(*g) != my_car)) {
+            Slot::Asked { model, at: asked_at, since, before, .. } => {
+                match world::closest_vehicle(m, asked_at, FIND_RADIUS, model).filter(|g| Some(*g) != before && Some(*g) != my_car) {
                     Some(guid) => {
                         world::set_invincible(m, guid, true);
                         self.car = Slot::Have { guid, model };
@@ -1461,15 +1379,7 @@ impl Partner {
                 self.car = Slot::Empty;
                 self.looks = None;
             }
-            Slot::Asked { made, .. } => {
-                // A copy asked for a moment ago: not wanted after all.
-                if let Some(g) = made {
-                    dlog!(Info, "partner", "deleting the copy of their car {g} that was on its way: they are in yours");
-                    world::delete(m, g, true);
-                    self.counts.deletes += 1;
-                }
-                self.car = Slot::Empty;
-            }
+            Slot::Asked { .. } => self.car = Slot::Empty,
             _ => {}
         }
     }
@@ -1682,7 +1592,7 @@ mod tests {
     }
 
     #[test]
-    fn the_player_is_never_copied_under_vicehook() {
+    fn the_player_is_never_copied_on_vodka() {
         assert!(!copies_the_player(true, true, false), "the copy crashed a guest's game");
         assert!(copies_the_player(true, false, false));
         assert!(!copies_the_player(true, false, true), "it failed once: not again");

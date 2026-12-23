@@ -579,11 +579,6 @@ impl FieldTest {
                 return None;
             }
             match world::request_vehicle(m, model, at, heading) {
-                Spawned::Made(g) => {
-                    dlog!(Info, "fieldtest", "spawned car {g:?} ({model:016x})");
-                    self.mem.spawned = Some(g);
-                    return Some(g);
-                }
                 Spawned::Queued => self.mem.spawning = Some((model, at, heading, true)),
                 Spawned::Refused => {
                     self.mem.note = format!("the game refused to spawn {model:016x}");

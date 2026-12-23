@@ -13,7 +13,7 @@
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
 use crate::debug::dlog;
-use crate::vicehook;
+use crate::host;
 
 const CHANNEL: u32 = 0xC44A_10D7;
 const EVENT: u32 = 0xE15D_E0A1;
@@ -390,7 +390,7 @@ extern "system" fn on_step(pointers: *const usize) -> i32 {
             for (slot, v) in h.iter().zip(values) {
                 slot.store(v, Ordering::Relaxed);
             }
-            if let Some(base) = vicehook::game_base() {
+            if let Some(base) = host::game_base() {
                 let rsp = reg(0x98) as usize;
                 let mut k = 0;
                 let mut at = rsp;
@@ -414,7 +414,7 @@ extern "system" fn on_step(pointers: *const usize) -> i32 {
 /// Logs the hits after the first `told`; returns how many are told now.
 fn report(told: usize) -> usize {
     let n = HIT_COUNT.load(Ordering::Relaxed).min(HITS);
-    let base = vicehook::game_base().unwrap_or(0) as u64;
+    let base = host::game_base().unwrap_or(0) as u64;
     let name = |v: u64| if base != 0 && (base..base + 0x1400_0000).contains(&v) { format!("game+{:#x}", v - base) } else { format!("{v:#x}") };
     for (i, h) in HIT.iter().enumerate().take(n).skip(told) {
         let v: Vec<u64> = h.iter().map(|x| x.load(Ordering::Relaxed)).collect();

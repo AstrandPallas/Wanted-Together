@@ -12,7 +12,7 @@ use larp_mod_api::panel::{Panel, Surface};
 use larp_mod_api::{Guid, Mod, Tone, Vector3};
 
 use crate::debug::dlog;
-use crate::{team, vicehook, world};
+use crate::{host, team, world};
 
 /// When each later check runs, after the start.
 const CHECK_AT: Duration = Duration::from_secs(2);
@@ -116,7 +116,7 @@ impl SelfTest {
         if self.stage < 4
             && let Some((x, y)) = world::screen_point(m, Vector3::new(at.x, at.y, at.z + 1.15))
         {
-            vicehook::label("co-op name tag test", x, y - 0.03, 1.0, 0x7EC8_FFFF);
+            host::label("co-op name tag test", x, y - 0.03, 1.0, 0x7EC8_FFFF);
         }
         true
     }
@@ -164,10 +164,10 @@ impl SelfTest {
         }
         let point = world::screen_point(m, Vector3::new(at.x, at.y, at.z + 1.15));
         self.add(format!("screen point over your head {point:?}"), verdict(point));
-        if vicehook::active() {
+        if host::active() {
             self.add("\"co-op name tag test\" over your head?".into(), Outcome::Note);
         } else {
-            self.add("names over heads need VODKA (ViceHook)".into(), Outcome::Note);
+            self.add("names over heads need VODKA".into(), Outcome::Note);
         }
         self.add(format!("your waypoint: {:?}", world::waypoint(m).map(|w| (w.x.round(), w.y.round()))), Outcome::Note);
         // Bring and catch-up land on the game's safe spot next to the target:

@@ -6,7 +6,7 @@ use larp_mod_api::store::Store;
 use larp_mod_api::{Mod, vk};
 
 use crate::debug::{Level, dlog};
-use crate::{companion, follow, phone, team, vicehook};
+use crate::{companion, follow, host, phone, team};
 
 /// A key by name (`F1`..`F12`, `Home`, `End`, `Insert`, `Delete`,
 /// `PageUp`, `PageDown`, `Pause`, or a letter or digit), and back.
@@ -50,10 +50,10 @@ pub(crate) fn key_name(key: u32) -> String {
 
 /// The menu and mark keys when `settings.txt` names none. VODKA keeps F5
 /// to F10 for itself (F7 its first-person view, F8 the vehicle camera)
-/// and Kerosene takes F2-F4, F11 and F12 there, so under ViceHook they are
+/// and Kerosene takes F2-F4, F11 and F12 there, so on VODKA they are
 /// F1 and Home; under larp F7 and F8.
 fn default_keys() -> (u32, u32) {
-    if vicehook::active() { (vk::F1, vk::HOME) } else { (vk::F7, vk::F8) }
+    if host::active() { (vk::F1, vk::HOME) } else { (vk::F7, vk::F8) }
 }
 
 /// Following the host's rain and wind is experimental: off until switched on.

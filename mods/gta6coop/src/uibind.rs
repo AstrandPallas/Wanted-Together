@@ -21,14 +21,14 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use crate::debug::dlog;
 use crate::glass::readable;
-use crate::vicehook;
+use crate::host;
 
 const REGISTER_OBJECT: u64 = 0xa6f1_6282_0ac1_73a1;
 const REGISTER_TYPE: u64 = 0x5af1_636d_a00f_3260;
 const NOTIFY: u64 = 0x635b_9dbe_c306_df1d;
 const NOTIFY_BY_HASH: u64 = 0x329e_e9ee_5730_da8c;
 const UNREGISTER_OBJECT: u64 = 0x74ec_2c52_5d39_9f5c;
-/// Natives scripts call every frame, tried in order: the first ViceHook
+/// Natives scripts call every frame, tried in order: the first the host
 /// lets the mod watch runs its watcher on the script thread while scripts
 /// run, where they announce fields. (Test 18 asked with an old hash for
 /// `GET_GAME_TIMER` and was refused.)
@@ -205,7 +205,7 @@ fn register_as_settings_from_here() {
     if slot == 0 {
         return;
     }
-    let Some(base) = crate::vicehook::game_base() else { return };
+    let Some(base) = crate::host::game_base() else { return };
     let note = match handle_table().and_then(|t| handle_object(t, slot - 1)) {
         Some(ours) => {
             let at = ours as usize;
@@ -299,7 +299,7 @@ const BINDING_MAP: usize = 0x9e2_4948;
 
 /// Test 56: what the map holds for `key`: (binding, owner script, object).
 fn binding_of(key: u32) -> Option<(u64, u32, Option<u64>)> {
-    let base = crate::vicehook::game_base()?;
+    let base = crate::host::game_base()?;
     let groups = word(base + BINDING_MAP)? as u32 as usize;
     let at = word(base + BINDING_MAP + 8)? as usize;
     if groups == 0 || groups > 0x1000 || !readable(at, groups * 0x190) {
@@ -348,7 +348,7 @@ const WALLPAPERS_AT: usize = 0x88;
 /// Test 46: asks the script thread to make an object of `class` and
 /// register it under `COOP_APP`. Checks this build's code first.
 fn make_object(class: u64) -> Result<(), String> {
-    let base = vicehook::game_base().ok_or("no game base")?;
+    let base = host::game_base().ok_or("no game base")?;
     bytes_at(base + NEW_OBJECT_RVA, &NEW_OBJECT_START).map_err(|e| format!("new object: {e}"))?;
     bytes_at(base + REGISTER_RVA, &REGISTER_START).map_err(|e| format!("register: {e}"))?;
     MAKE_CLASS.store(class, Ordering::Release);
@@ -360,7 +360,7 @@ fn make_from_here() {
     if class == 0 || game_allocator().is_none() || MAKE_CLASS.compare_exchange(class, 0, Ordering::AcqRel, Ordering::Acquire).is_err() {
         return;
     }
-    let Some(base) = vicehook::game_base() else { return };
+    let Some(base) = host::game_base() else { return };
     // SAFETY: both functions' first bytes were checked; this is a game
     // script thread with its heap (TLS+0x1470), as the game's own callers
     // are. The new object is only on our stack until it is registered, and
@@ -489,13 +489,13 @@ type SendEventFn = unsafe extern "win64" fn(usize, u32, *const [u32; 6]);
 /// build's code first.
 /// The event sender's address in this build, once its bytes check out.
 pub fn phone_event_sender() -> Option<usize> {
-    let base = vicehook::game_base()?;
+    let base = host::game_base()?;
     bytes_at(base + SEND_EVENT_RVA, &SEND_EVENT_START).ok()?;
     Some(base + SEND_EVENT_RVA)
 }
 
 pub fn send_phone_event(hash: u32) -> Result<(), String> {
-    let base = vicehook::game_base().ok_or("no game base")?;
+    let base = host::game_base().ok_or("no game base")?;
     bytes_at(base + SEND_EVENT_RVA, &SEND_EVENT_START).map_err(|e| format!("the event sender: {e}"))?;
     bytes_at(base + DISPATCHER_LOAD_RVA, &DISPATCHER_LOAD).map_err(|e| format!("the dispatcher's load: {e}"))?;
     let dispatcher = read_bytes::<8>(base + DISPATCHER_RVA).map(usize::from_le_bytes).ok_or("the dispatcher's global isn't readable")?;
@@ -561,7 +561,7 @@ static ANNOUNCE_RSP: AtomicUsize = AtomicUsize::new(0);
 /// The return addresses below `rsp` (the frames the change called, outer
 /// first), as game RVAs or module+offset.
 fn frames_below(rsp: usize) -> String {
-    let Some(base) = vicehook::game_base() else { return "no game base".into() };
+    let Some(base) = host::game_base() else { return "no game base".into() };
     let region = |a: usize| match crate::glass::region_of(a) {
         Some((b, n, st, pr)) => format!("[{b:#x}+{n:#x} state {st:#x} protect {pr:#x}]"),
         None => "[unknown]".into(),
@@ -625,7 +625,7 @@ struct Context {
 fn where_is(tid: u32) -> String {
     const SUSPEND_GET_CONTEXT: u32 = 0x0002 | 0x0008;
     const CONTEXT_CONTROL: u32 = 0x0010_0001;
-    let Some(base) = vicehook::game_base() else { return "no game base".into() };
+    let Some(base) = host::game_base() else { return "no game base".into() };
     // SAFETY: Win32 calls on a thread of this process; the thread is
     // resumed before the handle is closed, and only its stack is read.
     unsafe {
@@ -693,7 +693,7 @@ fn game_tls_slot() -> Option<usize> {
     if known != usize::MAX {
         return Some(known);
     }
-    let read = vicehook::game_base()? + TLS_READ_AT;
+    let read = host::game_base()? + TLS_READ_AT;
     let code = read_bytes::<9>(read)?;
     let slot = if code == [0x65, 0x48, 0x8b, 0x04, 0x25, 0x58, 0, 0, 0] {
         0
@@ -756,7 +756,7 @@ fn game_thread_id() -> Option<u64> {
 }
 
 fn ui_owner() -> Option<u64> {
-    let g = vicehook::game_base()? + UI_MANAGER_RVA;
+    let g = host::game_base()? + UI_MANAGER_RVA;
     if !readable(g, 8) {
         return None;
     }
@@ -787,7 +787,7 @@ fn announce_from_here() {
         return;
     }
     // Test 26's snapshot: without the game's allocator the change faults,
-    // ViceHook drops the watcher, and the UI lock stays held for good.
+    // the watcher is dropped, and the UI lock stays held for good.
     if game_allocator().is_none() {
         NO_ALLOCATOR.fetch_add(1, Ordering::Relaxed);
         return;
@@ -879,10 +879,10 @@ static FAULT: [AtomicU64; 11] = [const { AtomicU64::new(0) }; 11];
 static FAULT_STACK: [AtomicU64; 16] = [const { AtomicU64::new(0) }; 16];
 static FAULT_FREED: AtomicU64 = AtomicU64::new(0);
 
-/// Sees a fault before ViceHook's guard does. Only on the announcing
+/// Sees a fault before the host's guard does. Only on the announcing
 /// thread mid-announce: notes it, gives the UI lock back (the code that
 /// took it won't run again, and a held lock froze the game in Tests
-/// 22-27), and lets the fault go on to ViceHook as before.
+/// 22-27), and lets the fault go on as before.
 extern "system" fn on_fault(pointers: *const usize) -> i32 {
     const CONTINUE_SEARCH: i32 = 0;
     // SAFETY: plain Win32 call.
@@ -902,7 +902,7 @@ extern "system" fn on_fault(pointers: *const usize) -> i32 {
         for (slot, v) in FAULT.iter().zip(values) {
             slot.store(v, Ordering::Relaxed);
         }
-        if let Some(base) = vicehook::game_base() {
+        if let Some(base) = host::game_base() {
             let rsp = reg(0x98) as usize;
             let mut n = 0;
             let mut at = rsp;
@@ -937,7 +937,7 @@ fn fault_report() -> Option<String> {
     if v[0] == 0 {
         return None;
     }
-    let base = vicehook::game_base().unwrap_or(0) as u64;
+    let base = host::game_base().unwrap_or(0) as u64;
     let rip = if base != 0 && (base..base + 0x1400_0000).contains(&v[1]) { format!("game+{:#x}", v[1] - base) } else { format!("{:#x}", v[1]) };
     let stack: Vec<String> = FAULT_STACK.iter().map(|f| f.load(Ordering::Relaxed)).take_while(|&r| r != 0).map(|r| format!("{r:#x}")).collect();
     Some(format!(
@@ -1045,7 +1045,7 @@ extern "C" fn on_call(id: u64, args: *const u64, argc: i32, _ret: *const u64) {
     let mut a = [0u64; 2];
     if !args.is_null() {
         for (i, cell) in a.iter_mut().enumerate().take(argc.clamp(0, 2) as usize) {
-            // SAFETY: ViceHook gives `argc` readable cells at `args`.
+            // SAFETY: the host gives `argc` readable cells at `args`.
             *cell = unsafe { *args.add(i) };
         }
     }
@@ -1085,7 +1085,7 @@ fn capture_young(at: usize) {
     if SETTINGS_HEAD.lock().unwrap_or_else(PoisonError::into_inner).is_none() {
         return;
     }
-    let Some(young) = vicehook::game_base().and_then(|b| word(b + YOUNG_AT)) else { return };
+    let Some(young) = host::game_base().and_then(|b| word(b + YOUNG_AT)) else { return };
     let young = young as usize;
     if at < young + 0x100 || at >= young + 0x20_0000 - 0x100 {
         return;
@@ -1479,6 +1479,47 @@ const UNLOCK_START: [u8; 8] = [0x48, 0x8B, 0x01, 0xFF, 0x49, 0x10, 0x75, 0x2A];
 
 type PieceFn = unsafe extern "C" fn(usize);
 
+/// The lock every native takes, which is the UI's too: when a native faults
+/// halfway, it stays held and no script runs again.
+pub(crate) struct NativesLock {
+    at: usize,
+    release: PieceFn,
+}
+
+/// It, when this build is the one it was read from.
+pub(crate) fn natives_lock() -> Option<NativesLock> {
+    let base = host::game_base()?;
+    bytes_at(base + LOCK_RVA, &LOCK_START).and_then(|()| bytes_at(base + UNLOCK_RVA, &UNLOCK_START)).ok()?;
+    // SAFETY: the game's own unlock (its bytes just checked), called with
+    // the lock as the natives call it.
+    let release = unsafe { std::mem::transmute::<usize, PieceFn>(base + UNLOCK_RVA) };
+    readable(base + UI_LOCK_RVA, 0x20).then_some(NativesLock { at: base + UI_LOCK_RVA, release })
+}
+
+impl NativesLock {
+    /// How many times this thread holds it.
+    pub(crate) fn held(&self) -> u32 {
+        /// Where the take reads this thread's id from (`mov edi, [rax+1454h]`),
+        /// less 4: it is the upper half there.
+        const OWNER_ID_AT: usize = 0x1450;
+        /// The count, after the lock's word.
+        const COUNT_AT: usize = 0x10;
+        let Some(me) = game_tls_field(OWNER_ID_AT).map(|v| (v >> 32) as u32) else { return 0 };
+        // SAFETY: checked readable when it was found.
+        unsafe {
+            let word = std::ptr::read_volatile(self.at as *const u64);
+            if (word >> 32) as u32 == me && me != u32::MAX { std::ptr::read_volatile((self.at + COUNT_AT) as *const u32) } else { 0 }
+        }
+    }
+
+    /// Gives it back once. Only while this thread holds it.
+    pub(crate) fn release(&self) -> bool {
+        // SAFETY: as in `natives_lock`.
+        unsafe { (self.release)(self.at) };
+        true
+    }
+}
+
 /// The handler's pieces: (lock, take it, field changed, let it go).
 struct Notify {
     lock: usize,
@@ -1502,7 +1543,7 @@ fn bytes_at(at: usize, want: &[u8]) -> Result<(), String> {
 }
 
 fn notify_pieces() -> Result<Notify, String> {
-    let base = vicehook::game_base().ok_or("no game base from ViceHook")?;
+    let base = host::game_base().ok_or("no game base")?;
     bytes_at(base + NOTIFY_RVA + 6, &NOTIFY_PAST_HOOK).map_err(|e| format!("the handler: {e}"))?;
     bytes_at(base + NOTIFY_RVA + 0x3a, &NOTIFY_HASH_LOAD).map_err(|e| format!("the handler: {e}"))?;
     bytes_at(base + LOCK_RVA, &LOCK_START).map_err(|e| format!("the lock: {e}"))?;
@@ -1588,7 +1629,7 @@ impl UiBind {
             let w: Vec<&str> = [
                 (REGISTER_OBJECT, "register object"),
                 (REGISTER_TYPE, "register type"),
-                // The notify natives aren't watched: ViceHook's watch would
+                // The notify natives aren't watched: a watch would
                 // patch the handler the mod calls (Test 15 found its first
                 // bytes changed). Tests 13 and 14 showed Weather's fields
                 // sit 8 bytes past the registered pointer.
@@ -1601,12 +1642,12 @@ impl UiBind {
                 .chain(if NOTIFY_WATCH { vec![(NOTIFY, "field changed"), (NOTIFY_BY_HASH, "field changed by hash")] } else { vec![] })
                 .collect::<Vec<_>>()
                 .iter()
-                .filter(|(id, _)| vicehook::watch_native(*id, on_call))
+                .filter(|(id, _)| host::watch_native(*id, on_call))
                 .map(|(_, n)| *n)
                 .collect();
             // All of them: only a call on a thread with the game's
             // allocator may announce, and which threads call what varies.
-            let timer: Vec<&str> = EVERY_FRAME.iter().filter(|(id, _)| vicehook::watch_native(*id, on_timer)).map(|(_, n)| *n).collect();
+            let timer: Vec<&str> = EVERY_FRAME.iter().filter(|(id, _)| host::watch_native(*id, on_timer)).map(|(_, n)| *n).collect();
             let timer = if timer.is_empty() { "none would be watched".to_string() } else { timer.join(", ") };
             dlog!(Info, "uibind", "watching the UI data natives: {}; announcing after: {timer}", w.join(", "));
             self.watching = Some(!w.is_empty());
@@ -1703,7 +1744,7 @@ impl UiBind {
         if !self.live_searched {
             self.live_searched = true;
             let head = *SETTINGS_HEAD.lock().unwrap_or_else(PoisonError::into_inner);
-            let young = vicehook::game_base().and_then(|b| word(b + YOUNG_AT));
+            let young = host::game_base().and_then(|b| word(b + YOUNG_AT));
             let table = handle_table();
             let in_young = young.map(|y| object >= y && object < y + 0x20_0000);
             dlog!(
@@ -2243,7 +2284,7 @@ fn app_known_from_here() {
         return;
     }
     APP_KNOWN_AT.store(now_ms(), Ordering::Relaxed);
-    let Some(base) = vicehook::game_base() else { return };
+    let Some(base) = host::game_base() else { return };
     let types = word(base + UI_TYPES).unwrap_or(0) as usize;
     let knows = word(types).and_then(|v| word(v as usize + 0x18)).unwrap_or(0) as usize;
     let id = word(class + 0x18).unwrap_or(0) as u32;
@@ -2260,7 +2301,7 @@ fn start_class_search() {
     if CLASSES.iter().all(|c| c.load(Ordering::Acquire) != 0) || CLASS_SEARCHING.swap(true, Ordering::AcqRel) {
         return;
     }
-    let Some(base) = vicehook::game_base() else {
+    let Some(base) = host::game_base() else {
         CLASS_SEARCHING.store(false, Ordering::Release);
         return;
     };
@@ -2296,7 +2337,7 @@ fn coop_from_here() {
     if ask == 0 || game_allocator().is_none() {
         return;
     }
-    let Some(base) = vicehook::game_base() else { return };
+    let Some(base) = host::game_base() else { return };
     // Never wait on the UI's lock here (Test 17 froze doing that): try
     // again on a later call if anyone holds it.
     if word(base + UI_LOCK_RVA) != Some(LOCK_FREE) {
