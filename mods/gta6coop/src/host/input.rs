@@ -145,9 +145,6 @@ impl Input {
 }
 
 static INPUT: Mutex<Input> = Mutex::new(Input::new());
-/// A controller was used last, not the keyboard: the phone app shows its
-/// buttons.
-static USING_PAD: AtomicBool = AtomicBool::new(false);
 /// Buttons the game's menu controls hold, for controllers not seen here.
 static GAME_PAD: AtomicU32 = AtomicU32::new(0);
 static CAPTURE: AtomicBool = AtomicBool::new(false);
@@ -189,11 +186,6 @@ fn char_of(vk: u32, shift: bool) -> Option<char> {
 pub fn begin_tick() {
     let mut i = lock(&INPUT);
     i.begin(GAME_PAD.load(Ordering::Relaxed));
-    if i.pad_pressed != 0 || i.pad.left_x.abs() > 0.6 || i.pad.left_y.abs() > 0.6 {
-        USING_PAD.store(true, Ordering::Relaxed);
-    } else if i.pressed.iter().any(|&k| k) {
-        USING_PAD.store(false, Ordering::Relaxed);
-    }
     LAST_TICK.store(win::now_ms(), Ordering::Relaxed);
 }
 
@@ -213,18 +205,9 @@ pub fn pad_pressed(buttons: u32) -> bool {
     lock(&INPUT).pad_pressed & buttons != 0
 }
 
-pub fn using_pad() -> bool {
-    USING_PAD.load(Ordering::Relaxed)
-}
-
 /// The buttons the game's menu controls hold now, for the next tick.
 pub fn set_game_pad(buttons: u32) {
     GAME_PAD.store(buttons, Ordering::Relaxed);
-}
-
-/// The controller read here: its XInput buttons, or `None` without one.
-pub fn pad_seen() -> Option<u16> {
-    lock(&INPUT).now.map(|p| p.buttons)
 }
 
 /// Keeps keys and the menu buttons from the game while `on`.

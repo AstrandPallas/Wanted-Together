@@ -1,8 +1,6 @@
-//! Drawing in software into a picture: the Co-op app drawn for the phone's
-//! own screen (`phone.rs` uploads it as `gta6coop_screen`, which the
-//! game's picture-only phone app shows; see docs/phone-in-phone.md).
-//! Smoothed polygons and lines, text from glyphs made by
-//! `tools/make_phone_font.py` (DejaVu Sans), and a scaled RGBA image.
+//! Drawing in software into a picture: smoothed shapes, and text from
+//! glyphs made by `tools/make_phone_font.py` (DejaVu Sans). For the panels
+//! and names the host shows over the game.
 
 use std::sync::OnceLock;
 
@@ -17,16 +15,6 @@ pub struct Canvas {
 const SUBROWS: usize = 4;
 
 impl Canvas {
-    /// A canvas filled with `rgba` (0xRRGGBBAA).
-    pub fn new(w: usize, h: usize, rgba: u32) -> Self {
-        let c = rgba.to_be_bytes();
-        let mut px = Vec::with_capacity(w * h * 4);
-        for _ in 0..w * h {
-            px.extend_from_slice(&[c[0], c[1], c[2], 255]);
-        }
-        Canvas { w, h, px }
-    }
-
     /// A canvas with nothing on it, to be laid over something else.
     pub fn clear(w: usize, h: usize) -> Self {
         Canvas { w, h, px: vec![0; w * h * 4] }
@@ -103,18 +91,6 @@ impl Canvas {
         }
     }
 
-    /// A line `width` pixels thick from (`x1`, `y1`) to (`x2`, `y2`).
-    pub fn line(&mut self, [x1, y1, x2, y2]: [f32; 4], width: f32, rgba: u32) {
-        let (dx, dy) = (x2 - x1, y2 - y1);
-        let len = (dx * dx + dy * dy).sqrt();
-        if len <= 0.0 {
-            return;
-        }
-        let half = width.max(1.0) / 2.0;
-        let (nx, ny) = (-dy / len * half, dx / len * half);
-        self.fill_poly(&[x1 + nx, y1 + ny, x2 + nx, y2 + ny, x2 - nx, y2 - ny, x1 - nx, y1 - ny], rgba);
-    }
-
     /// `text` with its line's top at `top`, `size` pixels to the em, from
     /// `x` by `align` (0: its left edge, 1: its middle, 2: its right edge).
     pub fn text(&mut self, font: &Font, text: &str, x: f32, top: f32, size: f32, rgba: u32, align: i32) {
@@ -151,46 +127,6 @@ impl Canvas {
                 }
             }
             pen += f32::from(g.advance) / 16.0 * scale;
-        }
-    }
-
-    /// The RGBA image `src` (`sw` by `sh`) scaled into the box at (`x`,
-    /// `y`), `w` by `h` pixels, laid over what is there by its alpha.
-    pub fn image(&mut self, src: &[u8], sw: usize, sh: usize, [x, y, w, h]: [f32; 4]) {
-        if w <= 0.0 || h <= 0.0 || src.len() < sw * sh * 4 {
-            return;
-        }
-        let (kx, ky) = (sw as f32 / w, sh as f32 / h);
-        let x0 = x.floor().max(0.0) as usize;
-        let x1 = ((x + w).ceil().max(0.0) as usize).min(self.w);
-        let y0 = y.floor().max(0.0) as usize;
-        let y1 = ((y + h).ceil().max(0.0) as usize).min(self.h);
-        let n = (kx.max(ky).ceil() as usize).clamp(1, 4);
-        for py in y0..y1 {
-            for px in x0..x1 {
-                let mut sum = [0.0f32; 4];
-                let mut count = 0.0;
-                for sy in 0..n {
-                    for sx in 0..n {
-                        let fx = ((px as f32 + (sx as f32 + 0.5) / n as f32 - x) * kx).floor();
-                        let fy = ((py as f32 + (sy as f32 + 0.5) / n as f32 - y) * ky).floor();
-                        if fx < 0.0 || fy < 0.0 || fx as usize >= sw || fy as usize >= sh {
-                            continue;
-                        }
-                        let s = &src[(fy as usize * sw + fx as usize) * 4..][..4];
-                        let a = f32::from(s[3]) / 255.0;
-                        for i in 0..3 {
-                            sum[i] += f32::from(s[i]) * a;
-                        }
-                        sum[3] += a;
-                        count += 1.0;
-                    }
-                }
-                if count > 0.0 && sum[3] > 0.0 {
-                    let rgb = [sum[0] / sum[3], sum[1] / sum[3], sum[2] / sum[3]].map(|v| v.round().clamp(0.0, 255.0) as u32);
-                    self.blend(px, py, rgb[0] << 24 | rgb[1] << 16 | rgb[2] << 8 | 0xFF, sum[3] / count);
-                }
-            }
         }
     }
 }
@@ -275,67 +211,51 @@ impl Font {
 }
 
 static REGULAR: OnceLock<Option<Font>> = OnceLock::new();
-static BOLD: OnceLock<Option<Font>> = OnceLock::new();
 
 /// DejaVu Sans.
 pub fn regular() -> Option<&'static Font> {
     REGULAR.get_or_init(|| Font::parse(include_bytes!("../assets/font_regular.glyphs"))).as_ref()
 }
 
-/// DejaVu Sans Bold.
-pub fn bold() -> Option<&'static Font> {
-    BOLD.get_or_init(|| Font::parse(include_bytes!("../assets/font_bold.glyphs"))).as_ref()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn at(c: &Canvas, x: usize, y: usize) -> [u8; 3] {
-        let p = &c.px[(y * c.w + x) * 4..][..3];
-        [p[0], p[1], p[2]]
+    /// How much of the pixel is covered.
+    fn at(c: &Canvas, x: usize, y: usize) -> u8 {
+        c.px[(y * c.w + x) * 4 + 3]
     }
 
     #[test]
-    fn both_fonts_read_and_have_the_printable_ascii() {
-        for f in [regular().expect("regular"), bold().expect("bold")] {
-            assert_eq!(f.em, 40);
-            for c in ' '..='~' {
-                assert!(f.find(c).is_some(), "{c:?}");
-            }
-            assert!(f.find('…').is_some());
-            assert!(f.width("Co-op") > f.width("Co"));
+    fn the_font_reads_and_has_the_printable_ascii() {
+        let f = regular().expect("the font");
+        assert_eq!(f.em, 40);
+        for c in ' '..='~' {
+            assert!(f.find(c).is_some(), "{c:?}");
         }
+        assert!(f.find('…').is_some());
+        assert!(f.width("Co-op") > f.width("Co"));
     }
 
     #[test]
     fn a_square_is_filled_inside_and_smoothed_at_its_edge() {
-        let mut c = Canvas::new(20, 20, 0x0000_00FF);
+        let mut c = Canvas::clear(20, 20);
         c.fill_poly(&[5.0, 5.0, 15.5, 5.0, 15.5, 15.0, 5.0, 15.0], 0xFF00_00FF);
-        assert_eq!(at(&c, 10, 10), [255, 0, 0]);
-        assert_eq!(at(&c, 2, 2), [0, 0, 0]);
+        assert_eq!(c.px[(10 * 20 + 10) * 4..][..4], [255, 0, 0, 255]);
+        assert_eq!(at(&c, 2, 2), 0);
         // Half of the column at x = 15 is inside.
-        let edge = at(&c, 15, 10)[0];
+        let edge = at(&c, 15, 10);
         assert!((120..=135).contains(&edge), "{edge}");
     }
 
     #[test]
     fn text_marks_its_box_and_aligns() {
         let f = regular().unwrap();
-        let mut c = Canvas::new(200, 60, 0x0000_00FF);
+        let mut c = Canvas::clear(200, 60);
         c.text(f, "MM", 100.0, 10.0, 30.0, 0xFFFF_FFFF, 2);
-        let lit = |x0: usize, x1: usize| (x0..x1).any(|x| (0..60).any(|y| at(&c, x, y)[0] > 128));
+        let lit = |x0: usize, x1: usize| (x0..x1).any(|x| (0..60).any(|y| at(&c, x, y) > 128));
         assert!(lit(60, 100), "right-aligned text ends at x = 100");
         assert!(!lit(101, 200));
         assert!(!lit(0, 40));
-    }
-
-    #[test]
-    fn an_image_lands_in_its_box() {
-        let src = [0u8, 255, 0, 255].repeat(4);
-        let mut c = Canvas::new(10, 10, 0x0000_00FF);
-        c.image(&src, 2, 2, [2.0, 2.0, 4.0, 4.0]);
-        assert_eq!(at(&c, 3, 3), [0, 255, 0]);
-        assert_eq!(at(&c, 8, 8), [0, 0, 0]);
     }
 }

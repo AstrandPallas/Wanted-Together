@@ -1,7 +1,7 @@
 //! Looks at the game's own state before a native is asked something that
 //! would freeze or end the game.
 
-use super::game_base;
+use super::{game_base, win};
 
 /// `GET_DOOR_FROM_ENTITY`'s body in the game build this was read from: it
 /// names the four functions below by their distance, so the same bytes at the
@@ -30,7 +30,7 @@ pub fn door_can_be_asked(entity: larp_mod_api::Guid) -> Option<bool> {
     let base = game_base()?;
     let at = base + DOOR_OF_AT;
     // SAFETY: checked readable first.
-    let same = || crate::glass::readable(at, DOOR_OF.len()) && unsafe { std::ptr::read_unaligned(at as *const [u8; 122]) } == DOOR_OF;
+    let same = || win::readable(at, DOOR_OF.len()) && unsafe { std::ptr::read_unaligned(at as *const [u8; 122]) } == DOOR_OF;
     if !*SAME.get_or_init(same) {
         return None;
     }
@@ -78,7 +78,7 @@ pub fn free_holds(most: usize) -> Option<usize> {
     let base = game_base()?;
     let at = base + HOLD_AT;
     // SAFETY: checked readable first.
-    let same = || crate::glass::readable(at, HOLD.len()) && unsafe { std::ptr::read_unaligned(at as *const [u8; HOLD.len()]) } == HOLD;
+    let same = || win::readable(at, HOLD.len()) && unsafe { std::ptr::read_unaligned(at as *const [u8; HOLD.len()]) } == HOLD;
     if !*SAME.get_or_init(same) {
         return None;
     }

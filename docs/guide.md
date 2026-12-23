@@ -57,7 +57,7 @@ Every feature, command and setting. To install the mod and start a session, see 
 - **Version check:** a host refuses a different protocol and names both versions. A different build with the same protocol gets a warning.
 - **Sending a log:** if your last game crashed, the mod says so when your partner joins. `mod coop log send` (or the co-op menu, Send a log to my partner) sends that log, with the game's crash report at its top, to your partner, whose game keeps it in its `logs` folder as `partner-<name>-<file>`. `mod coop log send current` sends this game's log. Nothing is sent unless you ask.
 - **Session summary:** when a session ends, the log gets a short report: length, link quality, downs, revives, rides and each feature's counts.
-- **The menu on the phone** (VODKA with [VISE](https://github.com/letilav0/VISE)): a **Co-op** app on the game's own phone opens the co-op menu on the phone's screen. See [The Co-op app on the phone](#the-co-op-app-on-the-phone).
+- **An app on the phone** (VODKA): a **Co-op** app on the game's own phone hosts a session and shows how it stands. See [The Co-op app on the phone](#the-co-op-app-on-the-phone).
 
 ## Not yet
 
@@ -74,7 +74,7 @@ Every feature, command and setting. To install the mod and start a session, see 
 
 ## Commands
 
-In the game, press **F7** for the menu (**F1** on VODKA, or the **Co-op** app on the phone with VISE), or use the F9 console (larp only):
+In the game, press **F7** for the menu (**F1** on VODKA), or use the F9 console (larp only):
 
 | Command | What it does |
 |---|---|
@@ -174,30 +174,18 @@ On Larp you can copy a new build over the old one while the game runs, and Larp 
 
 ## The Co-op app on the phone
 
-This is the one part that needs another mod. Without it, use the F1 menu, which does the same.
+On VODKA the game's own phone has one app more, **Co-op**. It needs no other mod.
 
-With [VISE](https://github.com/letilav0/VISE) installed (the VI Script Extender, which [FruitBowl](https://github.com/lethaltoast/FruitBowl) also uses), the co-op menu is an app on the game's phone:
+1. Take out the phone. The **Co-op** tile is the last one on the home screen: two neon players and a pad.
+2. Open it like any other app. It shows whether you are in a session, and has rows to **Host a session**, **Join a session** and **Invite a friend**.
+3. Go back as in any other app.
 
-1. Take out the phone. The home screen has a **Co-op** tile: two neon players and a pad (`mods/gta6coop/assets/phone_icon.png`).
-2. Open it. The co-op menu fills the phone's screen, with your session in the bar along its top. Up and Down move, Left and Right change a value, Enter acts, as in the F1 menu.
-3. **Backspace** at the top of the menu goes back to the phone's home screen. Putting the phone away closes the app.
+The app is part of the phone: the game draws it, and the phone's own keys and buttons work it, on a controller too. When your session changes while the app is open, it closes and opens again to show the new words, which takes a moment.
 
-While the app is up, only the app answers: the phone behind it and the player don't move. Each frame the mod switches off the phone's own controls (`INPUT_PHONE`, `INPUT_CELLPHONE_*`) and the play controls (`DISABLE_CONTROL_ACTION`, as VISE's own menus do), for the keyboard and every controller. The app takes its keys from Windows, so it still hears them.
+What the rows do for now: **Host a session** hosts as the menu's Host does. **Join a session** says to join from the menu, because the phone can't take an address yet. The others show your session's status. For everything else there is the menu: **F1**.
 
-**Controller:** the d-pad or left stick moves and changes a value, **A** chooses, **B** goes back. The app reads the controller two ways: itself (Xbox/XInput pads and the SDL pads the game opens), and from the game's own menu controls (`GAME_MENU_*`, `SCRIPT_PAD_*`, `FRONTEND_*`, as VISE's menus read them), so any controller the game itself works with works in the app, PlayStation pads and Steam Input included. Only the phone's own back (`GAME_MENU_CANCEL`, `FRONTEND_CANCEL`) is switched off while the app is up, so B goes back in the app and doesn't put the phone away; the app reads B through `SCRIPT_RRIGHT` instead. The log says which one was heard ("controller: …"). The keys along the bottom of the app follow whichever you used last. Typing a name or an address needs the keyboard. The first time the phone would have seen one of its controls while the app is up, the log names it ("held from the phone while the Co-op app is up").
+Settings > **Co-op app on the phone** turns it off and on (`phone_app=false` in `settings.txt`), from the next time you take the phone out.
 
-**F1** still opens the menu on the left side of the screen, for when the phone can't be used (a mission or a cutscene can take it away) or VISE isn't installed. Settings > **Co-op app on the phone (VISE)** turns the tile off and on (`phone_app=false` in `settings.txt`).
+If the tile isn't there, `mods\gta6coop\host.log` says why (the lines that start with `phone:`). After a game update the app stays away until the mod knows the new version, and the rest of the mod works without it.
 
-VISE knows where the phone's screen is on a 16:9 window. On a wider one (21:9, 32:9) the mod puts it in the 16:9 middle of the window. If the menu still isn't on the phone's screen, open the app and go to Settings > **Phone app screen position**: Left/Right on **Left edge**, **Top edge**, **Width** and **Height** move the menu at once, so you can line it up by eye. **Back to automatic** undoes it. It's kept as `phone_screen=x,y,w,h` (fractions of the window) in `settings.txt`.
-
-To install VISE on VODKA:
-
-1. Close the game and the launcher.
-2. Download `VISE-Runner-Bundle-*-windows-x64.zip` from [VISE's releases](https://github.com/letilav0/VISE/releases/latest), extract it, and run `Install-VISE.cmd /install "<VODKA folder>" --no-trainer` (leave out `--no-trainer` for VISE's own trainer menu on Insert). It puts `xinput1_4.dll`, `vise_core.dll`, its own `ViceHook.dll`, `vise.ini`, `plugins\` and `scripts\` beside `vodka.exe`.
-3. Leave `gta6coop.dll` in `mods`: it no longer goes in `plugins`.
-
-The mod finds `vise_core.dll` in the game by itself. Its log says what it found (lines from `phone`), and why there's no tile when there isn't one. VISE's own log is `vise.log` beside `vodka.exe`.
-
-The app is drawn as a phone screen: round corners on the glass, a status bar, a header with the icon and the page's name, full-width rows with the choice in pink and values in cyan, messages as a toast and the keys along the bottom. `tools\preview_phone_app.py` draws a Settings page as the app lays it out, without the game (see the file for the two commands).
-
-How it works: VISE gives native plugins the same game-UI table its Luau scripts use (`vise_core_get_gameui_api`). The mod adds the tile with `phone_app_add`, hands it the icon's pixels (`picture_rgba`, from `assets/phone_icon.rgba`, which is `phone_icon.png` unpacked), and learns of a tap from `phone_app_poll`. The game's phone has no screen for a mod's own app, so the menu is drawn over the phone's screen (`phone_screen_rect`), the way VISE's `phone_app.luau` and FruitBowl's apps do, and the phone is marked as taken (`phone_overlay_set`) while it's there. That only works on VODKA: on larp, F7 opens the menu as before.
+How it works: the phone has an app that nothing in the game opens, which only shows a picture. The mod gives that app a menu for a screen, by changing three of the phone's UI files in memory as the game loads them (nothing in the game's folder is changed), and puts a tile for it on the home screen after the game's own. See [phone-in-phone.md](phone-in-phone.md) for how that was found.

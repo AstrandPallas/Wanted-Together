@@ -6,7 +6,8 @@
 //! runs. VODKA hands over none, so here the table is made: the game's
 //! natives, found in its memory ([`image`]) and called on its script thread
 //! once a frame ([`run`]), keys and controllers ([`input`]), and panels,
-//! names and notices in windows above the game's ([`overlay`]).
+//! names and notices in windows above the game's ([`overlay`]). The co-op
+//! menu as an app on the game's phone is [`phone`].
 //!
 //! Until 0.4.1 this came from ViceHook (MIT,
 //! https://github.com/ACDevkit/vicehook), which worked much of it out; see
@@ -19,7 +20,9 @@ mod image;
 mod input;
 mod overlay;
 mod panels;
+pub mod phone;
 mod run;
+mod thread;
 mod win;
 
 use std::ffi::{CStr, CString, c_char, c_void};
@@ -32,11 +35,11 @@ use std::time::Instant;
 use larp_mod_api::{Api, CommandFn, RawPad, RawRow, ScriptStartFn, TickFn, VERSION};
 
 pub use checks::{door_can_be_asked, free_holds};
-pub use input::{pad_seen, set_game_pad};
+pub use input::set_game_pad;
 pub use run::may_start;
 
 use overlay::{Card, Look};
-use panels::{OwnedPanel, OwnedRow, OwnedSpan, panel_ops, panel_size, phone_app_layout};
+use panels::{OwnedPanel, OwnedRow, OwnedSpan, panel_ops, panel_size};
 
 static ACTIVE: AtomicBool = AtomicBool::new(false);
 static MODULE: AtomicUsize = AtomicUsize::new(0);
@@ -70,12 +73,6 @@ pub fn game_base() -> Option<usize> {
 pub fn describe() -> Option<String> {
     let i = run::image().filter(|_| active())?;
     Some(format!("game build {}, {} natives", i.build, run::natives_found()))
-}
-
-/// Has `watcher` told of each call a game script makes to native `id`. False
-/// when it can't be. Call from the tick.
-pub fn watch_native(id: u64, watcher: run::NativeWatcher) -> bool {
-    active() && run::watch(id, watcher)
 }
 
 // ---- Loading ----------------------------------------------------------------
@@ -341,63 +338,6 @@ pub fn label(text: &str, x: f32, y: f32, scale: f32, rgba: u32) -> bool {
     room
 }
 
-/// Where the menu is drawn as a phone app.
-struct InPhone {
-    /// The phone's screen: x, y, w, h as fractions of the window.
-    rect: [f32; 4],
-    /// The window's width over its height (for round corners and a square icon).
-    aspect: f32,
-    status: String,
-}
-
-/// The menu is drawn on the phone's screen instead of the left side.
-static IN_PHONE: Mutex<Option<InPhone>> = Mutex::new(None);
-
-/// Draws the menu surface on the phone's screen (`Some`: the screen, the
-/// window's width over its height, the status bar's words), or back on the
-/// left side (`None`). See `phone.rs`.
-pub fn menu_in_phone(at: Option<([f32; 4], f32, &str)>) {
-    *lock(&IN_PHONE) = at.map(|(rect, aspect, status)| InPhone { rect, aspect, status: status.to_string() });
-}
-
-/// The menu surface is drawn into the phone's picture (`menu_picture`)
-/// instead of on the screen. See `phone.rs`.
-static INTO_PICTURE: AtomicBool = AtomicBool::new(false);
-
-/// What the last picture of the menu drew, to make a new one only when
-/// something changed.
-static LAST_PICTURE: Mutex<Vec<panels::Op>> = Mutex::new(Vec::new());
-
-/// Draws the menu surface into the phone's picture (true), which keeps it
-/// off the screen, or back on the screen (false).
-pub fn menu_into_picture(on: bool) {
-    INTO_PICTURE.store(on, Ordering::Relaxed);
-    lock(&LAST_PICTURE).clear();
-}
-
-/// The menu as the phone app, drawn into a `w` by `h` RGBA picture, with
-/// `status` in its status bar; `None` when the menu isn't up or nothing
-/// changed since the last picture.
-pub fn menu_picture(w: usize, h: usize, status: &str) -> Option<Vec<u8>> {
-    let ops = {
-        let panels = lock(&PANELS);
-        let p = panels[0].as_ref()?;
-        phone_app_layout(p, [0.0, 0.0, 1.0, 1.0], w as f32 / h as f32, status, input::using_pad())
-    };
-    let mut last = lock(&LAST_PICTURE);
-    if *last == ops {
-        return None;
-    }
-    let px = panels::draw_picture(&ops, w, h);
-    *last = ops;
-    Some(px)
-}
-
-/// Whether the menu is on a page below its first (its title has a " > ").
-pub fn menu_nested() -> bool {
-    lock(&PANELS)[0].as_ref().is_some_and(|p| p.rows.iter().find(|r| r.band == 1).and_then(|r| r.spans.first()).is_some_and(|s| s.text.contains(" > ")))
-}
-
 /// What to show over the game after this tick.
 fn cards() -> Vec<Card> {
     const MENU: u32 = 1;
@@ -417,15 +357,8 @@ fn cards() -> Vec<Card> {
         .collect();
     let panels = lock(&PANELS);
     let plain = |p: &OwnedPanel| Look::Drawing { size: panel_size(p).into(), ops: panel_ops(p) };
-    if let Some(p) = panels[0].as_ref().filter(|_| !INTO_PICTURE.load(Ordering::Relaxed)) {
-        out.push(match lock(&IN_PHONE).as_ref() {
-            Some(phone) => {
-                let [x, y, w, h] = phone.rect;
-                let ops = phone_app_layout(p, phone.rect, phone.aspect, &phone.status, input::using_pad());
-                Card { key: MENU, at: [x, y], look: Look::Drawing { size: [w, h], ops: panels::moved(ops, -x, -y) } }
-            }
-            None => Card { key: MENU, at: MENU_AT, look: plain(p) },
-        });
+    if let Some(p) = &panels[0] {
+        out.push(Card { key: MENU, at: MENU_AT, look: plain(p) });
     }
     if let Some(p) = &panels[1] {
         out.push(Card { key: CORNER, at: [CORNER_AT[0] - panel_size(p).0, CORNER_AT[1]], look: plain(p) });
@@ -481,12 +414,6 @@ mod tests {
         assert_eq!(both.iter().map(|c| c.key).collect::<Vec<_>>(), [1, 2]);
         assert_eq!(both[0].at, [0.015, 0.12]);
         assert!((both[1].at[0] + 20.0 * 0.0064 - 0.985).abs() < 1e-5);
-        menu_into_picture(true);
-        assert_eq!(cards().len(), 1, "the menu is in the phone's picture instead");
-        menu_into_picture(false);
-        menu_in_phone(Some(([0.7, 0.4, 0.13, 0.48], 16.0 / 9.0, "Hosting")));
-        assert_eq!(cards()[0].at, [0.7, 0.4]);
-        menu_in_phone(None);
         *lock(&PANELS) = [None, None];
         assert!(cards().is_empty());
     }

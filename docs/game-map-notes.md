@@ -315,7 +315,7 @@ object's place in the map into a short id and looks that up (0x135ee10). A
 door-like object with no place in the map has id 0, the lookup answers null
 and the native reads `[null + 0x22]`: the fault leaves the native lock held
 and the game freezes. Seen 2026-12-23, the first time doors were listed for
-real. `vicehook::door_can_be_asked` walks the same steps first.
+real. `host::door_can_be_asked` walks the same steps first.
 
 ## A car at rest does not take a speed
 
@@ -360,6 +360,6 @@ finds (up to 256), given back some time after. With none left the game stops
 on a check of its own: crash 0x80000003 at +0xd3bbef, seen as host while the
 partner's car went round at 35 m/s, each listing finding all new objects.
 The pool is at +0x98f84a0: first free slot +20h, the chain of slot numbers
-+28h, ended by 0xfffffe. `vicehook::free_holds` counts it.
++28h, ended by 0xfffffe. `host::free_holds` counts it.
 Read over three host runs: 800 to 1,000 free as a rule, some 500 fewer just
 after a round of listings, 246 at the lowest.

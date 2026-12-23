@@ -1,10 +1,9 @@
-"""Makes the glyphs the mod draws the Co-op phone app's picture with.
+"""Makes the glyphs the mod draws its panels' text with.
 
     python tools\\make_phone_font.py
 
-Writes mods/gta6coop/assets/font_regular.glyphs and font_bold.glyphs from
-DejaVu Sans and DejaVu Sans Bold, as matplotlib ships them (Bitstream Vera
-licence; see ATTRIBUTION.md). The format, little-endian, read by
+Writes mods/gta6coop/assets/font_regular.glyphs from DejaVu Sans, as
+matplotlib ships it (Bitstream Vera licence; see ATTRIBUTION.md). The format, little-endian, read by
 `mods/gta6coop/src/raster.rs`:
 
     "GLY1", u16 em size (px), u16 line height (px), u16 glyph count,
@@ -46,7 +45,6 @@ def make(ttf, out):
 def main():
     fonts = Path(matplotlib.__file__).parent / "mpl-data" / "fonts" / "ttf"
     make(str(fonts / "DejaVuSans.ttf"), OUT / "font_regular.glyphs")
-    make(str(fonts / "DejaVuSans-Bold.ttf"), OUT / "font_bold.glyphs")
     return 0
 
 

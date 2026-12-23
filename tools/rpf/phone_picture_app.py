@@ -1,6 +1,13 @@
 """Builds the phone change for the Co-op app: tiles of our own open the game's
 picture-only app (app_texture_display_only), which shows our picture.
 
+The mod makes this change itself since 2026-12-23 (host/phone/), with neither
+VISE nor vicerpf in the game. This script is still where the three changed UI
+files come from: run it into a work folder, then phone_delta.py turns that
+into mods/gta6coop/assets/phone_files.bin. The mod of vicerpf's it also builds
+is no longer used or needed. What follows is how it was, and why the files
+are changed the way they are.
+
 VISE's own tiles (phone_app_add) land on the home screen, but pressing one
 opens nothing: the phone script (gamemodes, 947d998bd81f7ac1) asks f_bfc62
 for the app's link, and for an id it doesn't know that returns 0. VISE numbers

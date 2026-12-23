@@ -30,9 +30,9 @@ Steps:
                 world (street, missions, fires, doors, weather)
   phoneprobe    (-PhoneProbe) the unattended phone probe: installs, asks the
                 mod for it (phoneprobe.txt), starts the game, waits until the
-                mod has taken the phone out, opened Settings and moved
-                through its rows (phoneprobe-result.txt), closes the game,
-                and prints the probe's notes and the research lines logged.
+                mod has taken the phone out and used the Co-op app on it
+                (phoneprobe-result.txt), closes the game, and prints the
+                probe's notes and what the log says of the phone.
                 With -CloseGame it first closes a game left running.
 
 .EXAMPLE
@@ -84,7 +84,7 @@ param(
     # The unattended phone probe (implies -Install).
     [switch]$PhoneProbe,
     # With -PhoneProbe: the log lines to print (a regular expression).
-    [string]$ProbeLines = "Test 4[0-9]|phoneprobe"
+    [string]$ProbeLines = "phoneprobe| phone "
 )
 
 $ErrorActionPreference = "Continue"
@@ -584,7 +584,7 @@ if ($PhoneProbe) {
         $inWorld = $false
         $modLogs = Join-Path $dataDir "logs"
         $modLog = $null
-        Write-Host "waiting for the phone probe (up to 15 min): the game loads, the mod takes the phone out and opens Settings" -ForegroundColor Cyan
+        Write-Host "waiting for the phone probe (up to 15 min): the game loads, the mod takes the phone out and uses the Co-op app" -ForegroundColor Cyan
         $shotsTaken = @{}
         Get-ChildItem -Path $botLogs -Filter "probe-shot-*.png" -ErrorAction SilentlyContinue | Remove-Item -ErrorAction SilentlyContinue
         while ((Get-Date) -lt $deadline) {
@@ -720,8 +720,7 @@ if ($Bot) {
         Write-Host ""
         Write-Host "In the game:" -ForegroundColor Cyan
         Write-Host "  1. Load your save and stand somewhere with people and traffic about."
-        Write-Host "  2. Open the phone and the Co-op app on it (with VISE; F1 without it), choose Join an address... and type 127.0.0.1."
-        Write-Host "     Backspace at the top of the app goes back to the phone's home screen; putting the phone away closes the app."
+        Write-Host "  2. Press F1, choose Join an address... and type 127.0.0.1."
         Write-Host "  3. Get in a car once and out again: the bot uses its model for the crowd's cars."
         Write-Host "  4. Watch the street: $Crowd copies (cars with drivers and people walking) 30-80 m round you, and none of your own."
         Write-Host "  5. Shoot one of the walking copies: the bot's window prints IMPACT, and it falls dead."

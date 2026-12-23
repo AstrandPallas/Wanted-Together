@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 
 use super::guard::{self, Fault};
 use super::image::{self, Image};
-use super::{detour, input, lock, overlay, say, win};
+use super::{detour, input, lock, overlay, phone, say, thread, win};
 
 const PLAYER_PED_ID: u64 = 0x6471_F11F_F69D_8A77;
 const GET_FRAME_COUNT: u64 = 0x030E_FF3E_8820_56A7;
@@ -142,6 +142,7 @@ fn bring_up() {
     let _ = IMAGE.set(image);
     super::go_active();
     input::start();
+    phone::start();
     // SAFETY: the native's handler, and a function of the same kind; the
     // DLL was pinned at load.
     if let Err(why) = unsafe { detour::hook(ped, on_player_ped as *const () as usize, None, |o| PED.store(o, Ordering::Release)) } {
@@ -406,7 +407,7 @@ pub fn invoke(id: u64, given: &[u64]) -> Option<[u64; 4]> {
     }
 }
 
-fn describe(f: &Fault) -> String {
+pub fn describe(f: &Fault) -> String {
     let at = match image() {
         Some(i) if (i.base..i.base + i.size).contains(&f.at) => format!("game+{:#x}", f.at - i.base),
         _ => format!("{:#x}", f.at),
@@ -426,16 +427,13 @@ fn describe(f: &Fault) -> String {
 static HELD_BEFORE: AtomicU32 = AtomicU32::new(0);
 
 fn lock_held() -> u32 {
-    crate::uibind::natives_lock().map_or(0, |l| l.held())
+    thread::game_lock().map_or(0, |l| l.held())
 }
 
 /// Gives back what a native that faulted kept of the lock they all take:
 /// left held, it stops every script for good. Whether there was anything.
 fn let_go() -> bool {
-    const AT_MOST: usize = 64;
-    let Some(l) = crate::uibind::natives_lock() else { return false };
-    let keep = HELD_BEFORE.load(Ordering::Relaxed);
-    (0..AT_MOST).take_while(|_| l.held() > keep && l.release()).count() > 0
+    thread::game_lock().is_some_and(|l| l.back_to(HELD_BEFORE.load(Ordering::Relaxed)))
 }
 
 // ---- Watching natives -------------------------------------------------------

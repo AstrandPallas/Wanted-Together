@@ -1,12 +1,12 @@
 //! The unattended phone probe: `tools\test.ps1 -PhoneProbe` writes
 //! `phoneprobe.txt` into the mod's data folder and starts the game. Once
 //! this player has stood in the world for a while, the mod takes the phone
-//! out, opens the Co-op app's own screen (a native menu) and presses Select
-//! on two of its rows (the mod must see their events), then Settings
-//! and its Wallpaper grid, takes pictures on the way, and writes
-//! `phoneprobe-result.txt` (each step and the log's path); the script then
-//! closes the game. Whatever the UI research probes log (`uibind.rs`) is
-//! logged on the way, as when a person does it by hand.
+//! out, goes to the Co-op app's tile with the arrow keys and opens it with
+//! Enter, as a player would. It selects a row (the mod must hear of it),
+//! gives the menu new words, closes and opens it again, then opens the
+//! game's own Settings to see that it still works. Pictures are taken on
+//! the way. `phoneprobe-result.txt` gets each step and the log's path; the
+//! script then closes the game.
 
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -15,14 +15,15 @@ use larp_mod_api::natives as n;
 use larp_mod_api::{Args, Mod};
 
 use crate::debug::{self, dlog};
-use crate::phone::joaat;
+use crate::host::phone::Happened;
+use crate::phone::{CoopChoice, LAUNCH_EVENT, OPEN_EVENT, joaat};
 
 const ASK_FILE: &str = "phoneprobe.txt";
 const RESULT_FILE: &str = "phoneprobe-result.txt";
-/// The Settings app's id (the focus log, when its tile was opened).
-pub const SETTINGS_APP: u32 = 2_768_156_407;
-/// The picture app, whose screen is the Co-op app's (the vicerpf mod).
-const PICTURE_APP: u32 = 302_610_546;
+/// The id of the phone's Settings app.
+const SETTINGS_APP: u32 = 2_768_156_407;
+/// The place of the Co-op app's tile: the home screen has 14 of its own.
+const TILE_PLACE: u32 = 14;
 /// How long the player stands in the world before the probe starts.
 const SETTLE: Duration = Duration::from_secs(20);
 /// How long the game may take to put the player in the world.
@@ -35,43 +36,37 @@ const EXIT: u32 = joaat("EXIT");
 /// One action of the Co-op step.
 #[derive(Debug, Clone, Copy)]
 enum Act {
-    /// Send this CELLPHONE event (an app id), named for the notes.
-    Open(u32, &'static str),
+    /// Send this event of the phone's, named for the notes.
+    Send(u32, &'static str),
     Press(Key),
     Shot(&'static str),
-    /// The mod must have seen this row selected since the last check.
-    Saw(crate::phone::CoopChoice),
+    /// The mod must have heard of this row's select since the last check.
+    Saw(CoopChoice),
     /// The menu's status line reads these words (None: the session's).
     Words(Option<&'static str>),
 }
 
-/// The Co-op step: its menu, its rows' Select, then (Test 69) which way
-/// lets the app open a second time. Each action waits its milliseconds
-/// after the one before.
-const COOP_TIMELINE: &[(u64, Act)] = {
-    use crate::phone::CoopChoice::Host;
-    // Test 80: new words while the menu is open rebuild it (the mod closes
-    // and reopens it); Select must still work on the rebuilt menu.
-    &[
-        (2000, Act::Open(PICTURE_APP, "the Co-op screen (the picture app)")),
-        (3000, Act::Shot("coop")),
-        (2500, Act::Words(Some("Live words test"))),
-        (3000, Act::Shot("coop-live")),
-        (2500, Act::Press(Key::Enter)),
-        (2000, Act::Saw(Host)),
-        (0, Act::Press(Key::Down)),
-        (1000, Act::Words(None)),
-        (3000, Act::Shot("coop-back")),
-        (2500, Act::Open(EXIT, "EXIT")),
-        (3000, Act::Open(PICTURE_APP, "the Co-op screen a second time")),
-        (2500, Act::Shot("coop-again")),
-        (2500, Act::Open(EXIT, "EXIT")),
-        (2000, Act::Shot("end")),
-    ]
-};
+/// The Co-op step, once the app is up. Each action waits its milliseconds
+/// after the one before. New words while the menu is open rebuild it (the
+/// mod closes and opens it); Select must still work on the rebuilt one.
+const COOP_TIMELINE: &[(u64, Act)] = &[
+    (3000, Act::Shot("coop")),
+    (2500, Act::Words(Some("Live words test"))),
+    (3000, Act::Shot("coop-live")),
+    (2500, Act::Press(Key::Enter)),
+    (2000, Act::Saw(CoopChoice::Host)),
+    (0, Act::Press(Key::Down)),
+    (1000, Act::Words(None)),
+    (3000, Act::Shot("coop-back")),
+    (2500, Act::Send(EXIT, "EXIT")),
+    (3000, Act::Send(OPEN_EVENT, "the Co-op app a second time")),
+    (2500, Act::Shot("coop-again")),
+    (2500, Act::Send(EXIT, "EXIT")),
+    (2000, Act::Shot("home-again")),
+];
 
 /// Seconds the probe waits after its last step before it ends the run.
-const LINGER_SECS: u64 = 45;
+const LINGER_SECS: u64 = 10;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Step {
@@ -80,11 +75,11 @@ enum Step {
     World(Option<Instant>),
     /// Holding the phone control; tries so far.
     PhoneOut(u32),
-    /// The phone is out: the Co-op app's own screen, filled by the mod
-    /// with no other app open first.
+    /// The phone is out: to the Co-op app's tile; keys pressed so far.
+    Tile(u32),
+    /// The app is up.
     Coop,
-    /// After Co-op: Settings is asked for (it registers again only if
-    /// Co-op let its name go).
+    /// After Co-op: Settings is asked for.
     OpenSettings,
     /// Settings is up: Ringtone is asked for by the event its row sends
     /// (`CELLPHONE`, HashParameter `RINGTONE`), so its list fills.
@@ -99,22 +94,18 @@ enum Step {
 pub struct Want {
     /// Hold these controls down this frame.
     pub hold: Vec<u32>,
-    /// Send this CELLPHONE event (an app id).
-    pub open_app: Option<u32>,
-    /// Build and register the Co-op screen's object (true) or let it go
-    /// (false).
-    pub coop: Option<bool>,
-    /// Announce the Co-op list to the open screen.
-    pub coop_announce: bool,
+    /// Send this event of the phone's (an app's id opens that app).
+    pub send: Option<u32>,
     /// Tap this key in the game's window (a real key press).
     pub key: Option<Key>,
 }
 
-/// Keys the probe taps: the phone's Select and Down on a keyboard.
+/// Keys the probe taps, as a player uses the phone with a keyboard.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Key {
     Enter,
     Down,
+    Right,
 }
 
 pub struct PhoneProbe {
@@ -131,7 +122,11 @@ pub struct PhoneProbe {
     /// How far the current step has got.
     marks: u32,
     /// Co-op menu rows the mod saw selected during this step.
-    chosen: Vec<crate::phone::CoopChoice>,
+    chosen: Vec<CoopChoice>,
+    /// The tile that has the phone's focus: its place, and its app.
+    focus: Option<(u32, u32)>,
+    /// The Co-op app's tile was selected during this step.
+    opened: bool,
     /// When the Co-op timeline's last action was taken.
     mark_at: Option<Instant>,
 }
@@ -139,7 +134,7 @@ pub struct PhoneProbe {
 impl Default for PhoneProbe {
     fn default() -> Self {
         let now = Instant::now();
-        PhoneProbe { step: Step::Off, started: now, since: now, asked: false, notes: Vec::new(), result: PathBuf::new(), shots: 0, marks: 0, chosen: Vec::new(), mark_at: None }
+        PhoneProbe { step: Step::Off, started: now, since: now, asked: false, notes: Vec::new(), result: PathBuf::new(), shots: 0, marks: 0, chosen: Vec::new(), focus: None, opened: false, mark_at: None }
     }
 }
 
@@ -173,6 +168,7 @@ impl PhoneProbe {
         self.marks = 0;
         self.mark_at = None;
         self.chosen.clear();
+        self.opened = false;
     }
 
     /// Asks test.ps1 for a picture of the game window, named `name`.
@@ -187,12 +183,18 @@ impl PhoneProbe {
     }
 
     /// One tick. `free`: this player stands in the world, free roaming;
-    /// `phone_open`: VISE says the phone is out; `settings_up`: the
-    /// Settings app's UI object is registered; `chosen`: Co-op menu rows
-    /// the mod saw selected this tick.
-    pub fn step(&mut self, free: bool, phone_open: bool, settings_up: bool, chosen: &[crate::phone::CoopChoice]) -> Want {
+    /// `phone_open`: the phone is out; `settings_up`: so is its Settings
+    /// app; `events`: the phone's since the last tick.
+    pub fn step(&mut self, free: bool, phone_open: bool, settings_up: bool, events: &[Happened]) -> Want {
         let mut want = Want::default();
-        self.chosen.extend_from_slice(chosen);
+        for &e in events {
+            match e {
+                Happened::Focus(place, app) => self.focus = Some((place, app)),
+                Happened::Selected(LAUNCH_EVENT) if self.focus.is_some_and(|f| f.1 == OPEN_EVENT) => self.opened = true,
+                _ => {}
+            }
+            self.chosen.extend(CoopChoice::of_event(e));
+        }
         let now = Instant::now();
         let held = now.duration_since(self.since);
         match self.step {
@@ -218,7 +220,7 @@ impl PhoneProbe {
             Step::PhoneOut(tries) => {
                 if phone_open {
                     self.note(format!("ok the phone came out (try {tries})"));
-                    self.go(Step::Coop);
+                    self.go(Step::Tile(0));
                 } else if held < Duration::from_millis(400) {
                     want.hold.push(joaat("INPUT_PHONE"));
                 } else if held >= Duration::from_secs(4) {
@@ -230,36 +232,67 @@ impl PhoneProbe {
                     }
                 }
             }
+            Step::Tile(keys) => {
+                /// More than it takes from the first tile to the last.
+                const KEYS: u32 = 16;
+                const BETWEEN: Duration = Duration::from_millis(700);
+                const OPENING: Duration = Duration::from_secs(4);
+                if self.opened {
+                    self.note("ok Enter on the Co-op tile asked for the app".into());
+                    self.go(Step::Coop);
+                } else if keys == 0 {
+                    // The phone comes up first.
+                    if held >= Duration::from_secs(3) {
+                        self.shot("home");
+                        self.step = Step::Tile(1);
+                        self.mark_at = Some(now);
+                    }
+                } else if self.asked && self.mark_at.is_some_and(|t| now.duration_since(t) >= OPENING) || keys > KEYS {
+                    self.note(format!("FAIL the Co-op tile wasn't opened with the keys (the focus: {:x?}, {keys} keys)", self.focus));
+                    want.send = Some(OPEN_EVENT);
+                    self.go(Step::Coop);
+                } else if !self.asked && self.mark_at.is_none_or(|t| now.duration_since(t) >= BETWEEN) {
+                    self.mark_at = Some(now);
+                    self.step = Step::Tile(keys + 1);
+                    let on_ours = self.focus.is_some_and(|f| f.1 == OPEN_EVENT);
+                    if on_ours && self.marks == 0 {
+                        self.note(format!("ok the Co-op tile has the focus after {} keys", keys - 1));
+                        self.shot("tile");
+                        self.marks = 1;
+                    } else if on_ours {
+                        want.key = Some(Key::Enter);
+                        self.asked = true;
+                    } else {
+                        want.key = Some(way_to_tile(self.focus.map_or(0, |f| f.0)));
+                    }
+                }
+            }
             Step::OpenSettings => {
                 if settings_up {
-                    self.note("ok Settings is up (its UI object is registered)".into());
+                    self.note("ok Settings is up".into());
                     self.go(Step::Ringtone);
                 } else if held >= Duration::from_secs(2) && !self.asked {
                     self.asked = true;
-                    want.open_app = Some(SETTINGS_APP);
+                    want.send = Some(SETTINGS_APP);
                 } else if held >= Duration::from_secs(10) {
                     self.note(format!("FAIL Settings didn't come up in 8 s of asking for app {SETTINGS_APP} (phone open: {phone_open})"));
                     self.finish();
                 }
             }
             Step::Ringtone => {
-                // Pictures (taken by test.ps1 on these log lines): Settings,
-                // Ringtone, and Ringtone after Test 51 changes row 0 (6 s
-                // after the rows came).
-                if held >= Duration::from_secs(2) && self.shots == 1 {
-                    self.shot("settings");
-                }
-                if held >= Duration::from_secs(3) && !self.asked {
-                    self.asked = true;
-                    self.note("ok asked for Wallpaper (the row event called RINGTONE)".into());
-                    want.open_app = Some(joaat("RINGTONE"));
-                } else if held >= Duration::from_secs(7) && self.shots == 2 {
-                    self.shot("wallpaper");
-                } else if held >= Duration::from_secs(8) && self.marks == 0 {
-                    // Back out of Settings before Co-op (Test 63: does
-                    // Co-op fill only once Settings has been opened?).
+                if held >= Duration::from_secs(2) && self.marks == 0 {
                     self.marks = 1;
-                    want.open_app = Some(joaat("EXIT"));
+                    self.shot("settings");
+                } else if held >= Duration::from_secs(3) && !self.asked {
+                    self.asked = true;
+                    self.note("ok asked for Wallpaper (its row's event is called RINGTONE)".into());
+                    want.send = Some(joaat("RINGTONE"));
+                } else if held >= Duration::from_secs(7) && self.marks == 1 {
+                    self.marks = 2;
+                    self.shot("wallpaper");
+                } else if held >= Duration::from_secs(8) && self.marks == 2 {
+                    self.marks = 3;
+                    want.send = Some(EXIT);
                 } else if held >= Duration::from_secs(12) {
                     self.go(Step::Linger);
                 }
@@ -276,38 +309,23 @@ impl PhoneProbe {
                 if since < Duration::from_millis(wait) {
                     return want;
                 }
-                let next = match act {
-                    Act::Open(app, what) => {
+                match act {
+                    Act::Send(event, what) => {
                         self.note(format!("ok asked for {what}"));
-                        want.open_app = Some(app);
-                        true
+                        want.send = Some(event);
                     }
-                    Act::Press(key) => {
-                        want.key = Some(key);
-                        true
-                    }
-                    Act::Shot(name) => {
-                        self.shot(name);
-                        true
-                    }
-                    Act::Saw(row) => {
-                        self.said(row);
-                        true
-                    }
+                    Act::Press(key) => want.key = Some(key),
+                    Act::Shot(name) => self.shot(name),
+                    Act::Saw(row) => self.said(row),
                     Act::Words(w) => {
                         *crate::phone::PROBE_STATUS.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = w.map(str::to_string);
                         self.note(format!("ok the status line now asks for {w:?}"));
-                        true
                     }
-                };
-                if next {
-                    self.marks += 1;
-                    self.mark_at = Some(now);
                 }
+                self.marks += 1;
+                self.mark_at = Some(now);
             }
             Step::Linger => {
-                // Long enough for the research probes' slower searches
-                // (Test 47's memory search runs on its own thread).
                 if held >= Duration::from_secs(LINGER_SECS) {
                     self.note("ok done".into());
                     self.finish();
@@ -318,7 +336,7 @@ impl PhoneProbe {
     }
 
     /// Notes whether the mod saw `row` selected since the last check.
-    fn said(&mut self, row: crate::phone::CoopChoice) {
+    fn said(&mut self, row: CoopChoice) {
         let seen = std::mem::take(&mut self.chosen);
         if seen.contains(&row) {
             self.note(format!("ok Select on the Co-op menu reached the mod as {row:?}"));
@@ -339,6 +357,13 @@ impl PhoneProbe {
             Err(e) => dlog!(Warn, "phoneprobe", "can't write {}: {e}", self.result.display()),
         }
     }
+}
+
+/// The key that goes from the tile at `place` towards ours, on a grid of 3
+/// to 5 across: down while a row further is still one of the tiles.
+fn way_to_tile(place: u32) -> Key {
+    const WIDEST: u32 = 5;
+    if place + WIDEST <= TILE_PLACE { Key::Down } else { Key::Right }
 }
 
 /// Holds `control` down for this frame, as a press of it.
@@ -367,6 +392,7 @@ pub fn press_key(key: Key) {
     let (vk, scan, extended) = match key {
         Key::Enter => (0x0D, 0x1C, 0),
         Key::Down => (0x28, 0x50, EXTENDED),
+        Key::Right => (0x27, 0x4D, EXTENDED),
     };
     let mut pid = 0;
     // SAFETY: plain user32 calls; a null window gives pid 0.
@@ -391,12 +417,11 @@ pub fn press_key(key: Key) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::phone::CoopChoice;
 
     #[test]
     fn a_row_seen_selected_is_noted_ok() {
         let mut p = PhoneProbe::default();
-        p.step(true, true, false, &[CoopChoice::Host]);
+        p.step(true, true, false, &[Happened::Selected(joaat("COOP_HOST"))]);
         p.said(CoopChoice::Host);
         p.said(CoopChoice::Join);
         assert!(p.notes[0].starts_with("ok "));
@@ -405,9 +430,23 @@ mod tests {
 
     #[test]
     fn the_rows_events_are_ours() {
-        assert_eq!(CoopChoice::of_event(joaat("COOP_HOST")), Some(CoopChoice::Host));
-        assert_eq!(CoopChoice::of_event(joaat("coop_invite")), Some(CoopChoice::Invite));
-        assert_eq!(CoopChoice::of_event(joaat("RINGTONE")), None);
+        assert_eq!(CoopChoice::of_event(Happened::Selected(joaat("COOP_HOST"))), Some(CoopChoice::Host));
+        assert_eq!(CoopChoice::of_event(Happened::Selected(joaat("coop_invite"))), Some(CoopChoice::Invite));
+        assert_eq!(CoopChoice::of_event(Happened::Focus(0, joaat("COOP_HOST"))), None);
+        assert_eq!(CoopChoice::of_event(Happened::Selected(joaat("RINGTONE"))), None);
+    }
+
+    #[test]
+    fn the_keys_reach_the_tile_on_any_grid() {
+        for across in 3..=5 {
+            let mut place = 0;
+            let mut keys = 0;
+            while place != TILE_PLACE {
+                place += if way_to_tile(place) == Key::Down { across } else { 1 };
+                keys += 1;
+                assert!(place <= TILE_PLACE && keys < 14, "{across} across: at {place} after {keys}");
+            }
+        }
     }
 
     #[test]
@@ -415,7 +454,7 @@ mod tests {
         let mut p = PhoneProbe::default();
         assert!(!p.active());
         let w = p.step(true, true, true, &[]);
-        assert!(w.hold.is_empty() && w.open_app.is_none());
+        assert!(w.hold.is_empty() && w.send.is_none());
     }
 
     #[test]
@@ -431,20 +470,26 @@ mod tests {
     }
 
     #[test]
-    fn the_phone_control_is_held_then_coop_then_settings() {
+    fn the_phone_control_is_held_then_the_tile_then_settings() {
         let mut p = PhoneProbe { step: Step::PhoneOut(1), ..PhoneProbe::default() };
         let w = p.step(true, false, false, &[]);
         assert_eq!(w.hold, vec![joaat("INPUT_PHONE")]);
         p.step(true, true, false, &[]);
+        assert_eq!(p.step, Step::Tile(0));
+        // Nothing is pressed before the phone is up.
+        let w = p.step(true, true, false, &[Happened::Focus(3, 7)]);
+        assert!(w.send.is_none() && w.key.is_none());
+        p.step = Step::Tile(1);
+        assert_eq!(p.step(true, true, false, &[]).key, Some(Key::Down));
+        p.step(true, true, false, &[Happened::Selected(LAUNCH_EVENT)]);
+        assert_eq!(p.step, Step::Tile(2), "another tile has the focus");
+        p.step(true, true, false, &[Happened::Focus(TILE_PLACE, OPEN_EVENT), Happened::Selected(LAUNCH_EVENT)]);
         assert_eq!(p.step, Step::Coop);
-        // Nothing is asked of Co-op in its first two seconds.
-        let w = p.step(true, true, false, &[]);
-        assert!(w.open_app.is_none() && w.key.is_none());
         p.go(Step::OpenSettings);
         p.step(true, true, true, &[]);
         assert_eq!(p.step, Step::Ringtone);
         // Wallpaper is asked for only after Settings has had 3 s.
         let w = p.step(true, true, true, &[]);
-        assert!(w.open_app.is_none());
+        assert!(w.send.is_none());
     }
 }

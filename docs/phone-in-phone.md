@@ -1,6 +1,8 @@
 # The Co-op app inside the phone (research, 2026-12-19)
 
-Today the Co-op app is an overlay. `phone.rs` adds a tile through VISE. When the tile is tapped, the menu is drawn by ViceHook over VISE's `phone_screen_rect`, and `phone_overlay_set` claims the phone while the menu is up. The phone underneath never shows our content. This note is about getting the game itself to draw the app on the phone.
+**Where it stands:** the app is a screen of the game's own phone and needs no other mod: see [Without VISE and vicerpf](#without-vise-and-vicerpf-2026-12-23) at the end. The rest is how that was found, in order, with the tools of the day.
+
+When this began, the Co-op app was an overlay. `phone.rs` adds a tile through VISE. When the tile is tapped, the menu is drawn by ViceHook over VISE's `phone_screen_rect`, and `phone_overlay_set` claims the phone while the menu is up. The phone underneath never shows our content. This note is about getting the game itself to draw the app on the phone.
 
 ## What the game and VISE allow (VISE main, docs/ui/*.md and docs/re-deep/phone-3d-apps-1.0.2.1.md)
 
@@ -547,6 +549,8 @@ Every announced field outside the registered block is scanned for image pointers
 
 ## Unattended probes: `tools\test.ps1 -PhoneProbe`
 
+(As it was on 2026-12-21. Since 2026-12-23 the probe uses the Co-op app itself, with real key presses and no other mod: see the head of `phoneprobe.rs` and the last section here.)
+
 Nobody at the keyboard. The script builds, tests and installs, writes `phoneprobe.txt` into the mod's data folder, and starts the game as `-Auto` does, pressing Enter in its window until the mod logs that the player is in the world. The mod (`phoneprobe.rs`) waits 20 s in free roam, holds `INPUT_PHONE` through `SET_CONTROL_VALUE_NEXT_FRAME` until VISE says the phone is out, and sends the CELLPHONE open event for Settings (app 2768156407). It then makes 13 presses (6 `INPUT_CELLPHONE_DOWN`, a `SELECT`, 6 more `DOWN`), waits 4 s, and writes `phoneprobe-result.txt`. The script closes the game and prints the notes and the log lines matching `-ProbeLines` (default `Test 4[0-9]|phoneprobe`). `-CloseGame` first closes a running game.
 
 First run (2026-12-21): every step passed in about 65 s from launch. The phone came out on the first try and Settings opened 2 s later. The held cellphone presses don't seem to move the rows, though: hardly any row changes were announced. Rows will need the CELLPHONE events a real press sends, or ViceHook's pad.
@@ -737,3 +741,37 @@ So the menu shows the session as it is each time it opens.
 **Result (probe88):** the probe changed the status line while the menu was open. The mod rebuilt it (EXIT at +60.59 s, open again at +61.36 s) and the menu read "Live words test". Select on the rebuilt menu reached the mod as Host. Putting the words back rebuilt it again ("Not in a session"), and a later normal reopen worked. All 7 steps passed. The cost: a rebuild takes about 0.8 s and puts the highlight back on the first row.
 
 Next: joining from the phone (picking an address without typing), and turning the research probes off.
+
+## Without VISE and vicerpf (2026-12-23)
+
+The app now needs no other mod: what VISE and vicerpf did for it is in `mods/gta6coop/src/host/phone/`. The research code of the tests above (`glass.rs`, `uibind.rs`, `evtrace.rs`) and the overlay app are gone; git has them (last in `38754d7`).
+
+**Result (`test.ps1 -PhoneProbe`, every other mod switched off):** the tile stands on the home screen with its icon and the name "Co-op", Enter opens the menu, its status line changed while it was open ("Live words test" and back), Select on the first row reached the mod as Host, and the app closed and opened a second time. The game's own Settings and Wallpaper screens look as they should. No crash. Not tried: a controller, and a real session run from the phone.
+
+All places are offsets in the image of build 1794606036 (1.0.2.1). `host::phone::check` compares the first bytes of every function used with the known ones before any is touched. If one differs there is no app, and `host.log` says so. `GTA6COOP_IMAGE=<image>` makes the unit tests do the same check without the game.
+
+| Part | Before | Now |
+|---|---|---|
+| Our three UI files | the pack `gta6coop-phone`, served by `vicerpf_mods.dll` | `files.rs` hooks `0x9DF920`, which gets each unpacked UI file, and hands on ours when the length and hash are those of the game's file |
+| The tile | VISE's `phone_app_add`, whose id our mod turned into the picture app's event | `home.rs`: watches the natives the phone's script fills the home screen with, and adds one tile after the last, with the picture app's own id |
+| The app opens although the script doesn't list it | the pack's script patch | `home.rs` takes the jump at code `0x1D72AD` of `UiHomeScreenApp`'s program out in memory (`50 62` to `00 00`) |
+| Its name | VISE's own label | `home.rs`: the script lists the picture app too, under the label "Should Hide"; that entry gets our label |
+| The icon | `picture_rgba` | `pictures.rs`: a texture in the game's picture store, and three hooks for what the UI asks of a picture (`0x4037A10` its image, `0x13B8A20` whether it is loaded, `0x15BE960` its size) |
+| The menu's words | `text_set` | `words.rs` hooks the text lookup `0x37580D0` |
+| What is pressed; opening and closing | our own hardware watch on the sender | `events.rs` hooks the sender `0x1B96760` |
+
+**The files.** `assets/phone_files.bin` holds changes, not files: which stretches of the player's own files to keep, and the bytes that are ours in between (5.6 KB for three files). `tools/rpf/phone_delta.py` makes it from a work folder of `phone_picture_app.py`. Our menu's screen is made from Settings' main screen, so the mod needs that one too: it keeps what comes by, and otherwise reads it from the open `ui_content.rpf` through the game's own archive functions. It does so ahead of time, on a thread of its own: the first version did it while the game loaded the menu, on the thread that loads every UI file, and the phone stayed on its home screen, Settings included. That was our own slowness. The table of archives has up to 65,000 places, each was first checked with `VirtualQuery`, and that takes longer the larger the block of memory is (measured: 4 us for 1 MB, 5 ms for 1 GB). `win::readable` now has Windows read a byte instead (1.5 us at any size).
+
+**Finding a file in an archive.** Three ways in, and only one works from outside:
+
+- By name (`0x28CD2A0`): the name must start with the folder the archive is mounted at. The archive keeps only that folder's length (+0x78) and hash (+0x70), so it can't be put together from the archive.
+- By the name's 64-bit hash and kind (`0x56F130`): passes over every entry that also has a joaat, and all 1,168 of `ui_content.rpf` do.
+- By the name's joaat and kind (`0x56EC70`): this is the one for the UI's files. The name is without its extension, and the kind of a `.zmt` is 0x0B. Settings' main screen is `BD432D0F`. It gives the entry's place in the archive (0xFFFF when there is none), which `0x15DBD90` opens.
+
+**The tile.** The script's objects move when its memory is cleaned up, which can happen whenever a new one is made, so every address is looked up again after each. The home screen's list has room for 16 tiles and the game uses 14.
+
+**The names.** The script's object for the home screen (class `0xA2F94E85`) keeps the home object at +0x70 and a list of all apps at +0x80; an entry has the app's id at +8 and its label's hash at +0xC. The focus moving to a tile looks its app up there for the name. The object isn't registered anywhere, but it is on the script's stack, a little under the arguments of any native it calls.
+
+**Enter on a tile** sends `0xE15DE0A1`, the hash of `LaunchFocusedApp`, whichever tile it is, so what it opens depends on the focus before it.
+
+**An event's first word** says what happened: `0xB841988C` a select, `0x984750E7` the focus moving (then the place, and the tile's app). Our tile's focus carries the same id as its select, so the two have to be told apart.

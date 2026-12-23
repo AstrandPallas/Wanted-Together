@@ -56,13 +56,12 @@ CHECKS = [
     ("previous run looked at", "logshare", "the previous run's log"),
     ("logs sent to the partner", "logshare", "sent "),
     ("logs received from the partner", "logshare", "sent their log"),
-    # The Co-op app on the game's phone (VISE), added after 0.2.1.
-    ("phone: VISE found", "phone", "VISE's game UI found"),
+    # The Co-op app on the game's phone, added after 0.2.1.
     ("phone: no app (reasons)", "phone", "no Co-op app on the phone"),
-    ("phone: tile added", "phone", "the Co-op app is on the phone"),
+    ("phone: words given", "phone", "the Co-op app's words"),
     ("phone: app opened", "phone", "the Co-op app was opened"),
-    ("phone: app left with Back", "phone", "left the Co-op app"),
-    ("phone: closed with the phone", "phone", "the phone was put away"),
+    ("phone: app left", "phone", "left the Co-op app"),
+    ("phone: row selected", "phone", "Co-op menu "),
     # The story companion and its PERSCHAR lookup (host).
     ("companion: story ped found", "companion", "found the story's ped"),
     ("companion: taken over", "companion", "took over the story's ped"),
@@ -440,9 +439,9 @@ GOOD = """\
 2026-12-17T15:07:07.000Z +2418.000 DEBUG crowd    hiding this game's own vehicle 1:2: population type Some(2)
 2026-12-17T15:07:08.000Z +2419.000 INFO  logshare the previous run's log x: it ended normally
 2026-12-17T15:07:09.000Z +2420.000 INFO  save     load asked: told first: after loading
-2026-12-17T15:07:10.000Z +2421.000 INFO  phone    VISE's game UI found: phone ok
-2026-12-17T15:07:11.000Z +2422.000 INFO  phone    the Co-op app is on the phone (tile 3)
-2026-12-17T15:07:12.000Z +2423.000 INFO  phone    the Co-op app was opened: the menu is on the phone's screen at [0.775, 0.445, 0.175, 0.485]
+2026-12-17T15:07:10.000Z +2421.000 INFO  phone    the Co-op app's words: ["Not in a session", "Host a session", "Join a session", "Just you so far", "Invite a friend"]
+2026-12-17T15:07:11.000Z +2422.000 INFO  phone    the Co-op app was opened
+2026-12-17T15:07:12.000Z +2423.000 INFO  phone    Co-op menu Host -> hosting
 2026-12-17T15:07:13.000Z +2424.000 INFO  phone    left the Co-op app
 """
 
@@ -468,8 +467,8 @@ def selftest():
     assert ch["stand-in held through silence"] == 1 and ch["stand-in deleted for silence (0.2.0 behaviour)"] == 0, ch
     assert ch["own street hidden (first ones logged)"] == 1 and ch["previous run looked at"] == 1, ch
     assert ch["save load told about the shared character"] == 1 and ch["logs sent to the partner"] == 0, ch
-    assert ch["phone: VISE found"] == 1 and ch["phone: tile added"] == 1 and ch["phone: app opened"] == 1, ch
-    assert ch["phone: app left with Back"] == 1 and ch["phone: no app (reasons)"] == 0, ch
+    assert ch["phone: words given"] == 1 and ch["phone: row selected"] == 1 and ch["phone: app opened"] == 1, ch
+    assert ch["phone: app left"] == 1 and ch["phone: no app (reasons)"] == 0, ch
     assert good["perf"]["worst_gap_ms"] == 300.0, good["perf"]
     assert len(good["perf"]["pauses"]) == 1, "the doubled pause line counts once"
     assert good["partner"] == {"stale": 2, "stale_worst_secs": 2.4, "removed": 0}

@@ -9,14 +9,20 @@ Wanted Together is licensed GPL-3.0-or-later (see [LICENSE](LICENSE)), because i
 | `mods/gta6coop/src/world.rs` (ported, trimmed) | SixM `mods/sixm/src/world.rs`, which includes code from [GotTwoApples](https://github.com/TideOPL/GotTwoApples) by TideOPL | GPL-3.0-or-later |
 | The approach in `partner.rs`, `sync.rs` and `crates/coop-net` (own code, after SixM's design) | SixM `puppets.rs`, `walk.rs`, `scene.rs`, `combat.rs`, `crates/larp-net` | GPL-3.0-or-later |
 | Protagonist model hashes | SixM `mods/sixm/src/ride.rs` | GPL-3.0-or-later |
-| `mods/gta6coop/assets/font_regular.glyphs`, `font_bold.glyphs` (glyphs drawn from the fonts by `tools/make_phone_font.py`) | [DejaVu Sans](https://dejavu-fonts.github.io/) and DejaVu Sans Bold, as matplotlib ships them | Bitstream Vera licence, DejaVu changes public domain ([FONT-LICENSE](mods/gta6coop/assets/FONT-LICENSE)) |
+| `mods/gta6coop/assets/font_regular.glyphs` (glyphs drawn from the font by `tools/make_phone_font.py`) | [DejaVu Sans](https://dejavu-fonts.github.io/), as matplotlib ships it | Bitstream Vera licence, DejaVu changes public domain ([FONT-LICENSE](mods/gta6coop/assets/FONT-LICENSE)) |
 | How `mods/gta6coop/src/host/` finds the game's natives, runs on its script thread and calls them (own code, after its design) | [ViceHook](https://github.com/ACDevkit/vicehook) | MIT, notice below |
+| Where in the game the phone's tiles, pictures and texts are, and how they are made, in `mods/gta6coop/src/host/phone/` (own code, from what it worked out) | [VISE](https://github.com/letilav0/VISE) | MIT, notice below |
+| How the game's archives and UI files are read, in `mods/gta6coop/src/host/phone/files.rs` and `tools/rpf/` (own code, from what it worked out) | [vicerpf](https://github.com/0x000NULL/vicerpf) | MIT, notice below |
 
-ViceHook's licence:
+`mods/gta6coop/assets/phone_files.bin` holds no file of the game's: only which parts of three of the player's own to keep, and what is ours in between.
+
+The licence of ViceHook, vicerpf and VISE:
 
 > MIT License
 >
-> Copyright (c) 2026 Ethan Aldrich
+> Copyright (c) 2026 Ethan Aldrich (ViceHook, vicerpf)
+>
+> Copyright (c) 2026 letilav0 (VISE)
 >
 > Permission is hereby granted, free of charge, to any person obtaining a copy
 > of this software and associated documentation files (the "Software"), to deal

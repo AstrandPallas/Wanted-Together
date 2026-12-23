@@ -68,7 +68,7 @@ fn header(b: &[u8]) -> Option<Header> {
 
 fn header_of(base: usize) -> Option<Header> {
     const FIRST_PAGE: usize = 0x1000;
-    if !crate::glass::readable(base, FIRST_PAGE) {
+    if !win::readable(base, FIRST_PAGE) {
         return None;
     }
     // SAFETY: checked readable; a loaded module's header page stays mapped.
@@ -91,7 +91,7 @@ pub fn find() -> Option<Image> {
 /// Whether all of `len` bytes at `at` can be read now.
 fn all_readable(at: usize, len: usize) -> bool {
     const PAGE: usize = 0x1000;
-    (at..at + len).step_by(PAGE).chain(Some(at + len - 1)).all(|p| crate::glass::readable(p, 1))
+    (at..at + len).step_by(PAGE).chain(Some(at + len - 1)).all(|p| win::readable(p, 1))
 }
 
 /// The handlers of the mapped game, by native id; none while it is still
@@ -173,12 +173,12 @@ pub fn anti_cheat() -> Option<&'static str> {
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use super::*;
 
     /// The game's image laid out as in memory, from the copy the runner
     /// caches: set `GTA6COOP_IMAGE` to its path. `None` without one.
-    fn cached_image() -> Option<Vec<u8>> {
+    pub fn cached_image() -> Option<Vec<u8>> {
         let file = std::fs::read(std::env::var_os("GTA6COOP_IMAGE")?).expect("GTA6COOP_IMAGE is readable");
         let h = header(&file).expect("GTA6COOP_IMAGE is a PE image");
         let pe = u32_at(&file, 0x3c).unwrap() as usize;

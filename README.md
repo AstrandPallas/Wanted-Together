@@ -34,7 +34,7 @@ Wanted Together used to be called **gta6coop**. The mod's files and folders stil
 - **Finding each other:** a map blip, a corner panel, pings, quick lines, and a jump to your partner
 - **Sharing** health, ammo and weapons
 - **Reconnecting** after a dropped link or a restart
-- **A Co-op app on the in-game phone** (VODKA with [VISE](https://github.com/letilav0/VISE))
+- **A Co-op app on the in-game phone** (VODKA)
 
 **Experimental: the host's world on the guest's screen**
 
@@ -76,7 +76,7 @@ VODKA\mods\gta6coop.dll
 VODKA\mods\gta6coop\        (made by the mod: settings.txt and logs\)
 ```
 
-You can keep ViceHook, VISE or Kerosene for your other mods: Wanted Together doesn't use them, with one exception. The **Co-op app on the in-game phone** is an extra that still needs [VISE](docs/guide.md#the-co-op-app-on-the-phone). Without it, the F1 menu does everything.
+You can keep ViceHook, VISE or Kerosene for your other mods: Wanted Together doesn't need or use them.
 
 Play in a window or borderless: the menu is drawn above the game, and exclusive full screen hides it.
 

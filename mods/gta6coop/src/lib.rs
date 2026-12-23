@@ -35,9 +35,7 @@ mod mission_sync;
 mod missions;
 mod moves;
 mod objects;
-mod glass;
-mod uibind;
-mod evtrace;
+mod gamepad;
 mod phone;
 mod probe;
 mod raster;
@@ -169,8 +167,10 @@ struct Coop {
     press_interact: bool,
     /// Last look for a police car to save for the field test.
     police_look: Option<Instant>,
-    /// The menu as an app on the game's phone (with VISE).
+    /// The menu as an app on the game's phone.
     phone: phone::Phone,
+    /// The menu's controller, as the game reads it.
+    gamepad: gamepad::GamePad,
     /// The unattended test (`tools/test.ps1 -Auto`), its events this frame,
     /// and what it asked for.
     auto: autotest::AutoTest,
@@ -229,6 +229,7 @@ fn main(m: Mod) {
         press_interact: false,
         police_look: None,
         phone: phone::Phone::default(),
+        gamepad: gamepad::GamePad::default(),
         auto: autotest::AutoTest::default(),
         auto_events: Vec::new(),
         auto_wants: Vec::new(),
@@ -273,7 +274,6 @@ fn main(m: Mod) {
     m.on_unload(move || {
         dlog!(Info, "mod", "unloading (the game is closing, or a new build was copied in)");
         if let Some(mut c) = coop().take() {
-            c.phone.unload(&u);
             end_session(&u, &mut c, "the mod unloaded");
         }
         debug::close("the mod unloaded");
@@ -434,7 +434,8 @@ fn tick(m: &Mod, menu: &mut Menu, typing: &mut Option<Typing>) {
         }
         let status = status_short(c);
         let free = c.me_state.as_ref().is_some_and(|s| s.activity == coop_net::activity::FREE && !s.scene && !s.dead);
-        c.phone.tick(m, menu, c.settings.phone_app, c.settings.phone_screen, &status, free);
+        c.gamepad.tick(m, menu.is_open());
+        c.phone.tick(m, c.settings.phone_app, &status, free);
         choices.extend(c.phone.take_choices());
         hosting = c.session.as_ref().map(Session::view).is_some_and(|v| v.hosting && !matches!(v.status, Status::Closed(_)));
     }
@@ -510,8 +511,7 @@ fn auto_frame(m: &Mod, c: &mut Coop) {
 fn natives_used(features: &feature::Features) -> Vec<(&'static str, u64)> {
     let mut all: Vec<(&'static str, u64)> = world::NATIVES.to_vec();
     all.extend_from_slice(sync::NATIVES);
-    all.extend_from_slice(phone::NATIVES);
-    all.extend_from_slice(glass::NATIVES);
+    all.extend_from_slice(gamepad::NATIVES);
     all.extend_from_slice(moves::NATIVES);
     for f in features.all_ref() {
         all.extend_from_slice(f.natives());

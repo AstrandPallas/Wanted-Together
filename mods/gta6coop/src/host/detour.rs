@@ -12,7 +12,6 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use super::win::*;
-use crate::glass::readable;
 
 /// Bytes of a jump to a place within 2 GB.
 const JUMP: usize = 5;

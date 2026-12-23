@@ -21,6 +21,7 @@ unsafe extern "system" {
     pub fn CreateMutexW(security: *const c_void, owned: i32, name: *const u16) -> Handle;
     pub fn GetLastError() -> u32;
     pub fn VirtualAlloc(at: *mut c_void, size: usize, kind: u32, protect: u32) -> *mut c_void;
+    fn ReadProcessMemory(process: Handle, at: *const c_void, into: *mut c_void, size: usize, done: *mut usize) -> i32;
     pub fn VirtualProtect(at: *mut c_void, size: usize, protect: u32, old: *mut u32) -> i32;
     pub fn FlushInstructionCache(process: Handle, at: *const c_void, size: usize) -> i32;
     pub fn CreateToolhelp32Snapshot(flags: u32, process: u32) -> Handle;
@@ -43,6 +44,23 @@ unsafe extern "system" {
     pub fn GetForegroundWindow() -> Handle;
     pub fn GetWindowThreadProcessId(window: Handle, process: *mut u32) -> u32;
     pub fn GetAsyncKeyState(key: i32) -> i16;
+}
+
+/// Whether `len` bytes at `at` are there to read. Windows reads a byte of
+/// each page for us, which can fail but not fault. (`VirtualQuery` would say
+/// it too, but takes longer the larger the block of memory is: 5 ms in one of
+/// 1 GB, against 1.5 us.)
+pub fn readable(at: usize, len: usize) -> bool {
+    const PAGE: usize = 0x1000;
+    /// `GetCurrentProcess()`.
+    const THIS_PROCESS: isize = -1;
+    let Some(last) = at.checked_add(len.max(1) - 1) else { return false };
+    let mut pages = std::iter::successors(Some(at), |p| (p | (PAGE - 1)).checked_add(1)).take_while(|&p| p <= last);
+    pages.all(|p| {
+        let mut byte = 0u8;
+        // SAFETY: any address may be asked for; it writes one byte, to `byte`.
+        unsafe { ReadProcessMemory(THIS_PROCESS as Handle, p as *const c_void, (&raw mut byte).cast(), 1, std::ptr::null_mut()) != 0 }
+    })
 }
 
 #[repr(C)]
@@ -138,5 +156,34 @@ pub fn in_front() -> bool {
     unsafe {
         GetWindowThreadProcessId(GetForegroundWindow(), &mut process);
         process == GetCurrentProcessId()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_memory_that_is_there_is_readable() {
+        const PAGE: usize = 0x1000;
+        const RESERVE: u32 = 0x2000;
+        const COMMIT: u32 = 0x1000;
+        const RW: u32 = 0x04;
+        let n = 7u64;
+        assert!(readable(&raw const n as usize, 8));
+        for bad in [0, 0x10, 0x0300_1234_5678_9000, usize::MAX] {
+            assert!(!readable(bad, 8), "{bad:#x}");
+        }
+        // Two pages set aside, only the first of them there.
+        // SAFETY: memory of the test's own.
+        let at = unsafe {
+            let at = VirtualAlloc(std::ptr::null_mut(), 2 * PAGE, RESERVE, RW);
+            assert!(!VirtualAlloc(at, PAGE, COMMIT, RW).is_null());
+            at as usize
+        };
+        assert!(readable(at, PAGE));
+        assert!(!readable(at, PAGE + 1), "into the page that isn't there");
+        assert!(!readable(at + PAGE - 4, 8), "across the two");
+        assert!(!readable(at + PAGE, 1));
     }
 }
