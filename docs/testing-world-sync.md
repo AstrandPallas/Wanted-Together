@@ -2,8 +2,9 @@
 
 This checks protocol 8, everything in [world-sync.md](world-sync.md): the guest's explosions and fires
 going to the host, the host's fires, NPC aim and shots, car doors/tyres/windows, ped tasks, rain and
-wind, and doors. **None of it has run in the game yet.** Most natives here are guesses taken from the
-game's scripts, so this session is the first real check. A part that gets nonsense answers switches
+wind, and doors. Much of it has
+run in the game against the bot (23 December 2026, see [try-next.md](try-next.md)), none of it yet
+with two real players, so this session is the first check of that. A part that gets nonsense answers switches
 itself off and says so in the log. That is a result too: write it down.
 
 The host is **H**, the guest is **G**.

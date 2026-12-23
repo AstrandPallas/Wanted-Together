@@ -1,0 +1,42 @@
+# What to try yourself (written 23 December 2026)
+
+The host's world now reaches the guest in unattended runs, with the bot as the other player. These
+are the things a bot can't settle. Best first. The build from the last run is installed already.
+
+Press **Home** the moment something looks wrong: it marks the log.
+
+## Alone (about 15 minutes)
+
+1. **Look at the host's street as a guest.** Game closed, then:
+
+   ```powershell
+   powershell -ExecutionPolicy Bypass -File tools\test.ps1 -AutoGuest -BotDoor "04b536f7d1bc2fab,-1340.22,537.97,1.83"
+   ```
+
+   It takes about 8 minutes and needs no keys. It only finds the door if your save starts at the
+   Peewees restaurant, as it did last night. Watch for:
+   - [ ] the last minute (the street): do people walk and cars drive as they should, with drivers in
+         most of them? Any floating, sliding or doubled?
+   - [ ] the restaurant's door: does it swing open, stay open about 40 s, and shut fully after?
+   - [ ] the rain step: do you see rain fall? The game's rain value rises, but the pictures showed none.
+2. **Drive a car as host.** `tools\test.ps1 -Auto`, then get in a car and drive on a road. This is
+   the one check that is always skipped (riding along).
+
+## With a second person
+
+Follow [testing-world-sync.md](testing-world-sync.md). What matters most:
+
+- [ ] Your partner drives fast on a real road. Does their car glide or jump? With the bot it jumps
+      7 or 8 times in 30 s, always at the same points of its made-up circle, so probably where that
+      runs into buildings.
+- [ ] Your partner runs beside you. They were 3 to 4 m behind with the bot.
+- [ ] The guest opens, and the host locks or holds open, a real door.
+- [ ] A real mission and a real police chase: stars come and go together.
+- [ ] The host's people shooting, seen by the guest.
+
+## Known not to work yet
+
+- People on the phone are shown just standing: no call for the phone pose is known.
+- Copied street people carry no guns: giving one to a copy crashes the game.
+- Rain is on or off more than a matched strength, and the guest's own wind can't be calmed.
+- Passengers of things that aren't shared (trains) are left out rather than shown in the air.
