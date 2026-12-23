@@ -15,10 +15,13 @@ Press **Home** the moment something looks wrong: it marks the log.
 
    It takes about 8 minutes and needs no keys. It only finds the door if your save starts at the
    Peewees restaurant, as it did last night. Watch for:
-   - [ ] the last minute (the street): do people walk and cars drive as they should, with drivers in
-         most of them? Any floating, sliding or doubled?
-   - [ ] the restaurant's door: does it swing open, stay open about 40 s, and shut fully after?
-   - [ ] the rain step: do you see rain fall? The game's rain value rises, but the pictures showed none.
+   - [x] the last minute (the street): seen by hand on 23 December, looked normal. The few cars in
+         the first steps that float and drive into nothing are the bot's made-up ones: they go round
+         in circles at one height, whatever the ground or the buildings.
+   - [ ] the restaurant's door: seen to open. Not yet known: does it stay open about 40 s and shut
+         fully after? 3 s after it was let go the game read it at 0.16 (0 is shut). It was reported
+         to open as the bot walked into it, but the bot came no nearer than 7.9 m in the log.
+   - [x] the rain step: rain was seen to fall.
 2. **Drive a car as host.** `tools\test.ps1 -Auto`, then get in a car and drive on a road. This is
    the one check that is always skipped (riding along).
 
@@ -45,3 +48,5 @@ Follow [testing-world-sync.md](testing-world-sync.md). What matters most:
 - Copied street people carry no guns: giving one to a copy crashes the game.
 - Rain is on or off more than a matched strength, and the guest's own wind can't be calmed.
 - Passengers of things that aren't shared (trains) are left out rather than shown in the air.
+- While you are down and watching your partner, the mod takes its own camera for a cutscene and hides
+  the partner's stand-in (`coop-20261223-115210.log`, 11:54:16).
