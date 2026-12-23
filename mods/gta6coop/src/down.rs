@@ -9,7 +9,7 @@
 
 use std::time::{Duration, Instant};
 
-use larp_mod_api::{Guid, Mod};
+use larp_mod_api::{Guid, Mod, Vector3};
 
 use crate::debug::dlog;
 use crate::world;
@@ -21,6 +21,34 @@ const OUT_MS: i32 = 5000;
 const KNEEL_MS: i32 = 2000;
 /// Not limp by now: the game did not take it.
 const LIMP_BY: Duration = Duration::from_millis(1500);
+
+/// A standing ped's place is this far above the ground under it.
+const STANDS_M: f32 = 1.0;
+/// A limp ped's place was 0.87 m lower than standing (2026-12-23).
+const LIMP_LOWER_M: f32 = 0.87;
+/// Ground this much above a limp ped's place is a floor or roof overhead.
+const OVERHEAD_M: f32 = 0.6;
+
+/// The height to stand a ped up at, from its height lying there and the
+/// ground found under it. None when it is high enough as it is. Stood up
+/// from a limp body's height, it is half in the ground and falls through.
+fn standing_z(z: f32, limp: bool, ground: Option<f32>) -> Option<f32> {
+    match ground.filter(|g| *g <= z + OVERHEAD_M) {
+        Some(g) => (z < g + STANDS_M - 0.2).then_some(g + STANDS_M),
+        None => limp.then_some(z + LIMP_LOWER_M),
+    }
+}
+
+/// Ends the knock-out of a ped held down on foot, standing on the ground.
+pub fn stand_up(m: &Mod, ped: Guid, who: &str) {
+    let (at, limp) = (world::coords(m, ped), world::is_ragdoll(m, ped));
+    world::stop(m, ped);
+    let Some(at) = at else { return };
+    if let Some(z) = standing_z(at.z, limp, world::ground_z(m, at)) {
+        dlog!(Info, "down", "{who}: stood up {:.2} m higher (limp {limp})", z - at.z);
+        world::place(m, ped, Vector3::new(at.x, at.y, z), world::heading(m, ped).unwrap_or(0.0));
+    }
+}
 
 /// What to do with the ped this frame.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -124,6 +152,16 @@ mod tests {
         assert_eq!(s.step(true, ms(t0, 100)), Act::Nothing);
         assert_eq!(s.step(true, ms(t0, 1400)), Act::KnockOut);
         assert!(AGAIN.as_millis() * 2 < OUT_MS as u128, "a missed renewal must not wake them");
+    }
+
+    #[test]
+    fn stood_up_on_the_ground_not_in_it() {
+        assert_eq!(standing_z(3.42, true, Some(3.4)), Some(4.4), "limp: lifted");
+        assert_eq!(standing_z(3.42, false, Some(3.4)), Some(4.4), "still low, though no longer limp");
+        assert_eq!(standing_z(4.4, false, Some(3.4)), None, "at standing height already");
+        assert_eq!(standing_z(3.42, true, Some(6.0)), Some(3.42 + LIMP_LOWER_M), "a floor overhead is not the ground");
+        assert_eq!(standing_z(3.42, true, None), Some(3.42 + LIMP_LOWER_M));
+        assert_eq!(standing_z(3.42, false, None), None);
     }
 
     #[test]

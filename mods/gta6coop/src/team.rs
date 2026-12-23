@@ -509,13 +509,17 @@ impl Team {
     /// (`None`) let go to die.
     fn get_up(&mut self, m: &Mod, me: Guid, held: Option<i32>) {
         self.life = Life::Up;
-        self.lying.end();
+        let lay_there = self.lying.end();
         if let Some((car, ..)) = self.stopping.take() {
             world::allow_engine_start(m, car);
         }
         world::freeze(m, me, false);
         world::set_invincible(m, me, false);
-        world::stop(m, me);
+        if lay_there {
+            crate::down::stand_up(m, me, "you");
+        } else {
+            world::stop(m, me);
+        }
         if let (Some(hold), Some(max)) = (held, world::max_health(m, me)) {
             world::set_health(m, me, hold + (max - hold).max(0) / 2);
         }

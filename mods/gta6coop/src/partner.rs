@@ -1164,7 +1164,7 @@ impl Partner {
         }
         if self.lying.end() {
             dlog!(Info, "partner", "they are up again");
-            world::stop(m, ped);
+            crate::down::stand_up(m, ped, "the stand-in");
         }
         // Shots: seen and heard here, hurting nobody (their game decides
         // what they hit).
