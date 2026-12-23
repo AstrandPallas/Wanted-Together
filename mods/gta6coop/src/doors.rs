@@ -216,28 +216,33 @@ const DISAGREE: u32 = 10;
 
 /// What [`GET_DOOR_FROM_ENTITY`] answers for an object that is no door. Not
 /// known: 0, all ones and -1 are taken for it, and so is any handle given
-/// for [`SHARED_BY`] different objects (a door has one handle of its own).
+/// in [`SHARED_BY`] different places (a door has one handle of its own; its
+/// object is given a new id now and then, so ids tell nothing).
 #[derive(Default)]
 struct Handles {
-    by: HashMap<u64, HashSet<Guid>>,
+    by: HashMap<u64, Vec<[f32; 3]>>,
     none: HashSet<u64>,
 }
 
 const SHARED_BY: usize = 3;
+/// Further apart than this it is another place (m).
+const APART: f32 = 3.0;
 
 impl Handles {
-    /// The door of `entity` from the native's raw answer, learning the "no
+    /// The door of an object at `at` from the native's raw answer, learning the "no
     /// door" answers as they show.
-    fn door(&mut self, raw: u64, entity: Guid) -> Option<u64> {
+    fn door(&mut self, raw: u64, at: [f32; 3]) -> Option<u64> {
         if raw == 0 || raw == u64::MAX || raw == 0xffff_ffff || self.none.contains(&raw) {
             return None;
         }
         let seen = self.by.entry(raw).or_default();
-        seen.insert(entity);
+        if seen.iter().all(|p| dist3(*p, at) > APART) {
+            seen.push(at);
+        }
         if seen.len() >= SHARED_BY {
             self.by.remove(&raw);
             self.none.insert(raw);
-            dlog!(Info, "doors", "door handle {raw:#x} was given for {SHARED_BY} objects: taken for \"no door\"");
+            dlog!(Info, "doors", "door handle {raw:#x} was given in {SHARED_BY} places: taken for \"no door\"");
             return None;
         }
         if self.by.len() > 4096 {
@@ -263,6 +268,8 @@ const SEND_EVERY: Duration = Duration::from_secs(1);
 const SCAN_RADIUS: f32 = 30.0;
 /// Doors further than this from both players are let go (m).
 const KEEP_RADIUS: f32 = 45.0;
+/// A door not listed for this long is let go of.
+const UNLISTED_FOR: Duration = Duration::from_secs(5);
 /// The most an item set may list, and new objects asked about per scan.
 const MAX_LISTED: i32 = 1024;
 const PROBES_PER_SCAN: usize = 48;
@@ -287,6 +294,9 @@ const RATIO_STEP: f32 = 0.05;
 #[derive(Clone, Debug)]
 struct HostDoor {
     handle: u64,
+    /// Its object's id now, and when it was last listed.
+    entity: Guid,
+    seen: Instant,
     model: u64,
     /// Where it stood when first seen: its name on the wire.
     pos: [f32; 3],
@@ -569,8 +579,9 @@ fn plan(wanted: &[Door], mine: &HashSet<Key>) -> (Vec<Key>, Vec<Key>) {
 enum Slot {
     /// Not found yet: looked for (again) from then.
     Look(Instant),
-    /// The guest's own door.
-    Own { entity: Guid, handle: u64 },
+    /// The guest's own door, and when its object was last found there: the
+    /// object's id lapses, the handle does not.
+    Own { handle: u64, found: Instant },
 }
 
 struct Mine {
@@ -604,7 +615,7 @@ pub struct Doors {
     handles: Handles,
     counts: Counts,
     // The host.
-    known: HashMap<Guid, HostDoor>,
+    known: HashMap<u64, HostDoor>,
     not_doors: HashSet<Guid>,
     listing: Option<Listing>,
     sample_at: usize,
@@ -671,7 +682,7 @@ impl Doors {
         let r = call(m, GET_DOOR_FROM_ENTITY, "GET_DOOR_FROM_ENTITY", &Args::new().guid(entity)).map(|r| r.0[0]);
         self.checks.first(Nat::DoorOf, || format!("{r:x?} for object {entity}"));
         let raw = r.ok_or(())?;
-        Ok(self.handles.door(raw, entity))
+        Ok(world::coords(m, entity).and_then(|at| self.handles.door(raw, arr(at))))
     }
 
     fn ratio(&mut self, m: &Mod, handle: u64) -> Option<f32> {
@@ -842,6 +853,7 @@ impl Doors {
     /// Finds the doors among the objects a listing near the players gave.
     fn scan(&mut self, m: &Mod, f: &Frame, anchors: &[[f32; 3]], listed: Vec<Guid>) {
         self.counts.scans += 1;
+        let now = Instant::now();
         let skip: Vec<Guid> = [f.me, f.stand_in, f.their_car].into_iter().flatten().collect();
         let items = listed.len();
         let mut listed: Vec<Guid> = listed.into_iter().filter(|g| !skip.contains(g)).collect();
@@ -853,7 +865,12 @@ impl Doors {
         let mut objects = 0usize;
         let mut probes = 0usize;
         for g in listed {
-            if self.known.contains_key(&g) || self.not_doors.contains(&g) {
+            if self.not_doors.contains(&g) {
+                objects += 1;
+                continue;
+            }
+            if let Some(d) = self.known.values_mut().find(|d| d.entity == g) {
+                d.seen = now;
                 objects += 1;
                 continue;
             }
@@ -879,6 +896,10 @@ impl Doors {
                 self.not_doors.insert(g);
                 continue;
             };
+            if let Some(d) = self.known.get_mut(&handle) {
+                (d.entity, d.seen) = (g, now);
+                continue;
+            }
             let (Some(model), Some(pos)) = (world::model_of(m, g), world::coords(m, g)) else { continue };
             if model == 0 {
                 self.not_doors.insert(g);
@@ -894,7 +915,7 @@ impl Doors {
             };
             let pos = round2(arr(pos));
             dlog!(Debug, "doors", "a door: object {g} ({model:016x}) at {}, handle {handle:#x}, ratio {ratio:.2}", crate::debug::a3(pos));
-            self.known.insert(g, HostDoor { handle, model, pos, ratio, locked: false, open_since: None });
+            self.known.insert(handle, HostDoor { handle, entity: g, seen: now, model, pos, ratio, locked: false, open_since: None });
         }
         if items > 0 && objects == 0 {
             self.no_objects += 1;
@@ -907,18 +928,17 @@ impl Doors {
         // Handles learned since for "no door", and doors far from both.
         let near = |p: [f32; 3]| anchors.iter().any(|a| flat(*a, p) <= KEEP_RADIUS);
         let handles = &self.handles;
-        self.known.retain(|g, d| near(d.pos) && !handles.is_none(d.handle) && world::exists(m, *g));
+        self.known.retain(|_, d| near(d.pos) && !handles.is_none(d.handle) && now.saturating_duration_since(d.seen) < UNLISTED_FOR);
     }
 
     /// Reads the known doors and sends a round when due or changed.
     fn sample(&mut self, m: &Mod, f: &Frame, anchors: &[[f32; 3]], now: Instant) {
         // A few doors each time, in turn; the others keep what they last read.
-        let mut guids: Vec<Guid> = self.known.keys().copied().collect();
-        guids.sort_unstable_by_key(|g| (g.high, g.low));
-        let (picked, next) = in_turn(guids.len(), self.sample_at, SAMPLED_PER_TICK);
+        let mut handles: Vec<u64> = self.known.keys().copied().collect();
+        handles.sort_unstable();
+        let (picked, next) = in_turn(handles.len(), self.sample_at, SAMPLED_PER_TICK);
         self.sample_at = next;
-        for g in picked.into_iter().map(|i| guids[i]) {
-            let Some(handle) = self.known.get(&g).map(|d| d.handle) else { continue };
+        for handle in picked.into_iter().map(|i| handles[i]) {
             let Some(ratio) = self.ratio(m, handle) else {
                 if !self.active() {
                     return;
@@ -935,7 +955,7 @@ impl Doors {
                     return;
                 }
             }
-            if let Some(d) = self.known.get_mut(&g) {
+            if let Some(d) = self.known.get_mut(&handle) {
                 d.ratio = ratio;
                 d.open_since = open_since(d.open_since, ratio, now);
                 if let Some(l) = locked {
@@ -1009,7 +1029,7 @@ impl Doors {
                     looks += 1;
                     self.look(m, k, now);
                 }
-                Slot::Own { entity, handle } => self.keep(m, k, entity, handle, now),
+                Slot::Own { handle, found } => self.keep(m, k, handle, found, now),
                 Slot::Look(_) => {}
             }
             if !self.active() {
@@ -1021,10 +1041,9 @@ impl Doors {
     /// Finds the guest's own door matching the host's `k`.
     fn look(&mut self, m: &Mod, k: Key, now: Instant) {
         let Some(want) = self.mine.get(&k).map(|c| c.want.clone()) else { return };
-        let used: Vec<Guid> = self.mine.values().filter_map(|c| if let Slot::Own { entity, .. } = c.slot { Some(entity) } else { None }).collect();
         let g = Some(world::closest_object(m, v3(want.pos), MATCH_RADIUS, want.model));
         self.checks.first(Nat::Closest, || format!("{g:?} for {:016x}", want.model));
-        let found = match g.filter(|g| g.is_some() && !used.contains(g)) {
+        let found = match g.filter(|g| g.is_some()) {
             Some(g) if world::model_of(m, g) == Some(want.model) => {
                 self.right_models += 1;
                 Some(g)
@@ -1052,7 +1071,7 @@ impl Doors {
             (Some(entity), Some(handle)) => {
                 self.counts.matched += 1;
                 dlog!(Debug, "doors", "the host's door {:016x} is this game's object {entity}, door {handle:#x}", want.model);
-                c.slot = Slot::Own { entity, handle };
+                c.slot = Slot::Own { handle, found: now };
             }
             (Some(entity), None) => {
                 self.counts.not_found += 1;
@@ -1067,8 +1086,13 @@ impl Doors {
     }
 
     /// Keeps one of the guest's doors as the host's is.
-    fn keep(&mut self, m: &Mod, k: Key, entity: Guid, handle: u64, now: Instant) {
-        if !world::exists(m, entity) || self.handles.is_none(handle) {
+    fn keep(&mut self, m: &Mod, k: Key, handle: u64, found: Instant, now: Instant) {
+        let due = now.saturating_duration_since(found) >= LOOK_AGAIN;
+        let here = !due || self.mine.get(&k).is_some_and(|c| stands(m, &c.want));
+        if here && due && let Some(c) = self.mine.get_mut(&k) {
+            c.slot = Slot::Own { handle, found: now };
+        }
+        if !here || self.handles.is_none(handle) {
             if let Some(c) = self.mine.get_mut(&k) {
                 // Streamed out (and in again later, as a new object).
                 c.slot = Slot::Look(now + LOOK_AGAIN);
@@ -1128,8 +1152,8 @@ impl Doors {
     /// changed, back to the flag and ratio it read first.
     fn release(&mut self, m: &Mod, k: Key, why: &str) {
         let Some(c) = self.mine.remove(&k) else { return };
-        if let Slot::Own { entity, handle } = c.slot
-            && world::exists(m, entity)
+        if let Slot::Own { handle, .. } = c.slot
+            && stands(m, &c.want)
         {
             let steps = undo(c.applied);
             if !steps.is_empty() {
@@ -1157,6 +1181,11 @@ impl Doors {
         }
         dlog!(Info, "doors", "gave {n} doors back to the map: {why}");
     }
+}
+
+/// Whether the guest's own object for `d` is there now.
+fn stands(m: &Mod, d: &Door) -> bool {
+    world::closest_object(m, v3(d.pos), MATCH_RADIUS, d.model).is_some()
 }
 
 fn state_words(d: &Door) -> String {
@@ -1311,16 +1340,12 @@ impl Feature for Doors {
 mod tests {
     use super::*;
 
-    fn g(n: u64) -> Guid {
-        Guid { low: n, high: 9 }
-    }
-
     fn a_door(model: u64, x: f32, state: u8, open: f32) -> Door {
         Door { model, pos: [x, 2.0, 3.0], state, open }
     }
 
     fn host(locked: bool, ratio: f32, open_since: Option<Instant>) -> HostDoor {
-        HostDoor { handle: 7, model: 5, pos: [1.0, 2.0, 3.0], ratio, locked, open_since }
+        HostDoor { handle: 7, entity: Guid::NONE, seen: Instant::now(), model: 5, pos: [1.0, 2.0, 3.0], ratio, locked, open_since }
     }
 
     #[test]
@@ -1545,17 +1570,19 @@ mod tests {
     #[test]
     fn a_handle_given_for_several_objects_means_no_door() {
         let mut h = Handles::default();
-        assert_eq!(h.door(0, g(1)), None);
-        assert_eq!(h.door(u64::MAX, g(1)), None);
-        assert_eq!(h.door(0xffff_ffff, g(1)), None);
-        assert_eq!(h.door(0x55, g(1)), Some(0x55));
-        assert_eq!(h.door(0x55, g(1)), Some(0x55), "the same object again");
-        assert_eq!(h.door(0x66, g(2)), Some(0x66));
-        assert_eq!(h.door(0x99, g(3)), Some(0x99));
-        assert_eq!(h.door(0x99, g(4)), Some(0x99));
-        assert_eq!(h.door(0x99, g(5)), None, "three objects, one handle: the \"no door\" answer");
+        let at = |x: f32| [x * 10.0, 0.0, 0.0];
+        assert_eq!(h.door(0, at(1.0)), None);
+        assert_eq!(h.door(u64::MAX, at(1.0)), None);
+        assert_eq!(h.door(0xffff_ffff, at(1.0)), None);
+        for _ in 0..5 {
+            assert_eq!(h.door(0x55, at(1.0)), Some(0x55), "the same door, whatever its object's id");
+        }
+        assert_eq!(h.door(0x66, at(2.0)), Some(0x66));
+        assert_eq!(h.door(0x99, at(3.0)), Some(0x99));
+        assert_eq!(h.door(0x99, at(4.0)), Some(0x99));
+        assert_eq!(h.door(0x99, at(5.0)), None, "three places, one handle: the \"no door\" answer");
         assert!(h.is_none(0x99));
-        assert_eq!(h.door(0x99, g(3)), None, "from then on");
+        assert_eq!(h.door(0x99, at(3.0)), None, "from then on");
         assert!(!h.is_none(0x55));
     }
 

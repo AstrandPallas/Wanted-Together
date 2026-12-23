@@ -394,6 +394,8 @@ const HOST_QUIET: Duration = Duration::from_secs(1);
 const MATCH_RADIUS: f32 = 2.0;
 /// Looked for again this long after none was found.
 const LOOK_AGAIN: Duration = Duration::from_secs(5);
+/// How often an object is found again whose id lapsed.
+const RENEW_EVERY: Duration = Duration::from_millis(250);
 /// Looks (and spawns) per frame.
 const LOOKS_PER_FRAME: usize = 2;
 /// Moved when this far from the host's place (m) or turned this much.
@@ -433,7 +435,16 @@ struct Mirror {
     slot: Slot,
     /// Where it was last put, and its rotation.
     placed: Option<([f32; 3], [f32; 3])>,
+    /// When it was last found again after its id lapsed.
+    renewed: Option<Instant>,
     hidden: bool,
+}
+
+/// The guest's object for `c` under the id it has now, where it was put or
+/// where the host has (or first had) it.
+fn again(m: &Mod, c: &Mirror) -> Option<Guid> {
+    let places = [c.placed.map(|p| p.0), Some(c.prop.pos), c.prop.from];
+    places.into_iter().flatten().map(|at| world::closest_object(m, v3(at), MATCH_RADIUS, c.prop.model)).find(|g| g.is_some())
 }
 
 /// Whether a placed object needs moving to the host's place.
@@ -936,10 +947,10 @@ impl Objects {
                     }
                     Some(_) => {
                         self.release(m, p.id, "now of another model");
-                        self.mirrors.insert(p.id, Mirror { prop: p, heard: now, slot: Slot::Look(now), placed: None, hidden: false });
+                        self.mirrors.insert(p.id, Mirror { prop: p, heard: now, slot: Slot::Look(now), placed: None, renewed: None, hidden: false });
                     }
                     None => {
-                        self.mirrors.insert(p.id, Mirror { prop: p, heard: now, slot: Slot::Look(now), placed: None, hidden: false });
+                        self.mirrors.insert(p.id, Mirror { prop: p, heard: now, slot: Slot::Look(now), placed: None, renewed: None, hidden: false });
                     }
                 }
             }
@@ -964,7 +975,21 @@ impl Objects {
                 }
                 Slot::Asked { at, since } => self.find_asked(m, id, at, since, now),
                 Slot::Own(g) | Slot::Copy(g) => {
-                    let exists = world::exists(m, g);
+                    let (mut g, mut exists) = (g, world::exists(m, g));
+                    if !exists {
+                        // An object's id lapses once nothing lists it: the
+                        // same object is there under a new one.
+                        if c.renewed.is_some_and(|t| now.saturating_duration_since(t) < RENEW_EVERY) {
+                            continue;
+                        }
+                        let again = again(m, c);
+                        if let (Some(new), Some(c)) = (again, self.mirrors.get_mut(&id)) {
+                            c.slot = if matches!(c.slot, Slot::Own(_)) { Slot::Own(new) } else { Slot::Copy(new) };
+                            c.renewed = Some(now);
+                            (g, exists) = (new, true);
+                        }
+                    }
+                    let Some(c) = self.mirrors.get(&id) else { continue };
                     let d = me_at.map_or(f32::INFINITY, |p| dist3(p, c.prop.pos));
                     if c.prop.kind == prop::PICKUP && !c.prop.has(prop::GONE) && took(c.slot, exists, d, on_foot) == Took::Yes {
                         let sent = f.session.send_collect(id);
@@ -1117,7 +1142,12 @@ impl Objects {
     /// is, a copy deleted.
     fn release(&mut self, m: &Mod, id: u16, why: &str) {
         let Some(c) = self.mirrors.remove(&id) else { return };
-        match c.slot {
+        let slot = match c.slot {
+            Slot::Own(g) if !world::exists(m, g) => again(m, &c).map_or(c.slot, Slot::Own),
+            Slot::Copy(g) if !world::exists(m, g) => again(m, &c).map_or(c.slot, Slot::Copy),
+            slot => slot,
+        };
+        match slot {
             Slot::Own(g) if world::exists(m, g) => {
                 if c.hidden {
                     world::set_visible(m, g, true);

@@ -336,3 +336,11 @@ stood still in the next run.
 `GET_PED_NEARBY_PEDS` leaves out most people in cars: of 65 moving cars the
 host sent in a minute, 52 had nobody in them. The seats
 (`GET_PED_IN_VEHICLE_SEAT`) are read as well.
+
+## An object's id lapses
+
+A map object listed from an item set gets an id that is good only while
+something goes on listing it: `DOES_ENTITY_EXIST` says no a frame later, and
+the next listing gives the same object another id. A door's handle
+(`GET_DOOR_FROM_ENTITY`) stays the same. So doors are followed by handle, and
+objects are found again by model and place.
