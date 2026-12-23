@@ -41,6 +41,10 @@ const BOARD_M: f32 = 7.0;
 const BOARD_FOR: Duration = Duration::from_secs(4);
 /// While down: health held this often.
 const HOLD_EVERY: Duration = Duration::from_millis(250);
+/// While down: a scene of the game's own (a story mission starting) this
+/// long ends it. The mod's own camera is no scene, and a moment without a
+/// camera as it comes on is not one either.
+const SCENE_ENDS_DOWN: Duration = Duration::from_secs(1);
 /// Money is looked at this often, and an earning smaller than this is left
 /// alone (a dollar here and there is not worth a message).
 const MONEY_EVERY: Duration = Duration::from_secs(1);
@@ -71,6 +75,15 @@ pub fn threshold(max_health: i32, setting: i32) -> i32 {
 /// Whether to go down now: low enough, alive, and someone to come for you.
 pub fn should_go_down(health: i32, threshold: i32, max_health: i32, dead: bool, partner_can_help: bool) -> bool {
     max_health > 0 && !dead && partner_can_help && health <= threshold
+}
+
+/// Whether a scene ends being down: `since` it has been on, now `showing`.
+pub fn scene_ends_down(since: &mut Option<Instant>, showing: bool, now: Instant) -> bool {
+    if !showing {
+        *since = None;
+        return false;
+    }
+    now.saturating_duration_since(*since.get_or_insert(now)) >= SCENE_ENDS_DOWN
 }
 
 /// What the shared wanted level asks of this game.
@@ -149,6 +162,8 @@ pub struct Team {
     last_hold: Option<Instant>,
     /// Lying there while down.
     lying: Down,
+    /// While down: a scene of the game's own since then.
+    scene_since: Option<Instant>,
     last_wanted: Option<Instant>,
     last_report: Option<Instant>,
     theirs_before: u8,
@@ -183,6 +198,7 @@ impl Default for Team {
             life: Life::Up,
             last_hold: None,
             lying: Down::default(),
+            scene_since: None,
             last_wanted: None,
             last_report: None,
             theirs_before: 0,
@@ -424,6 +440,7 @@ impl Team {
                     return None;
                 }
                 self.life = Life::Down { since: Instant::now(), hold };
+                self.scene_since = None;
                 self.counts.downs += 1;
                 world::set_invincible(m, me, true);
                 world::set_health(m, me, hold);
@@ -463,6 +480,14 @@ impl Team {
                     self.let_die_until = Some(Instant::now() + LET_DIE_FOR);
                     world::set_health(m, me, 0);
                     m.notify(&format!("co-op: {why}"), 5000);
+                    return None;
+                }
+                // The game took over (seen: a story mission that starts where
+                // the player went down): on their feet for it, not limp in it.
+                if scene_ends_down(&mut self.scene_since, world::watching_scene(m), Instant::now()) {
+                    dlog!(Info, "team", "down for {:.1} s: the game started a scene of its own, so you are up again", since.elapsed().as_secs_f32());
+                    self.get_up(m, me, Some(hold));
+                    m.notify("co-op: a story scene started: you are back up", 5000);
                     return None;
                 }
                 self.stop_the_car(m, me);
@@ -649,5 +674,17 @@ mod tests {
         assert_eq!(split(99), None);
         assert_eq!(split(-500), None, "spending is not split");
         assert_eq!(split(i64::MAX), Some(coop_net::MAX_PAYOUT));
+    }
+
+    #[test]
+    fn a_story_scene_ends_being_down_but_a_blink_does_not() {
+        let t0 = Instant::now();
+        let ms = |n| t0 + Duration::from_millis(n);
+        let mut since = None;
+        assert!(!scene_ends_down(&mut since, true, t0));
+        assert!(!scene_ends_down(&mut since, true, ms(900)));
+        assert!(!scene_ends_down(&mut since, false, ms(950)), "the scene went away");
+        assert!(!scene_ends_down(&mut since, true, ms(1100)), "a new one starts from nothing");
+        assert!(scene_ends_down(&mut since, true, ms(2100)));
     }
 }
