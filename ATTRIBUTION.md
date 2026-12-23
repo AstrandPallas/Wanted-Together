@@ -1,6 +1,6 @@
 # Attribution
 
-gta6coop is licensed GPL-3.0-or-later (see [LICENSE](LICENSE)), because it is built from GPL-3.0-or-later code:
+Wanted Together is licensed GPL-3.0-or-later (see [LICENSE](LICENSE)), because it is built from GPL-3.0-or-later code:
 
 | Here | From | Licence |
 |---|---|---|
@@ -11,4 +11,4 @@ gta6coop is licensed GPL-3.0-or-later (see [LICENSE](LICENSE)), because it is bu
 | Protagonist model hashes | SixM `mods/sixm/src/ride.rs` | GPL-3.0-or-later |
 | `mods/gta6coop/assets/font_regular.glyphs`, `font_bold.glyphs` (glyphs drawn from the fonts by `tools/make_phone_font.py`) | [DejaVu Sans](https://dejavu-fonts.github.io/) and DejaVu Sans Bold, as matplotlib ships them | Bitstream Vera licence, DejaVu changes public domain ([FONT-LICENSE](mods/gta6coop/assets/FONT-LICENSE)) |
 
-gta6coop is independent. It is not affiliated with SixM, Rockstar Games, Take-Two Interactive or FiveM.
+Wanted Together is independent. It is not affiliated with SixM, Rockstar Games, Take-Two Interactive or FiveM.

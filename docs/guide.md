@@ -1,4 +1,4 @@
-# The full guide
+# Wanted Together: the full guide
 
 Every feature, command and setting. To install the mod and start a session, see the
 [README](../README.md).

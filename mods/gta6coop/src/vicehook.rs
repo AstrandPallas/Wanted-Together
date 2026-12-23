@@ -1323,7 +1323,7 @@ mod tests {
         OwnedPanel {
             columns: 46,
             rows: vec![
-                row(1, vec![span(0, "Story co-op > Settings", 1)]),
+                row(1, vec![span(0, "Wanted Together > Settings", 1)]),
                 item("Your name", "Player", false),
                 item("Host on UDP port", "30140", true),
                 item("Go down at health (0: at 1)", "0", false),

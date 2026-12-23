@@ -1,8 +1,8 @@
 <p align="center">
-  <img src="docs/icon.png" width="180" alt="gta6coop icon: two players and a controller">
+  <img src="docs/icon.png" width="180" alt="Wanted Together icon: two players and a controller">
 </p>
 
-<h1 align="center">gta6coop</h1>
+<h1 align="center">Wanted Together</h1>
 
 <p align="center"><b>Play GTA VI's story with a friend: two-player co-op for the VODKA and Larp PC runners.</b></p>
 
@@ -15,6 +15,8 @@
 </p>
 
 One of you plays **Jason**, the other plays **Lucia**. You each run your own game and see each other in it: walking, driving, shooting, riding in the same car, and reviving each other when one goes down. One player hosts, the other joins by address. There's no server to set up.
+
+Wanted Together used to be called **gta6coop**. The mod's files and folders still use that name, so updating replaces the old version cleanly.
 
 > [!WARNING]
 > This is an unofficial fan mod, and it's early. **Back up your save first.** The guest can't play the host's missions yet, and the shared world is experimental: it can stutter or crash the game.
@@ -59,7 +61,7 @@ The full list is in the [guide](docs/guide.md#not-yet).
 
 ## Install
 
-Both players need the **same version**. Download the latest `gta6coop-vX.Y.Z.zip` from [Releases](https://github.com/TalonEye/gta6coop/releases/latest), and close the game first.
+Both players need the **same version**. Download the latest zip from [Releases](https://github.com/TalonEye/gta6coop/releases/latest), and close the game first.
 
 ### Install on VODKA
 
@@ -139,6 +141,6 @@ The mod is `target\release\gta6coop.dll`. For VODKA, rename it to `gta6coop.asi`
 
 ## Credits and licence
 
-gta6coop is [GPL-3.0-or-later](LICENSE). It's built from code by SixM and others; [ATTRIBUTION.md](ATTRIBUTION.md) has the full list.
+Wanted Together is [GPL-3.0-or-later](LICENSE). It's built from code by SixM and others; [ATTRIBUTION.md](ATTRIBUTION.md) has the full list.
 
 It's independent, and not affiliated with SixM, Rockstar Games, Take-Two Interactive or FiveM.

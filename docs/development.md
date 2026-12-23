@@ -4,6 +4,9 @@ Building the mod, testing it (alone, unattended or with a partner), reading its 
 release. To play, see the [README](../README.md); for every feature and command, the
 [full guide](guide.md).
 
+The mod was called gta6coop, and its code still is: the crate, `gta6coop.asi`, the data folder and the
+logs. A renamed `.asi` would load beside an old one instead of replacing it, and lose its settings.
+
 - [Build](#build)
 - [Testing each update](#testing-each-update)
 - [Testing alone](#testing-alone)
@@ -305,7 +308,7 @@ Each version gets its own GitHub release. The version is `version` in the root `
    ```
 
    That gives the next patch, `0.1.0` to `0.1.1`. Use `tools\release.ps1 minor -Push` for new features (`0.2.0`), `major` for a big step, or a version such as `tools\release.ps1 1.0.0 -Push`. Without `-Push` it only commits.
-3. GitHub builds it, tags the commit `vX.Y.Z` and publishes the release. The zip is named `gta6coop-vX.Y.Z.zip`, and the notes list the commits since the last release. This takes about 10 minutes.
+3. GitHub builds it, tags the commit `vX.Y.Z` and publishes the release. The zip is named `wanted-together-vX.Y.Z.zip`, and the notes list the commits since the last release. This takes about 10 minutes.
 
 A push to main whose version already has a release only builds, and publishes nothing.
 

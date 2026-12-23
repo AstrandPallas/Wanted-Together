@@ -1,6 +1,6 @@
 [package]
 name = "gta6coop"
-description = "Story co-op for Larp: one player as Jason, one as Lucia."
+description = "Wanted Together, story co-op for Larp and VODKA: one player as Jason, one as Lucia."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

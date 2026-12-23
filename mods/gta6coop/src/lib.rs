@@ -239,14 +239,14 @@ fn main(m: Mod) {
     let menu_key = c.settings.menu_key;
     *coop() = Some(c);
     m.log(&format!(
-        "gta6coop loaded: {} for the menu{}. Log: {}",
+        "Wanted Together loaded: {} for the menu{}. Log: {}",
         key_name(menu_key),
         if vicehook::active() { "" } else { ", or `mod coop` in the console" },
         path.map_or_else(|| "(none: see above)".into(), |p| p.display().to_string())
     ));
 
     let t = m.clone();
-    let mut menu = Menu::new("Story co-op").key(menu_key).width(46);
+    let mut menu = Menu::new("Wanted Together").key(menu_key).width(46);
     let mut typing = None;
     m.on_tick(move || tick(&t, &mut menu, &mut typing));
 

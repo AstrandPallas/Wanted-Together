@@ -98,7 +98,7 @@ pub(crate) fn edit(t: &mut Typing, keys: &[char]) -> Edit {
 
 pub(crate) fn show_typing(m: &Mod, t: &Typing) {
     let mut p = Panel::new(46);
-    p.title(format!("Story co-op > {}", t.field.label()));
+    p.title(format!("Wanted Together > {}", t.field.label()));
     p.text(format!(" {}_", t.text), Tone::Value);
     p.rule();
     p.text(" Enter ok  Esc cancel  Bksp delete", Tone::Dim);

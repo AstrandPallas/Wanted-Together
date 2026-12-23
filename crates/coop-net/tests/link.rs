@@ -494,7 +494,7 @@ fn an_older_build_is_told_both_versions() {
     let mut buf = [0u8; 2048];
     let (n, _) = raw.recv_from(&mut buf).unwrap();
     let Some(Msg::Reject { reason }) = decode(&buf[..n]) else { panic!("no reject") };
-    assert_eq!(reason, format!("the host runs gta6coop 0.1.0+123 (protocol {PROTOCOL}), you run an older build (protocol 3): use the same version"));
+    assert_eq!(reason, format!("the host runs Wanted Together 0.1.0+123 (protocol {PROTOCOL}), you run an older build (protocol 3): use the same version"));
 }
 
 fn connected() -> (Session, Session) {

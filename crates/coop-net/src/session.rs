@@ -474,14 +474,14 @@ fn unspecified_for(addr: SocketAddr) -> IpAddr {
     if addr.is_ipv6() { IpAddr::V6(Ipv6Addr::UNSPECIFIED) } else { IpAddr::V4(Ipv4Addr::UNSPECIFIED) }
 }
 
-/// How a refusal names a build: "gta6coop 0.1.0+123" for a bare version,
+/// How a refusal names a build: "Wanted Together 0.1.0+123" for a bare version,
 /// the string itself for anything else ("coop-bot 0.1.0"), and "an older
 /// build" for one that sent none.
 fn build_name(version: &str) -> String {
     if version.is_empty() {
         "an older build".to_owned()
     } else if version.starts_with(|c: char| c.is_ascii_digit()) {
-        format!("gta6coop {version}")
+        format!("Wanted Together {version}")
     } else {
         version.to_owned()
     }
@@ -2101,7 +2101,7 @@ mod tests {
     #[test]
     fn a_version_refusal_names_both_builds() {
         let why = version_refusal("0.1.0+123", "", 3);
-        assert_eq!(why, format!("the host runs gta6coop 0.1.0+123 (protocol {PROTOCOL}), you run an older build (protocol 3): use the same version"));
+        assert_eq!(why, format!("the host runs Wanted Together 0.1.0+123 (protocol {PROTOCOL}), you run an older build (protocol 3): use the same version"));
         let why = version_refusal("0.2.0", "coop-bot 0.1.0", 5);
         assert!(why.contains("you run coop-bot 0.1.0 (protocol 5)"), "{why}");
     }

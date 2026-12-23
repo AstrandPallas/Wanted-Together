@@ -1,6 +1,6 @@
 [package]
 name = "coop-net"
-description = "Two-player link for gta6coop: one host, one guest, over UDP. No game code, so it is tested on its own."
+description = "Two-player link for Wanted Together: one host, one guest, over UDP. No game code, so it is tested on its own."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
