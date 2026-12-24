@@ -252,6 +252,13 @@ fn has_scene_itself(both: bool, theirs: bool) -> bool {
     both && theirs
 }
 
+/// Whether an ask is answered yes without a question: one for the story, to
+/// a player who agreed to that in their own game ([`Frame::joins`]). `story`
+/// comes from the other player, so it is never enough.
+fn yes_unasked(story: bool, joins: bool) -> bool {
+    story && joins
+}
+
 /// Puts this player at `to` itself, where the other player or the story's
 /// ped stood; a line for the log.
 fn place(m: &Mod, f: &Frame, to: [f32; 3]) -> Result<String, &'static str> {
@@ -503,7 +510,7 @@ impl Feature for Together {
                     return;
                 }
                 self.incoming = Some(Incoming { id: *id, pos: *pos, story: *story, at: Instant::now() });
-                if *story {
+                if yes_unasked(*story, f.joins) {
                     // The host's story has a ped of this player's character
                     // there: no question, the player becomes it.
                     dlog!(Info, "together", "ask #{id} is for the story's ped: yes without asking");
@@ -592,6 +599,13 @@ impl Feature for Together {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_story_ask_moves_nobody_who_did_not_agree() {
+        assert!(!yes_unasked(true, false), "the usual question is asked");
+        assert!(!yes_unasked(false, true), "an ordinary ask is always a question");
+        assert!(yes_unasked(true, true));
+    }
 
     fn fit() -> CatchUp {
         CatchUp { enabled: true, distance: 250.0, ..CatchUp::default() }

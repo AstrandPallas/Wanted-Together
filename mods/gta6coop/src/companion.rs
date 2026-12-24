@@ -1789,7 +1789,12 @@ impl Feature for Companion {
             if f.hosting {
                 return None;
             }
-            self.obey(m, f);
+            // Only as the player agreed: else it is an objective to follow.
+            if f.joins {
+                self.obey(m, f);
+            } else {
+                self.obeying = None;
+            }
             self.show_objective(m, f);
             return None;
         }

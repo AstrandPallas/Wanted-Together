@@ -48,6 +48,9 @@ pub struct Frame<'a> {
     /// The rules in play (the host's).
     #[allow(dead_code)]
     pub rules: Rules,
+    /// This player agreed, in their own game, to be put where the host's
+    /// story has them (`samelead`). What the partner sends cannot say so.
+    pub joins: bool,
     /// The interact key went down this frame (also revive and ride: take it
     /// only for a prompt you are showing).
     pub interact: bool,

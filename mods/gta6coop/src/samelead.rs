@@ -103,6 +103,12 @@ impl SameLead {
         self.telling
     }
 
+    /// Whether this player may be moved for the host's story without being
+    /// asked: a guest who turned this on.
+    pub fn joins(&self, hosting: bool) -> bool {
+        self.on && !hosting
+    }
+
     /// The stand-in is to be the game's own Jason or Lucia.
     pub fn body(&self) -> bool {
         self.body
@@ -275,6 +281,15 @@ impl Feature for SameLead {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_guest_who_turned_it_on_is_moved_for_the_story() {
+        let mut s = SameLead::default();
+        assert!(!s.joins(false) && !s.joins(true), "off until this player turns it on");
+        s.on = true;
+        assert!(s.joins(false));
+        assert!(!s.joins(true), "a guest cannot move the host");
+    }
 
     #[test]
     fn only_the_guest_on_the_other_character_is_told() {

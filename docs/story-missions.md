@@ -15,6 +15,9 @@ game autosaves. The host plays Jason, the guest Lucia (tried only this way round
 | `mod coop steps on` | `mod coop samelead body on` |
 | | `mod coop steps on` |
 
+`samelead on` also agrees to being moved for the host's story: to a mission's start, and into or out of
+the host's car. Without it, a guest is asked first, as with any call from the partner.
+
 Connect, then the host walks to the mission's marker. The guest is brought to it, and their game starts
 the mission too.
 

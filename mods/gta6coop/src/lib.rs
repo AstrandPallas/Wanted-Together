@@ -870,6 +870,7 @@ fn frame(m: &Mod, c: &mut Coop) {
             companion,
             downed: c.team.downed(),
             rules,
+            joins: c.features.samelead.joins(view.hosting),
             // The team's revive or ride prompt, when shown, has the key.
             interact: ctx.interact && prompt.is_none(),
             settings: &c.settings,
